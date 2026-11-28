@@ -1,4 +1,4 @@
-import { isKnowledgeMap } from "./knowledge-wiki-policy";
+import { INDEX_MARKER_END, INDEX_MARKER_START, isKnowledgeMap } from "./knowledge-wiki-policy";
 import { maintenancePageTitle, MAINTENANCE_KNOWLEDGE_TYPES } from "./maintenance-page-metadata";
 import { appendMissingMaintenanceFrontmatterProperties, isMaintenanceSourceTargetPath, patchMaintenanceUpgradeSourceFrontmatter, readMaintenanceFrontmatterProperty, readMaintenanceSourceStateProperty } from "./maintenance-source-frontmatter";
 import { isMaintenanceCanonicalSourceStatus, resolveMaintenanceSourceState } from "./maintenance-source-state";
@@ -32,6 +32,89 @@ function linkTarget(value: string): string | undefined {
   } catch { return undefined; }
 }
 
+function generatedRawIndexLinks(content: string, rawRoots: readonly string[]): ReadonlySet<number> {
+  const roots = new Set(rawRoots.map(path => path.toLowerCase()));
+  const offsets = new Set<number>();
+  let blockStart = content.indexOf(INDEX_MARKER_START);
+  while (blockStart >= 0) {
+    const start = blockStart + INDEX_MARKER_START.length;
+    const end = content.indexOf(INDEX_MARKER_END, start);
+    if (end < 0) break;
+    for (const match of content.slice(start, end).matchAll(/^- 原始资料：\[\[([^\]\r\n|]+)\|Raw 索引\]\]\r?$/gmu)) {
+      const target = linkTarget(match[1]);
+      const root = target && /^(.*)\/index(?:\.md|\.markdown)?$/iu.exec(target)?.[1];
+      if (root && roots.has(root.toLowerCase())) offsets.add(start + match.index + match[0].indexOf("[["));
+    }
+    blockStart = content.indexOf(INDEX_MARKER_START, end + INDEX_MARKER_END.length);
+  }
+  return offsets;
+}
+
+interface WikiSourceLink {
+  target: string;
+  display?: string;
+  required: boolean;
+  generatedNavigation?: boolean;
+}
+
+function wikiSourceLinks(wiki: Pick<MaintenanceUpgradeFile, "content">, rawRoots: readonly string[]) {
+  const links: WikiSourceLink[] = [], invalid: string[] = [];
+  const regions = createMaintenanceSectionSnapshot(wiki.content).regions;
+  const inSources = (offset: number) => regions.some(region => region.kind === "sources" && offset >= region.start && offset < region.end);
+  // Code examples do not establish source relationships. Keep offsets stable.
+  let fence: string | undefined;
+  const bodyStart = regions[0]?.start ?? 0;
+  const body = wiki.content.slice(0, bodyStart).replace(/[^\r\n]/g, " ") + wiki.content.slice(bodyStart);
+  const visible = (body.match(/[^\n]*\n|[^\n]+$/gu) ?? [""]).map(line => {
+    const match = /^ {0,3}(`{3,}|~{3,})/u.exec(line);
+    if (match) {
+      if (!fence) fence = match[1];
+      else if (match[1][0] === fence[0] && match[1].length >= fence.length) fence = undefined;
+      return line.replace(/[^\r\n]/g, " ");
+    }
+    return fence ? line.replace(/[^\r\n]/g, " ") : line;
+  }).join("");
+  const markers = [...visible.matchAll(/<!--\s*echoink-source\s*:\s*(\{[^\r\n]*\})\s*-->/gu)];
+  if ([...visible.matchAll(/<!--\s*echoink-source\b/giu)].length !== markers.length) invalid.push("这页有一处旧来源信息不完整，原文先保留，请你核对。");
+  for (const marker of markers) {
+    try {
+      const value: unknown = JSON.parse(marker[1]);
+      if (!value || typeof value !== "object" || typeof (value as { path?: unknown }).path !== "string") throw new Error("invalid marker");
+      links.push({ target: (value as { path: string }).path, required: true });
+    } catch { invalid.push("这页有一处旧来源信息看不出指向哪篇资料，原文先保留，请你核对。"); }
+  }
+  const generatedLinks = generatedRawIndexLinks(visible, rawRoots);
+  const readable = visible.replace(/<!--[\s\S]*?-->/gu, value => value.replace(/[^\r\n]/g, " ")).replace(/`[^`\r\n]*`/gu, value => " ".repeat(value.length));
+  for (const match of readable.matchAll(/\[\[([^\]\r\n]+)\]\]/gu)) {
+    const [target, display] = match[1].split("|", 2);
+    const line = readable.slice(readable.lastIndexOf("\n", match.index) + 1, match.index);
+    links.push({ target, display, required: inSources(match.index) || /来源|原始材料|source/iu.test(line),
+      generatedNavigation: generatedLinks.has(match.index) });
+  }
+  const markdownLinks = /\[([^\]\r\n]*)\]\((<[^>\r\n]+>|[^)\r\n]+)\)/gu;
+  for (let match = markdownLinks.exec(readable); match; match = markdownLinks.exec(readable)) {
+    // Retry after a rejected start so a nested non-image link is still seen.
+    if (readable[match.index - 1] === "!") { markdownLinks.lastIndex = match.index + 1; continue; }
+    const target = match[2].replace(/\s+["'][\s\S]*$/u, "");
+    if (/^[a-z][a-z\d+.-]*:/iu.test(target)) continue;
+    const line = readable.slice(readable.lastIndexOf("\n", match.index) + 1, match.index);
+    links.push({ target, display: match[1], required: inSources(match.index) || /来源|原始材料|source/iu.test(line) });
+  }
+  return { links, invalid };
+}
+
+export function legacyRawIndexIssueTarget(issue: MaintenanceUpgradeIssue): string | undefined {
+  if (!issue.path || issue.kind !== "review" || issue.executionFailure) return undefined;
+  return /^没有找到来源“(.+\/index(?:\.md|\.markdown)?)”对应的资料，原链接先保留，请你核对。$/iu.exec(issue.message)?.[1];
+}
+
+export function isGeneratedRawIndexWarning(content: string, target: string, rawRoots: readonly string[]): boolean {
+  const matching = wikiSourceLinks({ content }, rawRoots).links.filter(link => link.target === target);
+  // Older plans deduplicate by the target text. Keep the warning if the same
+  // link is also an actual source reference outside the generated navigation.
+  return matching.length > 0 && matching.every(link => link.generatedNavigation);
+}
+
 /** Never reads a Vault or calls a model; every candidate is a frozen scanned file. */
 export function buildMaintenanceUpgradePlan(input: MaintenanceUpgradePlanInput): MaintenanceUpgradePlan {
   const createdAt = input.now ?? Date.now();
@@ -53,6 +136,7 @@ export function buildMaintenanceUpgradePlan(input: MaintenanceUpgradePlanInput):
   const sourceNames = new Map<string, Set<string>>(), sourcePaths = new Set(sources.map(file => file.path));
   const wikiPaths = new Set(wikis.map(file => file.path));
   const sourceRoots = new Set(sources.map(file => file.path.split("/")[0]));
+  const rawRoots = input.rawRoots ?? ["raw"];
   const reverse = new Map<string, Set<string>>();
   for (const file of sources) {
     const aliases = readMaintenanceFrontmatterProperty(file.content, "aliases").value;
@@ -78,8 +162,6 @@ export function buildMaintenanceUpgradePlan(input: MaintenanceUpgradePlanInput):
         plan.wikiItems.push({ path: wiki.path, title: fileTitle(wiki), revision: wiki.revision, content: wiki.content, confirmType: type.value as import("./maintenance-p2-contract").MaintenanceKnowledgeType });
     }
 
-    const regions = createMaintenanceSectionSnapshot(wiki.content).regions;
-    const inSources = (offset: number) => regions.some(region => region.kind === "sources" && offset >= region.start && offset < region.end);
     const add = (value: string, display: string | undefined, required: boolean) => {
       const target = linkTarget(value);
       if (!target) { if (required) issue(wiki, `来源链接“${value}”暂时打不开，原链接先保留，请你核对。`); return; }
@@ -101,43 +183,9 @@ export function buildMaintenanceUpgradePlan(input: MaintenanceUpgradePlanInput):
         issue(wiki, `没有找到来源“${value}”对应的资料，原链接先保留，请你核对。`);
       }
     };
-    // Code examples do not establish source relationships. Keep offsets stable.
-    let fence: string | undefined;
-    const bodyStart = regions[0]?.start ?? 0;
-    const body = wiki.content.slice(0, bodyStart).replace(/[^\r\n]/gu, " ") + wiki.content.slice(bodyStart);
-    const visible = (body.match(/[^\n]*\n|[^\n]+$/gu) ?? [""]).map(line => {
-      const match = /^ {0,3}(`{3,}|~{3,})/u.exec(line);
-      if (match) {
-        if (!fence) fence = match[1];
-        else if (match[1][0] === fence[0] && match[1].length >= fence.length) fence = undefined;
-        return line.replace(/[^\r\n]/gu, " ");
-      }
-      return fence ? line.replace(/[^\r\n]/gu, " ") : line;
-    }).join("");
-    const markers = [...visible.matchAll(/<!--\s*echoink-source\s*:\s*(\{[^\r\n]*\})\s*-->/gu)];
-    if ([...visible.matchAll(/<!--\s*echoink-source\b/giu)].length !== markers.length) issue(wiki, "这页有一处旧来源信息不完整，原文先保留，请你核对。");
-    for (const marker of markers) {
-      try {
-        const value: unknown = JSON.parse(marker[1]);
-        if (!value || typeof value !== "object" || typeof (value as { path?: unknown }).path !== "string") throw new Error("invalid marker");
-        add((value as { path: string }).path, undefined, true);
-      } catch { issue(wiki, "这页有一处旧来源信息看不出指向哪篇资料，原文先保留，请你核对。"); }
-    }
-    const readable = visible.replace(/<!--[\s\S]*?-->/gu, value => value.replace(/[^\r\n]/gu, " ")).replace(/`[^`\r\n]*`/gu, value => " ".repeat(value.length));
-    for (const match of readable.matchAll(/\[\[([^\]\r\n]+)\]\]/gu)) {
-      const [target, display] = match[1].split("|", 2);
-      const line = readable.slice(readable.lastIndexOf("\n", match.index) + 1, match.index);
-      add(target, display, inSources(match.index) || /来源|原始材料|source/iu.test(line));
-    }
-    const markdownLinks = /\[([^\]\r\n]*)\]\((<[^>\r\n]+>|[^)\r\n]+)\)/gu;
-    for (let match = markdownLinks.exec(readable); match; match = markdownLinks.exec(readable)) {
-      // Retry after a rejected start so a nested non-image link is still seen.
-      if (readable[match.index - 1] === "!") { markdownLinks.lastIndex = match.index + 1; continue; }
-      const target = match[2].replace(/\s+["'][\s\S]*$/u, "");
-      if (/^[a-z][a-z\d+.-]*:/iu.test(target)) continue;
-      const line = readable.slice(readable.lastIndexOf("\n", match.index) + 1, match.index);
-      add(target, match[1], inSources(match.index) || /来源|原始材料|source/iu.test(line));
-    }
+    const { links, invalid } = wikiSourceLinks(wiki, rawRoots);
+    for (const message of invalid) issue(wiki, message);
+    for (const link of links) if (!link.generatedNavigation) add(link.target, link.display, link.required);
   }
 
   const statusForState: Record<string, MaintenanceCanonicalSourceStatus> = { digested: "已提炼", failed: "提炼失败", changed: "待重新提炼", calibration: "待校准", pending: "未提炼" };

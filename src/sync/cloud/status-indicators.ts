@@ -20,7 +20,7 @@ export function vaultSyncIndicator(view: CloudSyncView, zh: boolean): SyncIndica
   if (!view.signedIn || !view.enabled) return null;
   const t = (cn: string, en: string) => zh ? cn : en, tip = cloudSyncStatusText(view, zh), status = view.status;
   if (!status) return { icon: "cloud-sync", warn: false, text: t("准备同步", "Preparing sync"), tip };
-  const pending = status.pending;
+  const pending = status.pending, blockedCount = status.blocked?.length ?? 0;
   switch (status.phase) {
     case "syncing": return { icon: "cloud-sync", warn: false, tip, text: status.activePath ? t(`正在同步 · ${fileName(status.activePath)}`, `Syncing · ${fileName(status.activePath)}`) : t("正在同步", "Syncing") };
     case "rate-limited": return { icon: "cloud-pending", warn: false, tip, text: t("同步稍后继续", "Sync resumes shortly") };
@@ -28,7 +28,7 @@ export function vaultSyncIndicator(view: CloudSyncView, zh: boolean): SyncIndica
     case "error": return { icon: "cloud-alert", warn: true, tip, text: t("同步已暂停", "Sync paused") };
     case "read-only": return { icon: "cloud-alert", warn: true, tip, text: t("同步只读", "Sync read-only") };
     case "stopped": return null;
-    default: return { icon: "cloud-check", warn: false, tip, text: `${t("已同步", "Synced")} ${clock(status.lastSyncAt)}`.trim() };
+    default: return blockedCount ? { icon: "cloud-alert", warn: true, tip, text: t(`${blockedCount} 个文件未写入`, `${blockedCount} file${blockedCount === 1 ? "" : "s"} not written`) } : { icon: "cloud-check", warn: false, tip, text: `${t("已同步", "Synced")} ${clock(status.lastSyncAt)}`.trim() };
   }
 }
 

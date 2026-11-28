@@ -1,5 +1,5 @@
 import { createOriginButton, disposeOriginControls } from "../../settings/origin-controls";
-import type { KnowledgePageSnapshot } from "../knowledge-page-core";
+import type { KnowledgePageSnapshot } from "../knowledge-page-data";
 
 export function knowledgeHealthScore(
   data: Pick<KnowledgePageSnapshot, "health" | "directories">,
@@ -14,7 +14,7 @@ export function knowledgeHealthScore(
 
 export function renderKnowledgeStatistics(
   host: HTMLElement,
-  data: Pick<KnowledgePageSnapshot, "health" | "directories" | "weekly" | "pendingCount">,
+  data: Pick<KnowledgePageSnapshot, "health" | "directories" | "inboxPendingCount" | "weekly" | "pendingCount">,
   english: boolean,
   openHealth: () => void,
   openInbox: () => void,
@@ -37,7 +37,7 @@ export function renderKnowledgeStatistics(
     ],
     [
       english ? "Inbox" : "收件箱",
-      data.directories.find((directory) => directory.role === "inbox")?.count ?? null,
+      data.inboxPendingCount,
       "",
     ],
   ] as const;

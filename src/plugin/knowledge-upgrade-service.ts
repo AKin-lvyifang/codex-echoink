@@ -11,8 +11,8 @@ import { knowledgePrivateRoot, knowledgeRootRole } from "../knowledge-base/root-
 import { isKnowledgeMaintenanceSourcePath, rawDigestFingerprint, readRawDigestRegistry } from "../knowledge-base/raw-digest";
 import { latestMaintenanceSourceStates, type KnowledgeMaintenanceRecord } from "../knowledge-base/maintenance-record";
 import { createKnowledgeMaintenanceResultEnvelope } from "../knowledge-base/knowledge-maintenance-result";
-import { newMaintenanceProgress } from "../knowledge-base/maintenance-activity";
-import { buildMaintenanceUpgradePlan, previewMaintenanceUpgradePlan } from "../knowledge-base/maintenance-upgrade-plan";
+import { cancelledUpgradeSummary, newMaintenanceProgress, projectMaintenanceActivity } from "../knowledge-base/maintenance-activity";
+import { buildMaintenanceUpgradePlan, isGeneratedRawIndexWarning, legacyRawIndexIssueTarget, previewMaintenanceUpgradePlan } from "../knowledge-base/maintenance-upgrade-plan";
 import {
   patchKnowledgeProperties,
   patchMaintenanceUpgradeSourceFrontmatter,
@@ -26,6 +26,7 @@ import type {
   KnowledgeRepairFollowup,
   MaintenanceUpgradeClassification,
   MaintenanceUpgradeFile,
+  MaintenanceUpgradeIssue,
   MaintenanceUpgradePlan,
   MaintenanceUpgradePreview,
   MaintenanceUpgradeRootAddition,
@@ -60,7 +61,7 @@ export interface KnowledgeUpgradeHost {
   records(): Promise<KnowledgeMaintenanceRecord[]>;
   save(record: KnowledgeMaintenanceRecord): Promise<void>;
   createTask(purpose?: "checkup"): Promise<string>;
-  taskStatus(taskId: string, status: "running" | "interrupted" | "completed"): Promise<void>;
+  taskStatus(taskId: string, status: "running" | "interrupted" | "completed", cancelledUpgrade?: KnowledgeMaintenanceRecord): Promise<void>;
   registerRoots(roots: readonly MaintenanceUpgradeRootAddition[], expectedRevision: number): Promise<number>;
   classify(item: MaintenanceUpgradePlan["wikiItems"][number], record: KnowledgeMaintenanceRecord, signal: AbortSignal): Promise<MaintenanceUpgradeClassification>;
   write(write: MaintenanceUpgradeWrite, record: KnowledgeMaintenanceRecord, signal: AbortSignal, retry: boolean): Promise<{ done: boolean; revision?: string; reason?: string }>;
@@ -80,6 +81,8 @@ export class KnowledgeUpgradeService {
   private error = "";
   private scanFlight: Promise<void> | null = null;
   private runFlight: Promise<void> | null = null;
+  private abandonFlight: Promise<MaintenanceUpgradeSnapshot> | null = null;
+  private hiddenLegacyIssues = new Set<MaintenanceUpgradeIssue>();
   private controller: AbortController | null = null;
   constructor(private readonly host: KnowledgeUpgradeHost) {
     this.ready = this.scan();
@@ -129,6 +132,7 @@ export class KnowledgeUpgradeService {
   }
   async previewUpgrade(paths?: readonly string[]): Promise<MaintenanceUpgradePreview> {
     await this.ready;
+    if (this.abandonFlight) await this.abandonFlight;
     if (!this.record || this.record.upgrade?.phase === "completed") {
       this.record = null;
       await this.scan();
@@ -163,6 +167,7 @@ export class KnowledgeUpgradeService {
     repairExtras: KnowledgeRepairExtras = {},
   ): Promise<MaintenanceUpgradePreview> {
     await this.ready;
+    if (this.abandonFlight) await this.abandonFlight;
     if (this.running || (this.record?.upgrade && this.record.upgrade.phase !== "completed"))
       throw new Error("请先继续或结束当前知识库升级/修复任务。");
     this.record = null;
@@ -187,6 +192,7 @@ export class KnowledgeUpgradeService {
   }
   async confirmUpgrade(previewId: string): Promise<MaintenanceUpgradeSnapshot> {
     await this.ready;
+    if (this.abandonFlight) await this.abandonFlight;
     if (this.running) return this.getUpgradeSnapshot();
     if (this.record?.upgrade?.phase !== "completed" && this.record?.upgrade)
       return this.resumeUpgrade();
@@ -242,16 +248,55 @@ export class KnowledgeUpgradeService {
   }
   async resumeUpgrade(): Promise<MaintenanceUpgradeSnapshot> {
     await this.ready;
+    if (this.abandonFlight) return this.abandonFlight;
     if (!this.record?.upgrade) throw new Error("没有需要继续的升级任务。");
     if (this.record.upgrade.phase === "completed" || this.running) return this.getUpgradeSnapshot();
     this.start(true); return this.getUpgradeSnapshot();
   }
-  async dispose(): Promise<void> { await this.stopUpgrade(); }
+  abandonUpgrade(): Promise<MaintenanceUpgradeSnapshot> {
+    if (this.abandonFlight) return this.abandonFlight;
+    const flight = this.finishAbandonedUpgrade().finally(() => { this.abandonFlight = null; });
+    this.abandonFlight = flight;
+    return flight;
+  }
+  private async finishAbandonedUpgrade(): Promise<MaintenanceUpgradeSnapshot> {
+    await this.ready;
+    const active = this.record;
+    if (!active?.upgrade || active.upgrade.plan.purpose === "checkup" || active.upgrade.phase === "completed")
+      return this.getUpgradeSnapshot();
+    await this.stopUpgrade();
+    // A writer might have finished successfully just before it received the stop.
+    if (this.record?.upgrade?.phase === "completed") return this.getUpgradeSnapshot();
+    const record = structuredClone(active);
+    const at = Date.now();
+    record.upgrade!.phase = "completed";
+    record.cancelled = true;
+    const progress = record.progress ??= newMaintenanceProgress(at);
+    progress.status = "partial";
+    progress.completedAt = progress.updatedAt = at;
+    record.result = createKnowledgeMaintenanceResultEnvelope({
+      status: "partial", issues: [{ code: "upgrade_cancelled", message: "用户已结束升级。" }],
+    });
+    await this.host.save(record);
+    this.record = record;
+    releaseMaintenancePages(record.recordId);
+    try {
+      if (record.originConversationId) await this.host.taskStatus(record.originConversationId, "completed", record);
+    } finally {
+      this.record = null;
+      this.plan = null;
+      await this.scan();
+      this.host.changed(record);
+    }
+    return this.getUpgradeSnapshot();
+  }
+  async dispose(): Promise<void> { await this.stopUpgrade(); await this.abandonFlight; }
   private async scan(): Promise<void> {
     if (this.scanFlight) return this.scanFlight;
     const flight = (async () => {
       try {
         this.error = "";
+        this.hiddenLegacyIssues.clear();
         const records = await this.host.records();
         for (const record of records) if (record.upgrade && record.upgrade.phase !== "completed") {
           holdMaintenancePages(record.recordId, this.host.vaultRoot,
@@ -261,6 +306,7 @@ export class KnowledgeUpgradeService {
         const unfinished = [...records].filter(record => record.upgrade && record.upgrade.phase !== "completed").sort((a,b) => b.at-a.at)[0];
         if (unfinished) {
           this.record = structuredClone(unfinished);
+          await this.hideLegacyNavigationIssues(this.record.upgrade!.plan);
           const progress = this.record.progress ??= newMaintenanceProgress(Date.now());
           // A persisted running state has no live worker after a restart. Do not
           // count time spent offline or project a phantom running task.
@@ -272,7 +318,7 @@ export class KnowledgeUpgradeService {
         const { files, additions } = await this.discover();
         const registry = await readRawDigestRegistry(this.host.vaultRoot, true), latest = latestMaintenanceSourceStates(records);
         const evidence = Object.fromEntries(files.filter(file => file.role !== "wiki").map(file => [file.path, { registry: registry.entries[file.path], maintenance: latest.get(file.path), fingerprint: () => file.fingerprint ?? "" }]));
-        this.plan = buildMaintenanceUpgradePlan({ files, evidence, rootAdditions: additions, bindingRevision: this.host.bindings()?.revision ?? 0, id: `upgrade-preview-${randomUUID()}` });
+        this.plan = buildMaintenanceUpgradePlan({ files, evidence, rootAdditions: additions, rawRoots: this.rawRoots(additions), bindingRevision: this.host.bindings()?.revision ?? 0, id: `upgrade-preview-${randomUUID()}` });
       } catch { this.error = "旧资料检查未能完成，原有文件未改动。请重试。"; }
     })();
     this.scanFlight = flight;
@@ -327,8 +373,22 @@ export class KnowledgeUpgradeService {
     }
     return result;
   }
+  private rawRoots(additions: readonly MaintenanceUpgradeRootAddition[]): string[] {
+    return ["raw", ...(this.host.bindings()?.roles.raw.readPaths ?? []), ...additions.filter(root => root.role === "raw").map(root => root.path)];
+  }
+  private async hideLegacyNavigationIssues(plan: MaintenanceUpgradePlan): Promise<void> {
+    const rawRoots = this.rawRoots(plan.rootAdditions);
+    const files = new Map<string, string | undefined>();
+    for (const issue of plan.issues) {
+      const target = legacyRawIndexIssueTarget(issue);
+      if (!target || !issue.path) continue;
+      if (!files.has(issue.path)) files.set(issue.path, await this.read(issue.path).catch(() => undefined));
+      const content = files.get(issue.path);
+      if (content && isGeneratedRawIndexWarning(content, target, rawRoots)) this.hiddenLegacyIssues.add(issue);
+    }
+  }
   private preview(plan: MaintenanceUpgradePlan): MaintenanceUpgradePreview {
-    const preview = previewMaintenanceUpgradePlan(plan);
+    const preview = previewMaintenanceUpgradePlan({ ...plan, issues: plan.issues.filter(issue => !this.hiddenLegacyIssues.has(issue)) });
     preview.followups = plan.followups;
     preview.checkupActions = plan.checkupActions;
     if (plan.purpose === "checkup") preview.automatic = (plan.noteRepairs ?? []).map(item => ({
@@ -369,16 +429,31 @@ export class KnowledgeUpgradeService {
       state.confirmedBindingRevision = await this.host.registerRoots(state.plan.rootAdditions, state.confirmedBindingRevision ?? state.plan.bindingRevision);
       state.rootsRegistered = true; await this.persist();
       state.preserved ??= [];
+      const refreshSkipped = retry && state.plan.purpose !== "checkup" ? state.skipped : {};
       if (retry) state.skipped = {};
       const fail = (file: string, message: string) => { state.skipped[file] = message; };
-      const preserve = (file: string) => { if (!state.preserved!.includes(file)) state.preserved!.push(file); delete state.skipped[file]; };
+      const preserve = (file: string) => {
+        if (!state.preserved!.includes(file)) state.preserved!.push(file);
+        delete state.skipped[file];
+        delete state.classificationFailures?.[file];
+      };
       for (const item of state.plan.wikiItems) {
         if (signal.aborted) throw new Error("stopped");
         if (state.writes[item.path]?.done || state.preserved.includes(item.path)) continue;
+        if (retry && state.plan.purpose !== "checkup" && state.writes[item.path]) continue;
         await stage("decompose", item.path);
         try {
           const current = await this.read(item.path);
-          if (readMaintenanceFrontmatterProperty(current, "类型").present && !item.confirmType) { preserve(item.path); await this.persist(); continue; }
+          const type = readMaintenanceFrontmatterProperty(current, "类型");
+          if (refreshSkipped[item.path]) {
+            if (item.confirmType && (type.value !== item.confirmType || readMaintenanceFrontmatterProperty(current, "类型待确认").value !== true)) {
+              preserve(item.path); await this.persist(); continue;
+            }
+            item.content = current;
+            item.revision = version(current);
+            if (!item.confirmType) delete state.classifications[item.path];
+          }
+          if (type.present && !item.confirmType) { preserve(item.path); await this.persist(); continue; }
           if (version(current) !== item.revision) { fail(item.path, "这页有了新修改，保留现状，未补类型。"); await this.persist(); continue; }
           if (item.confirmType) state.classifications[item.path] = { type: item.confirmType, uncertain: false };
           else if (!state.classifications[item.path]) state.classifications[item.path] = await this.host.classify(item, record, signal);
@@ -404,6 +479,10 @@ export class KnowledgeUpgradeService {
             const current = await this.read(item.path);
             const source = state.plan.sourceItems.find(source => source.path === item.path);
             const repair = state.plan.noteRepairs?.find(repair => repair.path === item.path);
+            if (source && refreshSkipped[item.path]) {
+              source.content = current;
+              source.revision = version(current);
+            }
             const content = repair
               ? repair.after
               : source
@@ -525,7 +604,16 @@ export function createProductionKnowledgeUpgradeService(plugin: CodexForObsidian
     historyRoots: () => readUpgradeHistoryRoots(pluginDataDir(root, plugin.getPluginDataDirName())),
     save: async record => { const data = await local(); await new FilePhase3MaintenanceStateStore({ storageRootPath: privateRoot, vaultRootPath: root, vaultId: data.deviceScope.vaultIdDigest }).saveUpgradeRecord(record); },
     createTask: async purpose => { const id = `knowledge-upgrade-${randomUUID()}`; await plugin.createPiConversation({ conversationId: id, title: purpose === "checkup" ? "体检修复" : "升级旧知识", titleSource: "fallback", cwd: root, defaultMemoryMode: "no_memory", agentId: requireModuleOwner(plugin.settings.agentRegistry, "knowledge-base").id, taskStatus: "running", taskStartedAt: Date.now() }); return id; },
-    taskStatus: async (id, status) => {
+    taskStatus: async (id, status, cancelled) => {
+      if (cancelled) {
+        const activity = projectMaintenanceActivity(cancelled)!;
+        await plugin.setPiConversationTaskMetadata(id, {
+          taskStatus: "completed", taskCompletedAt: activity.completedAt, taskInterruptedAt: undefined, pendingResponse: undefined,
+          resultSummary: cancelledUpgradeSummary(activity, plugin.settings.settingsLanguage === "en"),
+        });
+        plugin.getCodexView?.()?.refreshAgentTasks();
+        return;
+      }
       const snapshot = await service.getUpgradeSnapshot();
       const count = snapshot.completed?.wiki ?? 0;
       const completed = snapshot.checkupResults?.filter(item => item.status === "success").length ?? 0;

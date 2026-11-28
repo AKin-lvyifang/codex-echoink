@@ -32,6 +32,7 @@ export function workbenchCloudSyncState(plugin: CodexForObsidianPlugin, zh: bool
   const attention = !view.signedIn || !view.enabled ? (rateLimited ? statusText : null)
     : rateLimited ? statusText
     : phase === "error" || phase === "offline" || phase === "read-only" ? (phase === "offline" ? t("云同步已离线，连接恢复后自动续传。", "Cloud sync is offline and resumes when the connection returns.") : phase === "read-only" ? t("云同步为只读，订阅已到期。", "Cloud sync is read-only because the subscription has expired.") : t(`云同步出错：${phaseText}`, `Cloud sync error: ${phaseText}`))
+    : phase === "idle" && view.status?.blocked?.length ? phaseText
     : active && view.status && usage.warning ? t(`云端空间已用 ${usage.percent}%`, `Cloud storage ${usage.percent}% used`)
     : null;
   return {

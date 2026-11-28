@@ -1,11 +1,13 @@
-import { rawDigestRecordFromMarkdown, type RawDigestRegistryEntry } from "./raw-digest";
+import { canonicalRawMarkdownForDigest, rawDigestRecordFromText, type RawDigestRegistryEntry } from "./raw-digest-core";
+import { sha256Hex } from "../utils/sha256";
+import type { KnowledgeMaintenanceRecord } from "./maintenance-record";
 import type { KnowledgeBaseRawDigestState } from "./types";
 import { isMaintenanceSourceTargetPath, readMaintenanceFrontmatterProperty, readMaintenanceSourceStateProperty } from "./maintenance-source-frontmatter";
 import type { MaintenanceMigrationEvidence, MaintenanceSourceMigrationPlan } from "./maintenance-p1-contract";
 import type { MaintenanceCanonicalSourceStatus } from "./maintenance-upgrade-contract";
 
 export interface MaintenanceSourceLegacyEvidence {
-  /** Optional current body digest, inspected only by the upgrade preview. */
+  /** Current body digest, computed only when the resolution needs it. */
   fingerprint?: () => string;
   registry?: RawDigestRegistryEntry;
   maintenance?: Readonly<{ fingerprint: string; status: "processed" | "unread" | "failed"; readOnly?: true }>;
@@ -35,7 +37,7 @@ export function resolveMaintenanceSourceState(markdown: string, evidence: Mainte
   if (isMaintenanceCanonicalSourceStatus(current.value)) {
     return { state: canonicalState(current.value), origin: "new", reason: "采用当前标准提炼状态" };
   }
-  const frontmatter = rawDigestRecordFromMarkdown(Buffer.from(markdown));
+  const frontmatter = rawDigestRecordFromText(markdown);
   const completed = (origin: MaintenanceSourceResolution["origin"]): MaintenanceSourceResolution => ({ state: "digested", origin, reason: "旧记录确认已经提炼，保留完成状态" });
   // Receipts express outcomes; a fingerprint alone only identifies bytes. The
   // caller supplies the latest private receipt, which outranks older stores.
@@ -48,6 +50,25 @@ export function resolveMaintenanceSourceState(markdown: string, evidence: Mainte
   if (legacyProcessedSignal(legacyProperty.value) === true || (!legacyProperty.error && frontmatter?.processed)) return completed("legacy");
   return current.present ? { state: "pending", origin: "new", reason: current.error ?? "已有非标准提炼状态，保留原值并请人工核对" }
     : { state: "pending", origin: "none", reason: "没有明确完成记录；单有指纹或历史线索不能证明已经提炼" };
+}
+
+export interface InboxMaintenanceEvidence {
+  maintenance: ReadonlyMap<string, KnowledgeMaintenanceRecord["sources"][number]>;
+  registry: Readonly<Record<string, RawDigestRegistryEntry>>;
+  previous?: Readonly<Record<string, { fingerprint?: string }>>;
+}
+
+/** Call for a maintenance source candidate. Works with the same receipts on every device. */
+export function isInboxSourcePending(path: string, markdown: string, evidence: InboxMaintenanceEvidence): boolean {
+  return resolveMaintenanceSourceState(markdown, {
+    maintenance: evidence.maintenance.get(path),
+    registry: evidence.registry[path],
+    previous: evidence.previous?.[path],
+    fingerprint: () => {
+      const body = canonicalRawMarkdownForDigest(markdown);
+      return `sha256:${new TextEncoder().encode(body).length}:${sha256Hex(body)}`;
+    }
+  }).state !== "digested";
 }
 
 export function maintenanceSourceState(markdown: string, evidence: MaintenanceSourceLegacyEvidence = {}): KnowledgeBaseRawDigestState {

@@ -1,5 +1,8 @@
 import { readMaintenanceFrontmatterProperty } from "./maintenance-source-frontmatter";
 
+export const INDEX_MARKER_START = "<!-- echoink-onboarding-kb-init:start -->";
+export const INDEX_MARKER_END = "<!-- echoink-onboarding-kb-init:end -->";
+
 export interface KnowledgeWikiProperties {
   merged: boolean;
   specialized: boolean;

@@ -1217,6 +1217,7 @@ export class EchoInkKnowledgeSurfaceService {
   confirmUpgrade(previewId: string) { return this.upgrade.confirmUpgrade(previewId); }
   stopUpgrade() { return this.upgrade.stopUpgrade(); }
   resumeUpgrade() { return this.upgrade.resumeUpgrade(); }
+  abandonUpgrade() { return this.upgrade.abandonUpgrade(); }
   async unload(): Promise<void> { await this.checkup.deep.dispose(); await this.upgrade.dispose(); this.activity.dispose(); await this.linking.dispose(); }
 }
 

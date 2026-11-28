@@ -35,6 +35,7 @@ export interface MaintenanceActivityStep {
 export interface MaintenanceActivity {
   kind: "maintenance";
   taskKind?: "upgrade";
+  cancelled?: true;
   checkup?: true;
   followupCount?: number;
   upgradeCounts?: Readonly<import("./maintenance-upgrade-contract").MaintenanceUpgradeActivityCounts>;
@@ -103,14 +104,20 @@ export function projectMaintenanceActivity(record: Readonly<KnowledgeMaintenance
     const counts = { sourceTotal: upgrade.plan.counts.sourceStatusCount, sourceCompleted: sourceDone.filter(write => upgrade.plan.sourceItems.find(item => item.path === write.path)?.addStatus !== undefined).length,
       linkTotal: upgrade.plan.counts.backlinkCount, linksCompleted: sourceDone.reduce((sum, write) => sum + (upgrade.plan.sourceItems.find(item => item.path === write.path)?.addTargetPaths?.length ?? 0), 0),
       wikiTotal: upgrade.plan.wikiItems.length + (upgrade.plan.noteRepairs?.length ?? 0), wikiCompleted: done.filter(write => write.role === "wiki").length };
-    const completed = upgrade.phase === "completed", stage = progress?.stage ?? "scan", index = MAINTENANCE_ACTIVITY_STAGES.indexOf(stage);
+    const cancelled = record.cancelled === true;
+    const completed = upgrade.phase === "completed" && !cancelled, stage = progress?.stage ?? "scan", index = MAINTENANCE_ACTIVITY_STAGES.indexOf(stage);
+    const classified = Object.keys(upgrade.classifications).length;
+    const writeTotal = upgrade.plan.sourceItems.length + counts.wikiTotal;
     return { kind: "maintenance", taskKind: "upgrade", ...(upgrade.plan.purpose === "checkup" ? { checkup: true as const, followupCount: upgrade.plan.followups?.length ?? 0 } : {}), id: record.recordId, originConversationId: record.originConversationId,
+      ...(cancelled ? { cancelled: true as const } : {}),
       sourceCount: upgrade.plan.counts.sourceCount, sourcePaths: upgrade.plan.sourceItems.map(item => item.path), upgradeCounts: counts,
-      batch: { index: 1, total: 1 }, stage, status: completed ? "completed" : progress?.status ?? "interrupted",
-      steps: MAINTENANCE_ACTIVITY_STAGES.map((step, i) => ({ stage: step,
-        completed: step === "decompose" ? Object.keys(upgrade.classifications).length : step === "write" ? done.length : completed || i < index ? 1 : 0,
-        total: step === "decompose" ? counts.wikiTotal : step === "write" ? upgrade.plan.sourceItems.length + counts.wikiTotal : 1,
-        state: completed || i < index ? "completed" : i === index ? "running" : "pending" })),
+      batch: { index: 1, total: 1 }, stage, status: cancelled ? "partial" : completed ? "completed" : progress?.status ?? "interrupted",
+      steps: MAINTENANCE_ACTIVITY_STAGES.map((step, i) => {
+        const total = step === "decompose" ? counts.wikiTotal : step === "write" ? writeTotal : 1;
+        const count = step === "decompose" ? classified : step === "write" ? done.length : completed || i < index ? 1 : 0;
+        const settled = completed || i < index && (!cancelled || count >= total);
+        return { stage: step, completed: count, total, state: settled ? "completed" : i === index && !cancelled ? "running" : "pending" };
+      }),
       activeElapsedMs: Object.values(progress?.elapsedMs ?? {}).reduce((sum, value) => sum + value, 0), etaMs: null,
       failures: progress?.failures ?? [], updatedAt: progress?.updatedAt ?? record.at, currentPath: progress?.currentPath,
       ...(progress?.completedAt ? { completedAt: progress.completedAt } : {}) };
@@ -198,10 +205,11 @@ export function maintenancePageCounts(record: Readonly<KnowledgeMaintenanceRecor
   for (const item of record.p1?.writingPlan ?? []) if (record.p1?.committedPages[item.id]) pages.set(item.targetPath, item.expectedTarget.kind);
   return { written: pages.size, created: [...pages.values()].filter(kind => kind === "missing").length, updated: [...pages.values()].filter(kind => kind === "file").length };
 }
-export function maintenanceTaskStatus(activity: Pick<MaintenanceActivity, "status">): "running" | "waiting" | "interrupted" | "completed" {
-  return activity.status === "completed" ? "completed" : activity.status === "waiting" ? "waiting" : activity.status === "running" ? "running" : "interrupted";
+export function maintenanceTaskStatus(activity: Pick<MaintenanceActivity, "status" | "cancelled">): "running" | "waiting" | "interrupted" | "completed" {
+  return activity.cancelled || activity.status === "completed" ? "completed" : activity.status === "waiting" ? "waiting" : activity.status === "running" ? "running" : "interrupted";
 }
-export function maintenanceTaskStateLabel(activity: Pick<MaintenanceActivity, "status">, english = false): string {
+export function maintenanceTaskStateLabel(activity: Pick<MaintenanceActivity, "status" | "cancelled">, english = false): string {
+  if (activity.cancelled) return english ? "Cancelled" : "已取消";
   return (english ? { running: "In progress", waiting: "Waiting for you", interrupted: "Not finished", completed: "Completed" }
     : { running: "进行中", waiting: "等你回应", interrupted: "没做完", completed: "已完成" })[maintenanceTaskStatus(activity)];
 }
@@ -211,7 +219,7 @@ export function maintenanceTaskTitle(activity: Pick<MaintenanceActivity, "source
   if (activity.sourceCount === null) return english ? "Organize knowledge" : "整理知识库";
   return english ? `Organize knowledge (${activity.sourceCount} sources)` : `整理知识库（${activity.sourceCount} 篇资料）`;
 }
-export function maintenanceCompletionText(activity: Pick<MaintenanceActivity, "sourceCount" | "pageCounts"> & Partial<Pick<MaintenanceActivity, "upgradeCounts" | "checkup" | "followupCount" | "skippedSourceCount">>, english = false): string {
+export function maintenanceCompletionText(activity: Pick<MaintenanceActivity, "sourceCount" | "pageCounts"> & Partial<Pick<MaintenanceActivity, "upgradeCounts" | "checkup" | "followupCount" | "skippedSourceCount" | "cancelled">>, english = false): string {
   if (activity.checkup) {
     const count = activity.upgradeCounts?.wikiCompleted ?? 0;
     if (!count && activity.followupCount) return english ? `${activity.followupCount} items to continue` : `${activity.followupCount} 项待继续`;
@@ -223,7 +231,9 @@ export function maintenanceCompletionText(activity: Pick<MaintenanceActivity, "s
       counts.sourceCompleted ? english ? `Added status for ${counts.sourceCompleted} sources` : `已补好 ${counts.sourceCompleted} 篇资料状态` : "",
       counts.linksCompleted ? english ? `Added ${counts.linksCompleted} links` : `已补好 ${counts.linksCompleted} 条链接` : "",
       counts.wikiCompleted ? english ? `Added types for ${counts.wikiCompleted} Wiki pages` : `为 ${counts.wikiCompleted} 页 Wiki 补好类型` : "",
-    ].filter(Boolean).join(english ? "; " : "，") || (english ? "No additions needed" : "没有需要补写的内容");
+    ].filter(Boolean).join(english ? "; " : "，") || (activity.cancelled
+      ? english ? "No verified additions" : "暂无已核对的补写"
+      : english ? "No additions needed" : "没有需要补写的内容");
   }
   const { sourceCount, pageCounts } = activity;
   if (sourceCount === null || !pageCounts) return english ? "Organizing completed." : "这次整理已完成。";
@@ -235,6 +245,9 @@ export function maintenanceCompletionText(activity: Pick<MaintenanceActivity, "s
   }
   return english ? `Organized ${sourceCount} sources and produced ${pageCounts.written} Wiki pages (${pageCounts.created} new, ${pageCounts.updated} updated)`
     : `整理完 ${sourceCount} 篇资料，生成 ${pageCounts.written} 页 Wiki（新建 ${pageCounts.created} 页，更新 ${pageCounts.updated} 页）`;
+}
+export function cancelledUpgradeSummary(activity: Readonly<MaintenanceActivity>, english = false): string {
+  return `${english ? "Upgrade ended" : "已结束升级"} · ${maintenanceCompletionText(activity, english)}`;
 }
 export function maintenanceStepText(step: Readonly<MaintenanceActivityStep>, english = false, taskKind?: "upgrade"): string {
   if (taskKind === "upgrade") {
@@ -280,6 +293,7 @@ export function maintenanceReceiptForRecord(record: Readonly<KnowledgeMaintenanc
     (reminderText ? ` ${reminderText}` : ""), sourceCount, ...(skippedSourceCount ? { skippedSourceCount } : {}), pageCounts };
 }
 export function maintenanceActivityText(activity: Readonly<MaintenanceActivity>, english = false): string {
+  if (activity.cancelled) return cancelledUpgradeSummary(activity, english);
   if (activity.status === "completed") return maintenanceCompletionText(activity, english);
   const status = maintenanceTaskStateLabel(activity, english), step = activity.steps.find(step => step.stage === activity.stage);
   const progress = step ? maintenanceStepText(step, english, activity.taskKind) : maintenanceStageLabel(activity.stage, english, activity.taskKind);

@@ -1,6 +1,7 @@
 import { knowledgeRootRole, knowledgeRolePath, rebaseKnowledgePathRecords, type KnowledgeFolderBindings, type KnowledgeRootRole } from "./root-paths";
 import { isEchoInkFinanceBase, isFinanceRootName, isLegacyFinancePath } from "../lifestyle/finance-paths";
 import { knowledgeErrorDetail } from "./initialization-error";
+import { INDEX_MARKER_END, INDEX_MARKER_START } from "./knowledge-wiki-policy";
 import { getDesktopCrypto } from "../platform/desktop-crypto";
 import { getDesktopFsPromises } from "../platform/desktop-filesystem";
 import { getDesktopPath } from "../platform/desktop-paths";
@@ -232,8 +233,6 @@ export interface KnowledgeInitializationHost {
 const PRIVATE_JOB_DIR = "knowledge/initialization/onboarding-v1";
 const JOB_FILE = "job.json";
 const PLAN_DIR = "plans";
-const INDEX_MARKER_START = "<!-- echoink-onboarding-kb-init:start -->";
-const INDEX_MARKER_END = "<!-- echoink-onboarding-kb-init:end -->";
 export const KNOWLEDGE_MAINTENANCE_BATCH_SIZE = 20;
 const EXTRACTION_BATCH_SIZE = KNOWLEDGE_MAINTENANCE_BATCH_SIZE;
 

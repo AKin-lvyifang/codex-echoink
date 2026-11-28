@@ -1,4 +1,4 @@
-import { cloudFailureText } from "../../sync/cloud/messages";
+import { cloudBlockedText, cloudFailureText } from "../../sync/cloud/messages";
 import type { CloudSyncController, CloudSyncView } from "../../sync/cloud/controller";
 import type { CloudSyncSettings } from "../../sync/cloud/settings";
 import { syncUsagePresentation } from "../../settings/cloud-sync-presentation";
@@ -22,7 +22,8 @@ export function cloudSyncStatusText(view: CloudSyncView, zh = true, now = Date.n
    return t(`同步请求过多，约 ${minutes} 分钟后自动继续`, `Too many sync requests. Sync will resume in about ${minutes} minute${minutes === 1 ? "" : "s"}.`);
  }
  const used=syncUsagePresentation(status.usedBytes,status.quotaBytes).label;
- const phase={idle:t("已同步","Synced"),syncing:t("同步中…","Syncing…"),offline:status.lastError==="RATE_LIMITED" ? cloudFailureText("RATE_LIMITED",zh) : t("离线，连接恢复后自动续传。","Offline. Sync resumes when connected."),error:cloudFailureText(status.lastError,zh),"read-only":t("订阅已到期：只读 30 天","Subscription expired: read-only for 30 days"),stopped:t("已停止","Stopped")}[status.phase];
+ const blocked=status.phase==="idle" ? cloudBlockedText(status.blocked,zh) : null;
+ const phase={idle:blocked ?? t("已同步","Synced"),syncing:t("同步中…","Syncing…"),offline:status.lastError==="RATE_LIMITED" ? cloudFailureText("RATE_LIMITED",zh) : t("离线，连接恢复后自动续传。","Offline. Sync resumes when connected."),error:cloudFailureText(status.lastError,zh),"read-only":t("订阅已到期：只读 30 天","Subscription expired: read-only for 30 days"),stopped:t("已停止","Stopped")}[status.phase];
  const warning=status.nearQuota && status.phase!=="error" ? t(" · 云端空间快满了，请清理不需要的文件。"," · Cloud storage is almost full. Remove unneeded files.") : "";
  return `${phase} · ${used}${warning}`;
 }

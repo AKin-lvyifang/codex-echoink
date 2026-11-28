@@ -1,6 +1,19 @@
+import { knowledgeOutputLocation, type KnowledgeFolderBindings } from "./folder-bindings";
+import { knowledgeRootRole } from "./root-paths-core";
+
 /** Existing Raw metadata/canonical text rules, independent from Buffer and filesystem I/O. */
 export const RAW_DIGEST_REGISTRY_PATH = "outputs/.raw-digest-registry.json";
 export const RAW_DIGEST_SCHEMA_VERSION = 1;
+
+export function rawDigestRegistryDirectories(bindings: KnowledgeFolderBindings | null | undefined, rootEntries: readonly string[]): string[] {
+  return [...new Set([
+    knowledgeOutputLocation(bindings, "answer").directory,
+    knowledgeOutputLocation(bindings, "generation").directory,
+    ...(bindings?.roles.outputs.readPaths ?? []),
+    ...rootEntries.filter(root => knowledgeRootRole(root) === "outputs").sort(),
+    "outputs", "Outputs"
+  ])];
+}
 
 export const RAW_DIGEST_FIELDS = {
   processed: "已处理",
@@ -35,6 +48,25 @@ export interface RawDigestRegistry {
   schemaVersion: number;
   updatedAt: string;
   entries: Record<string, RawDigestRegistryEntry>;
+}
+
+/** Private receipts win. Same-level stores use receipt time, store time, then stable root order. */
+export function mergeRawDigestRegistries(sources: readonly { origin: "private" | "legacy"; registry: RawDigestRegistry }[]): RawDigestRegistry {
+  const result = emptyRawDigestRegistry();
+  const selected = new Map<string, { priority: number; receiptAt: number; storeAt: number }>();
+  for (const source of sources) {
+    const priority = source.origin === "private" ? 1 : 0;
+    const storeAt = Date.parse(source.registry.updatedAt) || 0;
+    if (storeAt > (Date.parse(result.updatedAt) || 0)) result.updatedAt = source.registry.updatedAt;
+    for (const [key, entry] of Object.entries(source.registry.entries)) {
+      const previous = selected.get(key), receiptAt = entry.digestedAt;
+      if (previous && (previous.priority > priority || (previous.priority === priority
+        && (previous.receiptAt > receiptAt || (previous.receiptAt === receiptAt && previous.storeAt >= storeAt))))) continue;
+      result.entries[key] = entry;
+      selected.set(key, { priority, receiptAt, storeAt });
+    }
+  }
+  return result;
 }
 
 export function emptyRawDigestRegistry(): RawDigestRegistry {
@@ -88,6 +120,11 @@ export function isKnowledgeMaintenanceSourcePath(relativePath: string): boolean 
     && !normalized.split("/").some(segment => !segment || segment.startsWith(".") || /\.assets$/iu.test(segment))
     && !/(?:^|\/)index\.(?:md|markdown)$/iu.test(normalized)
     && !/\.base\.md$/iu.test(normalized);
+}
+
+/** Use after locating files in an enabled source role. */
+export function isMaintenanceSourceCandidate(relativePath: string, onboardingGuidePath?: string): boolean {
+  return relativePath !== onboardingGuidePath && isKnowledgeMaintenanceSourcePath(relativePath);
 }
 
 export function rawDigestRecordFromText(content: string): RawDigestFrontmatterRecord | null {

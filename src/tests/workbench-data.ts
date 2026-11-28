@@ -138,6 +138,10 @@ export async function runWorkbenchDataTests(root: string): Promise<void> {
   for (let index = 1; index <= 3; index++) await f.write(`inbox/new-${index}.md`, `已知新内容 ${index}`);
   snapshot = await service.load(Date.now());
   const inbox = snapshot.signals.find(signal => signal.id === 6)!; assert.ok(inbox); assert.equal(inbox.source.objects.length, 3);
+  await f.write("inbox/new-3.md", "---\n提炼状态: 已提炼\n---\n已知新内容 3");
+  assert.ok(!(await service.load(Date.now())).signals.some(signal => signal.id === 6), "in-place digest drops Inbox below its threshold");
+  await f.write("inbox/new-3.md", "已知新内容 3");
+  snapshot = await service.load(Date.now());
   f.tasks.push({ conversationId: "inbox-task", taskStatus: "running", businessKey: inbox.key });
   await service.recordTaskAccepted("inbox-task", inbox.source);
   assert.ok(!(await service.load(Date.now())).signals.some(signal => signal.id === 6));

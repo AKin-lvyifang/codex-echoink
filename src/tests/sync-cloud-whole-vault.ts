@@ -585,6 +585,81 @@ export async function runWholeVaultTests(): Promise<void> {
     a.fs.folders.add("私密"); a.fs.folders.add("私密/更深"); await a.engine.start(); await cloud.settle(); await b.engine.start();
     assert.equal(await folderExists(b, "私密/更深"), false); assert.equal(await folderExists(b, "私密"), false);
   });
+  // ---- A file where a folder must go (2026-11-26: one blocked path stalled the whole vault) ----
+  await test("name clash: an empty file left where a folder belongs is replaced by the folder", async () => {
+    const { cloud, a, b } = await pair();
+    b.fs.files.set("账/明细", "");
+    a.fs.files.set("账/明细/1.md", "一"); a.engine.noteVaultChange("账/明细/1.md", "create"); await a.engine.flush(); await cloud.settle(); await b.engine.flush();
+    assert.equal(b.fs.files.get("账/明细/1.md"), "一"); assert.equal(b.fs.files.has("账/明细"), false);
+    assert.equal(b.engine.snapshot().phase, "idle"); assert.deepEqual(b.engine.snapshot().blocked, []);
+  });
+  await test("name clash: a file with content blocks only its own path; everything else keeps syncing, then it recovers", async () => {
+    const { cloud, a, b } = await pair();
+    b.fs.files.set("账/明细", "我的内容");
+    for (const [p, body] of [["账/明细/1.md", "一"], ["其他/2.md", "二"]]) { a.fs.files.set(p, body); a.engine.noteVaultChange(p, "create"); }
+    await a.engine.flush(); await cloud.settle();
+    b.fs.files.set("b.md", "B 的改动"); b.engine.noteVaultChange("b.md", "create"); await b.engine.flush(); await cloud.settle(); await a.engine.flush();
+    assert.equal(b.fs.files.get("其他/2.md"), "二", "other downloads still arrive");
+    assert.equal(a.fs.files.get("b.md"), "B 的改动", "B's own uploads still go out");
+    assert.equal(b.fs.files.get("账/明细"), "我的内容", "the user's file is never touched");
+    assert.equal(b.engine.snapshot().phase, "idle");
+    assert.deepEqual(b.engine.snapshot().blocked, [{ path: "账/明细", reason: "name-conflict" }]);
+    b.fs.files.delete("账/明细"); b.fs.files.set("账/明细-改名", "我的内容"); b.engine.wake(); await b.engine.flush();
+    assert.equal(b.fs.files.get("账/明细/1.md"), "一", "set-aside download lands once the path is free");
+    assert.deepEqual(b.engine.snapshot().blocked, []);
+  });
+  await test("name clash: a set-aside download survives a restart", async () => {
+    const { cloud, a, b } = await pair();
+    b.fs.files.set("账/明细", "我的内容");
+    a.fs.files.set("账/明细/1.md", "一"); a.engine.noteVaultChange("账/明细/1.md", "create"); await a.engine.flush(); await cloud.settle(); await b.engine.flush();
+    b.engine.stop(); b.fs.files.delete("账/明细");
+    const again = device(cloud, "b", b.scope, b.client, b.fs, b.state, b.base);
+    assert.equal(again.engine.snapshot().blocked.length, 0, "not loaded before start");
+    await again.engine.start(); await cloud.settle(); await again.engine.flush();
+    assert.equal(again.fs.files.get("账/明细/1.md"), "一"); assert.deepEqual(again.engine.snapshot().blocked, []);
+  });
+  await test("write failures wait ten minutes between downloads and retry immediately after a restart", async () => {
+    const cloud = new FakeCloud(), a = device(cloud, "a"), fs = new DeviceVault();
+    const path = "notes/blocked.md", token = await pathToken(key, path);
+    let downloads = 0, now = 0, diskFull = true;
+    const client = cloud.client("b"), downloadUrls = client.downloadUrls.bind(client);
+    client.downloadUrls = async files => {
+      downloads += files.filter(file => file.path === token).length;
+      return downloadUrls(files);
+    };
+    const writeBinary = fs.writeBinary.bind(fs);
+    fs.writeBinary = async (file, data) => {
+      if (file === path && diskFull) throw new Error("ENOSPC: no space left on device");
+      await writeBinary(file, data);
+    };
+    const clock = { now: () => now };
+    const b = device(cloud, "b", scope(), client, fs, memoryState(), memoryBase(), clock);
+    a.fs.files.set(path, "remote");
+    await a.engine.start();
+    await b.engine.start();
+    assert.equal(downloads, 1, "the first failure is not redownloaded in the same round");
+    assert.equal(b.engine.snapshot().phase, "idle");
+    assert.deepEqual(b.engine.snapshot().blocked, [{ path, reason: "write-failed" }]);
+
+    await b.engine.flush();
+    await b.engine.flush();
+    now = 599_999;
+    await b.engine.flush();
+    assert.equal(downloads, 1, "sync rounds before ten minutes leave the file queued");
+    now = 600_000;
+    await b.engine.flush();
+    assert.equal(downloads, 2, "the first round at ten minutes retries");
+    await b.engine.flush();
+    assert.equal(downloads, 2, "another failed write starts a fresh cooldown");
+
+    diskFull = false;
+    b.engine.stop();
+    const restarted = device(cloud, "b", b.scope, client, fs, b.state, b.base, clock);
+    await restarted.engine.start();
+    assert.equal(downloads, 3, "the cooldown does not survive a restart");
+    assert.equal(fs.files.get(path), "remote");
+    assert.deepEqual(restarted.engine.snapshot().blocked, []);
+  });
   console.log(JSON.stringify({ wholeVault: { passed, failed: failures.length, failures } }));
   if (failures.length) throw new Error(`${failures.length} whole-vault regressions failed`);
 }

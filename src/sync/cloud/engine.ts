@@ -40,6 +40,7 @@ export interface CloudSyncEngineOptions {
 }
 /** Paths the user changed this recently go first, one by one, ahead of any backlog. */
 const HOT_WINDOW_MS = 30_000, HOT_MAX = 8;
+const WRITE_RETRY_INTERVAL_MS = 10 * 60_000;
 /** put-batch limits: the service accepts 64 files and a 2 MB body (base64 inflates by a third). */
 const BATCH_FILES = 64, BATCH_BYTES = 1_200_000;
 /** Stored hash of a synced folder marker (folders have no content). */
@@ -61,7 +62,12 @@ export interface CloudSyncStatus {
   /** The note currently being transferred, so editors can show their own progress. */
   readonly activePath: string | null;
   readonly activeDirection: "up" | "down" | null;
+  /** Downloads this device could not write (a file stands where a folder must go, a disk error); the rest keep syncing. */
+  readonly blocked?: readonly CloudBlockedPath[];
 }
+export interface CloudBlockedPath { readonly path: string; readonly reason: "name-conflict" | "write-failed" }
+/** A file in the way of a folder this device must create; the user has to rename or move it. */
+export class CloudPathBlockedError extends Error { constructor(readonly path: string) { super("LOCAL_PATH_CONFLICT"); } }
 interface Entry {
   token: string;
   /** This device's upload revision; remote writers have independent revision clocks. */
@@ -83,8 +89,9 @@ interface Entry {
   republish?: boolean;
 }
 interface Deferred { path: string; change: CloudChange }
-interface EngineState { version: 2; cursor: number; keyEpoch: number; entries: Record<string, Entry>; pending: string[]; deferred: Record<string, Deferred>; replayCursor?: number }
-const emptyState = (keyEpoch = 0): EngineState => ({ version: 2, cursor: 0, keyEpoch, entries: {}, pending: [], deferred: {} });
+interface Blocked { path: string; reason: CloudBlockedPath["reason"]; change: CloudChange }
+interface EngineState { version: 2; cursor: number; keyEpoch: number; entries: Record<string, Entry>; pending: string[]; deferred: Record<string, Deferred>; blocked: Record<string, Blocked>; replayCursor?: number }
+const emptyState = (keyEpoch = 0): EngineState => ({ version: 2, cursor: 0, keyEpoch, entries: {}, pending: [], deferred: {}, blocked: {} });
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 const refKey = (change: CloudChange) => `${change.deviceId}\0${change.path}`;
 const durableChange = (change: CloudChange): CloudChange => ({ deviceId: change.deviceId, path: change.path, rev: change.rev, size: change.size, sha256: change.sha256, deleted: change.deleted, cursor: change.cursor, ...(change.meta ? { meta: change.meta } : {}) });
@@ -92,7 +99,7 @@ const durableChange = (change: CloudChange): CloudChange => ({ deviceId: change.
 /** One serialized loop owns scans, cursor reads, deferred applies and acknowledged uploads. */
 export class CloudSyncEngine {
   private state = emptyState();
-  private status: CloudSyncStatus = { phase: "stopped", lastError: null, retryAt: null, usedBytes: 0, quotaBytes: 0, pending: 0, lastSyncAt: null, cursor: 0, live: false, conflicts: 0, nearQuota: false, activePath: null, activeDirection: null };
+  private status: CloudSyncStatus = { phase: "stopped", lastError: null, retryAt: null, usedBytes: 0, quotaBytes: 0, pending: 0, lastSyncAt: null, cursor: 0, live: false, conflicts: 0, nearQuota: false, activePath: null, activeDirection: null, blocked: [] };
   private readonly listeners = new Set<() => void>();
   private readonly dirty = new Set<string>();
   private readonly generations = new Map<string, number>();
@@ -119,7 +126,10 @@ export class CloudSyncEngine {
   private smallLimit: number;
   private readOnly = false;
   private readonly hot = new Map<string, number>();
+  private readonly writeAttempts = new WeakMap<Blocked, number>();
   private batchUnsupported = false;
+  /** Decrypted path of the change being applied, so a failure can name it. */
+  private applyingPath: string | null = null;
   constructor(private readonly options: CloudSyncEngineOptions) {
     this.timers = options.timers ?? windowTimers(); this.now = options.now ?? (() => Date.now()); this.smallLimit = options.smallFileLimit ?? 65_536;
   }
@@ -197,7 +207,7 @@ export class CloudSyncEngine {
     await this.ensureKeyCheck(); await this.options.onReady?.(); this.initialized = true;
   }
   private async resetState(epoch: number): Promise<void> {
-    this.state = emptyState(epoch); this.dirty.clear(); this.tokenPaths.clear(); this.scanRequested = true; this.replayRequested = false; await this.saveState();
+    this.state = emptyState(epoch); this.dirty.clear(); this.tokenPaths.clear(); this.scanRequested = true; this.replayRequested = false; this.publishBlocked(); await this.saveState();
   }
   private indexPath(path: string): void { this.casePaths.set(path.normalize("NFC").toLowerCase(), path); }
   private async scanLocal(): Promise<void> {
@@ -265,6 +275,7 @@ export class CloudSyncEngine {
     await this.pull();
     if (this.replayRequested || this.state.replayCursor !== undefined) { this.state.replayCursor ??= 0; this.replayRequested = false; await this.replay(); }
     for (const item of Object.values(this.state.deferred).sort((a, b) => a.change.cursor - b.change.cursor)) if (this.receives(item.path)) await this.apply(item.change);
+    await this.retryBlocked();
     if (!this.readOnly) await this.push();
     await this.saveState();
   }
@@ -355,7 +366,7 @@ export class CloudSyncEngine {
       if (page.keyEpoch !== this.state.keyEpoch) { await this.resetState(page.keyEpoch); await this.scanLocal(); continue; }
       for (const change of page.changes) {
         if (change.deviceId === this.options.deviceId) await this.observeOwn(change);
-        else { await this.apply(change); changed = true; }
+        else { await this.applyOrBlock(change); changed = true; }
         // Only manifests actually processed here advance the download cursor. Never upload receipts.
         this.state.cursor = Math.max(this.state.cursor, change.cursor);
       }
@@ -369,7 +380,7 @@ export class CloudSyncEngine {
     let cursor = this.state.replayCursor ?? 0;
     for (;;) {
       const page = await this.options.client.changes(cursor);
-      for (const change of page.changes) { if (change.deviceId === this.options.deviceId) await this.observeOwn(change); else await this.apply(change, true); }
+      for (const change of page.changes) { if (change.deviceId === this.options.deviceId) await this.observeOwn(change); else await this.applyOrBlock(change, true); }
       if (!page.more) { delete this.state.replayCursor; break; }
       cursor = page.next; this.state.replayCursor = cursor; await this.saveState();
     }
@@ -433,6 +444,7 @@ export class CloudSyncEngine {
       delete this.state.deferred[refKey(change)]; this.replayRequested = true; this.again = true; return;
     }
     const { path, body } = await decryptEntry(this.options.key, blob);
+    this.applyingPath = path;
     if (!cloudPathAllowed(path, this.options.ignoredRoots)) return;
     if ((await openMeta(this.options.key, change.meta))?.folder) { await this.applyFolder(path, change); return; }
     if (!this.receives(path)) { this.defer(path, change); return; }
@@ -638,8 +650,72 @@ export class CloudSyncEngine {
   wake(): void { if (!this.started || this.rateLimitUntil !== null) return; void this.sync().then(() => this.openLive()); }
   private async applyFolder(path: string, change: CloudChange): Promise<void> {
     if (!this.folderInScope(path)) { this.entry(path, change.path).folder = true; this.applied(path, this.state.entries[path], change); return; }
-    let current = ""; for (const part of path.split("/")) { current = current ? `${current}/${part}` : part; if (!await this.options.fs.exists(current)) { await this.options.fs.mkdir(current); this.options.onLocalWrite?.(current); } this.indexPath(current); }
+    await this.ensureFolderPath(path, true);
     const entry = this.entry(path, change.path); entry.folder = true; entry.sha256 = FOLDER_HASH; entry.localEdit = false; this.applied(path, entry, change);
+  }
+  /**
+   * Creates every folder on the way. A file standing where a folder must go is replaced only when it is empty
+   * (older builds wrote empty folder markers as 0-byte files); any other file blocks this path for the user.
+   */
+  private async ensureFolderPath(folder: string, announce: boolean): Promise<void> {
+    let current = "";
+    for (const part of folder.split("/").filter(Boolean)) {
+      current = current ? `${current}/${part}` : part;
+      const stat = await this.options.fs.stat(current);
+      if (stat?.type === "file") {
+        // An empty file holds no content to lose; anything else stays and blocks.
+        if (stat.size !== 0) throw new CloudPathBlockedError(current);
+        await this.options.fs.remove(current); this.options.onLocalWrite?.(current);
+        const entry = this.state.entries[current]; if (entry) { entry.sha256 = ""; delete entry.attempt; }
+        this.dirty.delete(current);
+        await this.options.base.remove(current);
+      }
+      if (stat?.type !== "folder") { await this.options.fs.mkdir(current); if (announce) this.options.onLocalWrite?.(current); }
+      this.indexPath(current);
+    }
+  }
+  /** Service, network, key and rate-limit failures stop the round; a local write failure only sets this one change aside. */
+  private async applyOrBlock(change: CloudChange, replaying = false): Promise<void> {
+    this.applyingPath = null;
+    try { await this.apply(change, replaying); }
+    catch (error) {
+      if (error instanceof CloudApiError || error instanceof CloudNetworkError || error instanceof SyncDecryptError || isCloudRateLimited(error)) throw error;
+      this.block(change, error);
+      return;
+    }
+    const ref = refKey(change), blocked = this.state.blocked[ref];
+    if (blocked?.reason === "write-failed" && blocked.change.rev <= change.rev) delete this.state.blocked[ref];
+  }
+  private block(change: CloudChange, error: unknown): void {
+    // A name clash names the file in the way (what the user must move); other failures name the download.
+    const clash = error instanceof CloudPathBlockedError, path = clash ? error.path : this.applyingPath ?? change.path;
+    this.options.onError?.(error);
+    const blocked: Blocked = { path, reason: clash ? "name-conflict" : "write-failed", change: durableChange(change) };
+    if (!clash) this.writeAttempts.set(blocked, this.now());
+    this.state.blocked[refKey(change)] = blocked;
+    this.publishBlocked();
+  }
+  /** File clashes can recover on the next round. Local write failures wait before downloading again. */
+  private async retryBlocked(): Promise<void> {
+    for (const [ref, item] of Object.entries(this.state.blocked).sort((a, b) => a[1].change.cursor - b[1].change.cursor)) {
+      if (item.reason === "name-conflict") {
+        const stat = await this.options.fs.stat(item.path);
+        if (stat?.type === "file" && stat.size > 0) continue;
+        delete this.state.blocked[ref];
+      } else {
+        const lastAttempt = this.writeAttempts.get(item), now = this.now();
+        if (lastAttempt !== undefined && now - lastAttempt < WRITE_RETRY_INTERVAL_MS) continue;
+        this.writeAttempts.set(item, now);
+      }
+      await this.applyOrBlock(item.change);
+    }
+    this.publishBlocked();
+  }
+  private publishBlocked(): void {
+    // Many downloads behind one clashing file show as that one file.
+    const shown = new Map<string, CloudBlockedPath>();
+    for (const { path, reason } of Object.values(this.state.blocked)) shown.set(`${reason}\0${path}`, { path, reason });
+    this.set({ blocked: [...shown.values()] });
   }
   /** Removes the folder only when nothing is left in it; true when it is gone. */
   private async removeEmptyFolder(path: string): Promise<boolean> {
@@ -665,8 +741,7 @@ export class CloudSyncEngine {
     return new Uint8Array(await this.options.fs.readBinary(path));
   }
   private async writeBytes(path: string, bytes: Uint8Array): Promise<void> {
-    const slash = path.lastIndexOf("/"), parent = slash < 0 ? "" : path.slice(0, slash); let current = "";
-    for (const part of parent.split("/").filter(Boolean)) { current = current ? `${current}/${part}` : part; if (!await this.options.fs.exists(current)) await this.options.fs.mkdir(current); this.indexPath(current); }
+    await this.ensureFolderPath(parentOf(path), false);
     await this.options.fs.writeBinary(path, new Uint8Array(bytes).buffer); this.indexPath(path); this.options.onLocalWrite?.(path);
   }
   private async writeConflict(path: string, body: Uint8Array, deviceId: string): Promise<void> {
@@ -677,7 +752,7 @@ export class CloudSyncEngine {
   private loadState(): void {
     const raw = this.options.state.load() as Partial<EngineState> | null;
     if (raw && typeof raw.cursor === "number" && raw.entries && typeof raw.entries === "object") {
-      this.state = { ...emptyState(), ...raw, version: 2, entries: structuredClone(raw.entries), deferred: raw.deferred ?? {}, pending: raw.pending ?? [] };
+      this.state = { ...emptyState(), ...raw, version: 2, entries: structuredClone(raw.entries), deferred: raw.deferred ?? {}, blocked: raw.blocked ?? {}, pending: raw.pending ?? [] };
       this.replayRequested = raw.version !== 2 || raw.replayCursor !== undefined;
       if (raw.version !== 2) this.state.replayCursor = 0;
       for (const [path, entry] of Object.entries(this.state.entries)) {
@@ -686,7 +761,7 @@ export class CloudSyncEngine {
       }
       for (const path of this.state.pending) if (this.inScope(path)) this.dirty.add(path);
     }
-    this.set({ cursor: this.state.cursor });
+    this.set({ cursor: this.state.cursor }); this.publishBlocked();
   }
   private async saveState(): Promise<void> {
     this.state.pending = [...this.dirty]; await this.options.state.save(JSON.parse(JSON.stringify(this.state))); this.set({ cursor: this.state.cursor });

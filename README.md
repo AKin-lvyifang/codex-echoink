@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://obsidian.md/plugins?id=codex-echoink"><img src="https://img.shields.io/badge/dynamic/json?logo=obsidian&color=7C3AED&label=downloads&query=%24%5B%22codex-echoink%22%5D.downloads&url=https%3A%2F%2Fraw.githubusercontent.com%2Fobsidianmd%2Fobsidian-releases%2Fmaster%2Fcommunity-plugin-stats.json&style=flat-square" alt="Downloads from Obsidian community plugins"></a>
-  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.9.5"><img src="https://img.shields.io/badge/version-2.9.5-0EA5E9?style=flat-square" alt="Version 2.9.5"></a>
+  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.9.6"><img src="https://img.shields.io/badge/version-2.9.6-0EA5E9?style=flat-square" alt="Version 2.9.6"></a>
   <img src="https://img.shields.io/badge/platform-Desktop%20%2B%20Mobile%20Beta-16A34A?style=flat-square" alt="Desktop and Mobile Beta">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20base%20%2B%20Commercial%20PRO-475569?style=flat-square" alt="MIT base + Commercial PRO — see LICENSE"></a>
 </p>
@@ -169,7 +169,7 @@ The plugin file exceeds Obsidian Sync Standard's 5 MB per-file limit. Install or
 
 ## What's new
 
-**2.9.5** (2026-11-25) — A redesigned workbench, update gift, AI points in chat, and Diary Persona. See the [changelog](CHANGELOG.md) and [releases](https://github.com/AKin-lvyifang/codex-echoink/releases).
+**2.9.6** (2026-11-28) — Fixed cloud sync interruptions, stalled knowledge upgrades, and inbox counts. See the [changelog](CHANGELOG.md) and [releases](https://github.com/AKin-lvyifang/codex-echoink/releases).
 
 ## License
 

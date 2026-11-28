@@ -55,7 +55,7 @@ export async function runKnowledgePageUiTests(): Promise<void> {
     rejectGap: async (_map: string, domain: string, gap: string) => { systemActions.push(`reject:${domain}:${gap}`); },
     acceptPlacement: async (_map: string, domain: string, entry: string, branch: string) => { systemActions.push(`place:${domain}:${entry}:${branch}`); },
   });
-  const snapshot: any = { generatedAt: Date.now(), bindings: {roles:{wiki:{enabled:true},inbox:{writePath:null}}}, dashboard: null, health: { assessment: "uninitialized", status:"unknown", score: 0 }, weekly: { added: 2, organized: 1, unknownCreatedAtCount: 0 },
+  const snapshot: any = { inboxPendingCount: null, generatedAt: Date.now(), bindings: {roles:{wiki:{enabled:true},inbox:{writePath:null}}}, dashboard: null, health: { assessment: "uninitialized", status:"unknown", score: 0 }, weekly: { added: 2, organized: 1, unknownCreatedAtCount: 0 },
     activityDays: [{ date: "2026-10-18", added: 2, organized: 1, total: 3 }],
     directories: [
       { role: "raw", state: "ready", count: 3, unit: "份", latestMtime: 1, roots: [{ path: "Sources", state: "ready", count: 3 }] },
@@ -73,6 +73,33 @@ export async function runKnowledgePageUiTests(): Promise<void> {
   assert.equal(root.querySelectorAll(".knowledge-metric").length, 5);
   assert.equal(root.querySelector(".knowledge-metric-number strong")!.textContent, "—", "Uninitialized health never displays a fake zero");
   assert.equal(root.querySelectorAll(".knowledge-directory-row").length, 0);
+  const maintenanceListeners = new Set<(snapshot: KnowledgeActivitySnapshot) => void>();
+  plugin.getKnowledgeActivitySource = () => ({ subscribe(listener: (snapshot: KnowledgeActivitySnapshot) => void) {
+    maintenanceListeners.add(listener);
+    return () => { maintenanceListeners.delete(listener); };
+  } });
+  view.subscribe();
+  try {
+    const inboxValue = () => root.querySelectorAll(".knowledge-metric-number strong")[4]?.textContent;
+    const inboxDirectory = { ...snapshot.directories[3], state: "ready", count: 1 };
+    next = { ...snapshot, inboxPendingCount: 1, directories: [...snapshot.directories.slice(0, 3), inboxDirectory] };
+    await view.refresh();
+    assert.equal(inboxValue(), "1");
+    assert.match(root.querySelector(".knowledge-map-empty")!.textContent!, /收件箱有 1 份资料还没整理/u);
+    next = { ...next, inboxPendingCount: 0 };
+    const completed = { primary: null, other: null, maintenance: [{ status: "completed" } as MaintenanceActivity] };
+    for (const notify of maintenanceListeners) notify(completed);
+    await tick();
+    assert.equal(inboxValue(), "0", "a maintenance notification refreshes a still-open page with no source file event");
+    assert.match(root.querySelector(".knowledge-map-empty")!.textContent!, /还没有知识条目/u);
+    next = { ...next, inboxPendingCount: null };
+    await view.refresh();
+    assert.equal(inboxValue(), "—", "unknown pending total remains unknown");
+  } finally {
+    view.unsubscribe();
+    plugin.getKnowledgeActivitySource = () => undefined;
+    next = snapshot; await view.refresh();
+  }
   assert.deepEqual(
     Array.from(view.field("overview").children).slice(0, 8).map((element: any) => element.dataset.knowledge),
     ["header", "reminders", "upgrade", "locations", "metrics", "activity", "map", "recent"],
@@ -176,12 +203,14 @@ export async function runKnowledgePageUiTests(): Promise<void> {
   let upgrade: MaintenanceUpgradeSnapshot = { status: "scanning", counts: { sourceCount: 0, sourceStatusCount: 0, sourceLinkCount: 0, backlinkCount: 0, wikiCount: 0 } };
   let scanFails = false;
   const upgradeCalls: string[] = [];
+  const replacementPreview = { ...preview, id: "preview-after-abandon", automatic: [], issues: [], rootAdditions: [] };
   const service = { getDashboardSnapshot: async () => snapshot.dashboard, getMaintenanceRecords: async () => [],
     getUpgradeSnapshot: async () => { if (scanFails) throw new Error("旧目录暂时无法读取"); return upgrade; },
     previewUpgrade: async () => { upgradeCalls.push("preview"); return preview; },
     confirmUpgrade: async (id: string) => { upgradeCalls.push(`confirm:${id}`); return upgrade = { status: "running", counts, recordId: "upgrade-record", taskId: "upgrade-task", preview }; },
     stopUpgrade: async () => { upgradeCalls.push("stop"); upgrade = { ...upgrade, status: "interrupted", completed: { sources: 1, links: 2, wiki: 1 }, message: "已停止，已补好的属性会保留。" }; },
-    resumeUpgrade: async () => { upgradeCalls.push("resume"); return upgrade = { ...upgrade, status: "completed", completed: { sources: 2, links: 4, wiki: 3 }, preview, message: "升级完成。" }; } };
+    resumeUpgrade: async () => { upgradeCalls.push("resume"); return upgrade = { ...upgrade, status: "completed", completed: { sources: 2, links: 4, wiki: 3 }, preview, message: "升级完成。" }; },
+    abandonUpgrade: async () => { upgradeCalls.push("abandon"); return upgrade = { status: "ready", counts, preview: replacementPreview }; } };
   plugin.getKnowledgeSurfaceService = () => service;
   const dataHost: any = { app: { vault: { adapter: {} } }, settings: {}, getKnowledgeSurfaceService: () => service };
   assert.equal((await loadKnowledgePageData(dataHost, async () => snapshot.links)).upgrade?.status, "scanning");
@@ -221,6 +250,7 @@ export async function runKnowledgePageUiTests(): Promise<void> {
   await view.upgradeAction("confirm"); assert.equal(upgradeCalls.at(-1), "confirm:preview-current");
   assert.equal(root.querySelectorAll(".knowledge-upgrade-progress .echoink-maintenance-progress-bar").length, 1);
   assert.equal(root.querySelector('[data-upgrade-action="stop"]')?.textContent, "停止");
+  assert.equal(root.querySelector('[data-upgrade-action="abandon"]'), null);
   await view.upgradeAction("stop"); assert.match(view.field("secondary").textContent, /已补 1 篇资料状态 · 2 条链接 · 1 页 Wiki 类型/u);
   assert.equal(root.querySelector('[data-upgrade-action="resume"]')?.textContent, "继续升级");
   const upgradeReason = "《旧资料》已有同名属性，原值保留，请核对后继续。";
@@ -232,6 +262,9 @@ export async function runKnowledgePageUiTests(): Promise<void> {
   assert.equal(view.field("secondary").querySelector(".knowledge-upgrade-review p")!.textContent, "下面这些资料请你再看一眼，也可以之后再整理。原文件都保留了，升级已补好的内容不受影响。");
   assert.doesNotMatch(view.field("secondary").querySelector(".knowledge-upgrade-review")!.textContent!, /失败页/u);
   assert.match(view.field("secondary").textContent, /《失败页》：类型判断未完成/u);
+  assert.equal(view.field("secondary").querySelector<HTMLDetailsElement>("details")?.open, true);
+  assert.equal(view.field("secondary").querySelector<HTMLDetailsElement>(".knowledge-upgrade-review")?.open, false);
+  assert.equal(root.querySelector('[data-upgrade-action="abandon"]')?.textContent, "结束升级");
   activitySnapshot = { primary: null, other: null, maintenance: [] };
   await view.upgradeAction("resume"); assert.match(view.field("secondary").textContent, /已补 2 篇资料状态 · 4 条链接 · 3 页 Wiki 类型/u);
   assert.doesNotMatch(view.field("secondary").textContent, /生成.*Wiki/u);
@@ -240,6 +273,11 @@ export async function runKnowledgePageUiTests(): Promise<void> {
   activitySnapshot = { primary: null, other: null, maintenance: [completedActivity] }; view.renderSecondary();
   assert.equal((view.field("secondary").textContent.match(/2 篇资料状态/gu) ?? []).length, 1, "completed counts are shown once");
   assertReviewCopy();
+  upgrade = { ...upgrade, status: "interrupted" }; view.snapshot.upgrade = upgrade; view.renderSecondary();
+  root.querySelector<HTMLButtonElement>('[data-upgrade-action="abandon"]')!.click(); await tick();
+  assert.equal(upgradeCalls.at(-1), "abandon");
+  assert.equal(view.upgradePreview.id, replacementPreview.id);
+  assert.match(view.field("secondary").textContent, /没有需要自动补的属性/u);
   view.openPage("overview"); upgrade = { status: "ready", counts: { sourceCount: 30, sourceStatusCount: 0, sourceLinkCount: 0, backlinkCount: 0, wikiCount: 0 } };
   await view.refreshUpgrade(); assert.equal(view.field("upgrade").hidden, true, "scanned source totals never create fictitious pending work");
   upgrade = { ...upgrade, preview: { ...preview, counts: upgrade.counts, automatic: [], rootAdditions: [] } };
@@ -258,12 +296,13 @@ export async function runKnowledgePageUiTests(): Promise<void> {
   const stale = view.refresh();
   (globalThis as any).__p8Load = async () => ({ ...snapshot, weekly: { ...snapshot.weekly, added: 9 } }); await view.refresh();
   finish(snapshot); await stale; assert.equal(view.snapshot.weekly.added, 9, "Late responses cannot overwrite new data");
-  view.subscribe(); assert.equal(subscriptions, 7); assert.equal(activityListeners.size, 1); assert.equal(systemListeners.size, 1);
+  const beforeSubscribe = subscriptions, beforeUnsubscribe = releases;
+  view.subscribe(); assert.equal(subscriptions - beforeSubscribe, 7); assert.equal(activityListeners.size, 1); assert.equal(systemListeners.size, 1);
   upgrade = { status: "running", counts, recordId: "upgrade-record", taskId: "upgrade-task", preview };
   activitySnapshot = { primary: upgradeActivity, other: null, maintenance: [upgradeActivity] };
   for (const listener of activityListeners) listener(activitySnapshot);
   await tick(); assert.match(view.field("upgrade").textContent, /查看升级/u);
-  view.unsubscribe(); assert.equal(releases, 7); assert.equal(activityListeners.size, 0); assert.equal(systemListeners.size, 0);
+  view.unsubscribe(); assert.equal(releases - beforeUnsubscribe, 7); assert.equal(activityListeners.size, 0); assert.equal(systemListeners.size, 0);
   const historicalUpgrade = { schemaVersion: 1, recordId: "upgrade-history", runId: "upgrade-history-run", originConversationId: "upgrade-history-task", at: Date.now(), date: "2026-10-22", summary: "升级旧知识", sources: [],
     result: { schema: "echoink.knowledge-maintenance-result.v1", status: "noop", notes: [], issues: [], assessments: [], systemPaths: [] },
     upgrade: { version: 1, phase: "completed", rootsRegistered: true, classifications: {}, skipped: {},

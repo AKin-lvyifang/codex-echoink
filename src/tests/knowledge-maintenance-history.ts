@@ -154,6 +154,13 @@ export async function runKnowledgeMaintenanceHistoryTests(): Promise<void> {
   const partialUpgrade = structuredClone(upgradeRecord); partialUpgrade.upgrade!.phase = "write"; partialUpgrade.upgrade!.writes["Wiki/已补类型.md"].done = false; partialUpgrade.upgrade!.skipped["Wiki/已补类型.md"] = "这页的类型尚未补完。";
   cleanup(); host.empty(); cleanup = renderKnowledgeMaintenanceRecordDetail(host, { zh: true, record: partialUpgrade, onBack() {}, onOpenPath: open });
   assert.match(host.textContent!, /没做完.*1 篇资料状态.*2 条链接.*未补完的文件.*类型尚未补完/us);
+  const cancelledUpgrade = structuredClone(partialUpgrade);
+  cancelledUpgrade.cancelled = true;
+  cancelledUpgrade.upgrade!.phase = "completed";
+  const [cancelledEntry] = mergeKnowledgeMaintenanceHistory([], [cancelledUpgrade]);
+  assert.equal(knowledgeMaintenanceHistoryStatus(cancelledEntry, true, cancelledUpgrade), "已取消");
+  cleanup(); host.empty(); cleanup = renderKnowledgeMaintenanceRecordDetail(host, { zh: true, record: cancelledUpgrade, onBack() {}, onOpenPath: open });
+  assert.match(host.textContent!, /已取消.*1 篇资料状态.*2 条链接.*未补完的文件.*类型尚未补完/us);
   assert.equal(JSON.stringify(upgradeRecord), upgradeBefore, "upgrade list/detail are read-only projections");
   cleanup(); host.remove();
   sibling.querySelector<HTMLButtonElement>("button")!.click(); assert.equal(siblingClicks, 1, "history disposer preserves unrelated Origin controls");

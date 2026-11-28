@@ -1,9 +1,8 @@
-import { RAW_DIGEST_REGISTRY_PATH, RAW_DIGEST_SCHEMA_VERSION, RAW_DIGEST_FIELDS, RAW_DIGEST_STATUS_DIGESTED, RAW_DIGEST_STATUS_PENDING_REINGEST, RAW_DIGEST_STATUS_FAILED, RAW_DIGEST_STATUS_PENDING_CALIBRATION, RAW_DIGEST_MANAGED_KEYS, normalizeRawDigestRegistry, emptyRawDigestRegistry,
+import { RAW_DIGEST_REGISTRY_PATH, RAW_DIGEST_SCHEMA_VERSION, RAW_DIGEST_FIELDS, RAW_DIGEST_STATUS_DIGESTED, RAW_DIGEST_STATUS_PENDING_REINGEST, RAW_DIGEST_STATUS_FAILED, RAW_DIGEST_STATUS_PENDING_CALIBRATION, RAW_DIGEST_MANAGED_KEYS, normalizeRawDigestRegistry, mergeRawDigestRegistries, rawDigestRegistryDirectories,
   isRawMarkdownPath, canonicalRawMarkdownForDigest, rawDigestRecordFromText, rawDigestFrontmatterKey as frontmatterKey,
   type RawDigestFrontmatterRecord, type RawDigestRegistryEntry, type RawDigestRegistry } from "./raw-digest-core";
 export * from "./raw-digest-core";
-import { resolveKnowledgePath, knowledgeRootEntries, knowledgeRootRole, knowledgePrivateRoot, getKnowledgeFolderBindings } from "./root-paths";
-import { knowledgeOutputLocation } from "./folder-bindings";
+import { resolveKnowledgePath, knowledgeRootEntries, knowledgePrivateRoot, getKnowledgeFolderBindings } from "./root-paths";
 import { getDesktopFsPromises } from "../platform/desktop-filesystem";
 import { getDesktopPath } from "../platform/desktop-paths";
 
@@ -98,14 +97,7 @@ export interface RawDigestRegistrySource {
 export async function readRawDigestRegistrySources(vaultPath: string, strict = false): Promise<RawDigestRegistrySource[]> {
   const privateRoot = knowledgePrivateRoot(vaultPath);
   const bindings = getKnowledgeFolderBindings(vaultPath);
-  const roots = [...new Set([
-    knowledgeOutputLocation(bindings, "answer").directory,
-    knowledgeOutputLocation(bindings, "generation").directory,
-    // Read old receipt stores without treating the whole Raw collection as output.
-    ...(bindings?.roles.outputs.readPaths ?? []),
-    ...knowledgeRootEntries(vaultPath).filter(root => knowledgeRootRole(root) === "outputs").sort(),
-    "outputs", "Outputs"
-  ])];
+  const roots = rawDigestRegistryDirectories(bindings, knowledgeRootEntries(vaultPath));
   const candidates = [
     ...(privateRoot ? [{ absolute: path.join(privateRoot, "processed-sources.json"), origin: "private" as const, root: privateRoot }] : []),
     ...roots.map(root => ({ absolute: path.join(vaultPath, root, ".raw-digest-registry.json"), origin: "legacy" as const, root }))
@@ -140,23 +132,8 @@ export async function readRawDigestRegistrySources(vaultPath: string, strict = f
   return sources;
 }
 
-/** Private receipts win. Same-level stores use receipt time, store time, then stable root order. */
 export async function readRawDigestRegistry(vaultPath: string, strict = false): Promise<RawDigestRegistry> {
-  const result = emptyRawDigestRegistry();
-  const selected = new Map<string, { priority: number; receiptAt: number; storeAt: number }>();
-  for (const source of await readRawDigestRegistrySources(vaultPath, strict)) {
-    const priority = source.origin === "private" ? 1 : 0;
-    const storeAt = Date.parse(source.registry.updatedAt) || 0;
-    if (storeAt > (Date.parse(result.updatedAt) || 0)) result.updatedAt = source.registry.updatedAt;
-    for (const [key, entry] of Object.entries(source.registry.entries)) {
-      const previous = selected.get(key), receiptAt = entry.digestedAt;
-      if (previous && (previous.priority > priority || (previous.priority === priority
-        && (previous.receiptAt > receiptAt || (previous.receiptAt === receiptAt && previous.storeAt >= storeAt))))) continue;
-      result.entries[key] = entry;
-      selected.set(key, { priority, receiptAt, storeAt });
-    }
-  }
-  return result;
+  return mergeRawDigestRegistries(await readRawDigestRegistrySources(vaultPath, strict));
 }
 
 export async function writeRawDigestRegistry(vaultPath: string, registry: RawDigestRegistry): Promise<void> {

@@ -67,7 +67,8 @@ export const CLOUD_SYNC_CODES = {
   DECRYPT: ["同步密码不正确或资料无法解密，本机文件未改动。请重新输入原同步密码。", "The sync password is incorrect or these files cannot be decrypted. Local files are unchanged. Enter the original sync password again."],
   KEY_CACHE: ["本机保存的同步凭据无法读取。请关闭云同步后重新输入密码开启。", "The saved sync credential cannot be read. Turn cloud sync off, then enter your password to turn it on again."],
   FILE_TRANSFER: withNext(["文件未能完整传输。", "The file transfer could not be completed."], NEXT.checkNetwork),
-  UNKNOWN: withNext(["本次同步未能完成，本机文件已保留。", "Sync could not be completed. Local files are kept."], NEXT.retryOrReport)
+  LOCAL_WRITE: withNext(["文件未能写入本机。", "A file could not be written to this device."], NEXT.retryLater),
+  UNKNOWN: withNext(["本次同步未能完成，本机文件已保留。", "Sync could not be completed. Local files are kept."], NEXT.retryOrContact)
 } as const satisfies Record<string, ErrorCopy>;
 
 export type CloudSyncCode = keyof typeof CLOUD_SYNC_CODES;

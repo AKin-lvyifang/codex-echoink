@@ -12,6 +12,7 @@ export const NEXT = {
   reloadPlugin: ["请重新加载插件。", "Reload the plugin."],
   retryOrReload: ["请重试；如问题持续，请重新加载插件。", "Try again; if the problem persists, reload the plugin."],
   retryOrReport: ["请稍后重试；如问题持续，请点击“上报问题”。", "Try again later; if the problem persists, click Report a problem."],
+  retryOrContact: ["请稍后重试；如问题持续，请联系我们。", "Try again later; if the problem persists, contact us."],
   retryOrReopen: ["请重试；如问题持续，请重新打开 EchoInk。", "Try again; if the problem persists, reopen EchoInk."],
   continueTask: ["请点击“继续”重试。", "Click Continue to try again."],
   report: ["请点击“上报问题”。", "Click Report a problem."],

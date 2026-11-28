@@ -110,6 +110,7 @@ export interface MaintenanceUpgradePlan {
 }
 export interface MaintenanceUpgradePlanInput {
   files: readonly MaintenanceUpgradeFile[];
+  rawRoots?: readonly string[];
   evidence?: Readonly<Record<string, import("./maintenance-source-state").MaintenanceSourceLegacyEvidence>>;
   rootAdditions?: readonly MaintenanceUpgradeRootAddition[];
   bindingRevision: number;
@@ -182,6 +183,7 @@ export interface MaintenanceUpgradeSurface {
   confirmUpgrade(previewId: string): Promise<MaintenanceUpgradeSnapshot>;
   stopUpgrade(): Promise<void>;
   resumeUpgrade(): Promise<MaintenanceUpgradeSnapshot>;
+  abandonUpgrade(): Promise<MaintenanceUpgradeSnapshot>;
 }
 export interface MaintenanceUpgradeActivityCounts {
   sourceTotal: number;

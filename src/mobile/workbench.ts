@@ -3,6 +3,9 @@ import { requireModuleOwner } from "../agents/registry";
 import { TFile, parseYaml, type App, type EventRef } from "obsidian";
 import { GENERAL_ASSISTANT_ID, type AgentModuleId } from "../agents/types";
 import type { TaskDraft } from "../agents/task-workspace";
+import { isInboxSourcePending, type InboxMaintenanceEvidence } from "../knowledge-base/maintenance-source-state";
+import { latestMaintenanceSourceStates, type KnowledgeMaintenanceRecord } from "../knowledge-base/maintenance-record";
+import { isMaintenanceSourceCandidate, mergeRawDigestRegistries, normalizeRawDigestRegistry, rawDigestRegistryDirectories } from "../knowledge-base/raw-digest-core";
 import { classifyKnowledgePath } from "../knowledge-base/folder-bindings";
 import { resolveKnowledgePathFromRoots } from "../knowledge-base/root-paths-core";
 import { KnowledgeLinkHealthService, validWorkbenchBindingRoots } from "../knowledge-base/link-health";
@@ -149,9 +152,38 @@ export class MobileWorkbenchService implements MobileWorkbenchPort {
     return value;
   }
   private async source(file: TFile): Promise<WorkbenchSourceFile> {
+    return (await this.readSource(file)).source;
+  }
+
+  private async readSource(file: TFile, keepMarkdown = false): Promise<{ source: WorkbenchSourceFile; markdown: string | null }> {
     const bytes = await this.app.vault.readBinary(file);
+    const markdown = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
     const digest = await crypto.subtle.digest("SHA-256", bytes);
-    return { path: file.path, bodyFingerprint: workbenchBodyFingerprint(new TextDecoder().decode(bytes), file.path), fingerprint: Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("") };
+    const fingerprint = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+    return { markdown: keepMarkdown ? markdown : null, source: { path: file.path, bodyFingerprint: workbenchBodyFingerprint(markdown, file.path), fingerprint } };
+  }
+
+  private async readInboxMaintenanceEvidence(): Promise<InboxMaintenanceEvidence> {
+    const settings = this.settings().knowledgeBase;
+    const adapter = this.app.vault.adapter;
+    const privateRoot = `${this.root}/pi-agent-product-v1/knowledge`;
+    const recordsPath = `${privateRoot}/records`;
+    const paths = await adapter.exists(recordsPath) ? (await adapter.list(recordsPath)).files : [];
+    const recordIds = paths.flatMap(path => {
+      const name = path.slice(recordsPath.length + 1);
+      return path.startsWith(`${recordsPath}/`) && /^maintenance-[a-f0-9]{32}\.json$/u.test(name) ? [name.slice(0, -5)] : [];
+    });
+    const records: KnowledgeMaintenanceRecord[] = [];
+    for (const id of recordIds) records.push(await this.services().readMaintenanceRecord(id));
+    const roots = rawDigestRegistryDirectories(settings.folderBindings, this.app.vault.getRoot().children.map(file => file.name));
+    const stores = [{ path: `${privateRoot}/processed-sources.json`, origin: "private" as const },
+      ...roots.filter(safePath).map(root => ({ path: `${root}/.raw-digest-registry.json`, origin: "legacy" as const }))];
+    const registries: Parameters<typeof mergeRawDigestRegistries>[0][number][] = [];
+    for (const store of stores) {
+      const text = await readMobileFile(adapter, store.path);
+      if (text !== null) registries.push({ origin: store.origin, registry: normalizeRawDigestRegistry(JSON.parse(text), true) });
+    }
+    return { maintenance: latestMaintenanceSourceStates(records), registry: mergeRawDigestRegistries(registries).entries, previous: settings.processedSources };
   }
   private observeInbox(now: number): Promise<WorkbenchSourceFile[]> {
     const run = async () => {
@@ -186,9 +218,11 @@ export class MobileWorkbenchService implements MobileWorkbenchPort {
         }
         if (event.entered && !arriving.length) arrivals.set(event.to, event.at);
       }
-      const files = await Promise.all(this.app.vault.getFiles().filter(file => this.inRole(file.path, "inbox")).map(file => this.source(file)));
+      const guide = this.settings().knowledgeBase.folderBindings?.onboardingGuidePath;
+      const files = await Promise.all(this.app.vault.getFiles().filter(file => this.inRole(file.path, "inbox"))
+        .map(file => this.readSource(file, isMaintenanceSourceCandidate(file.path, guide))));
       const entries: Observations["scopes"][string]["entries"] = {};
-      for (const file of files) {
+      for (const { source: file } of files) {
         const observation = observed.get(file.path);
         const old = observation && (!observation.moved || observation.entry.fingerprint === file.fingerprint) ? observation.entry : undefined;
         const arrival = [...arrivals].filter(([path]) => within(file.path, path)).sort((a, b) => b[0].length - a[0].length)[0]?.[1];
@@ -203,7 +237,12 @@ export class MobileWorkbenchService implements MobileWorkbenchPort {
         try { if (backup && await adapter.exists(backup)) await adapter.remove(backup); } catch { /* Main copy was installed; leave recovery evidence. */ }
       }
       this.inboxEvents.splice(0, eventCount);
-      return files.flatMap(file => entries[file.path].enteredAt === undefined ? [] : [{ ...file, enteredAt: entries[file.path].enteredAt }]);
+      const arrived = files.filter(({ source }) => entries[source.path].enteredAt !== undefined);
+      const evidence = arrived.some(({ markdown }) => markdown !== null)
+        ? await this.readInboxMaintenanceEvidence() : null;
+      return arrived.filter(({ source, markdown }) => !evidence || markdown === null
+        || isInboxSourcePending(source.path, markdown, evidence))
+        .map(({ source }) => ({ ...source, enteredAt: entries[source.path].enteredAt }));
     };
     const pending = this.observationQueue.then(run, run); this.observationQueue = pending.catch(() => {}); return pending;
   }

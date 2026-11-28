@@ -1,8 +1,8 @@
-import { cloudFailureText, CLOUD_FAILURE_TEXT } from "../sync/cloud/messages";
+import { cloudBlockedText, cloudFailureText, CLOUD_FAILURE_TEXT } from "../sync/cloud/messages";
 import assert from "node:assert/strict";
 import { CloudSyncClient, CloudApiError, CloudNetworkError, cloudRetryDelay, type CloudChange, type CloudCommitStatus, type CloudFileRef, type CloudLiveHandlers, type CloudSyncClientPort } from "../sync/cloud/client";
 import { PBKDF2_ITERATIONS, deriveMasterKey, decryptEntry, encryptEntry, sha256Hex, type SyncMasterKey } from "../sync/cloud/crypto";
-import { CloudSyncEngine, type CloudBasePort, type CloudFs, type CloudStatePort } from "../sync/cloud/engine";
+import { CloudSyncEngine, type CloudBasePort, type CloudBlockedPath, type CloudFs, type CloudStatePort } from "../sync/cloud/engine";
 import { conflictCopyPath, threeWayMerge } from "../sync/cloud/merge";
 import { CloudSyncController } from "../sync/cloud/controller";
 import { noteSyncIndicator, vaultSyncIndicator } from "../sync/cloud/status-indicators";
@@ -68,6 +68,10 @@ export class DeviceVault extends FakeSyncVault implements CloudFs {
   readonly binaries = new Map<string, Uint8Array>();
   /** Edit times for conflict tests; unset paths report 0 like the plain fake vault. */
   readonly mtimes = new Map<string, number>();
+  /** Like a real disk: nothing can be created beneath a file. */
+  private fileAncestor(path: string): string | undefined { const parts = path.split("/"); for (let i = 1; i < parts.length; i++) { const at = parts.slice(0, i).join("/"); if (this.files.has(at)) return at; } return undefined; }
+  override write(path: string, data: string): Promise<void> { const at = this.fileAncestor(path); return at ? Promise.reject(new Error(`ENOTDIR: not a directory, open '${path}'`)) : super.write(path, data); }
+  override mkdir(path: string): Promise<void> { return this.files.has(path) || this.fileAncestor(path) ? Promise.reject(new Error(`EEXIST: file already exists, mkdir '${path}'`)) : super.mkdir(path); }
   override async stat(path: string) { const stat = await super.stat(path); return stat && stat.type === "file" && this.mtimes.has(path) ? { ...stat, mtime: this.mtimes.get(path)! } : stat; }
   async readBinary(path: string): Promise<ArrayBuffer> {
     if (!this.files.has(path)) throw new Error(`Missing ${path}`);
@@ -89,6 +93,16 @@ export async function runSyncCloudTests(): Promise<void> {
     assert.ok(!/[\u4e00-\u9fff]/.test(cloudFailureText(code, false)));
   }
   assert.ok(!cloudFailureText(new Error("ECONNREFUSED secret=DO_NOT_SHOW"),false).includes("secret"));
+  assert.equal(cloudFailureText(new Error("ENOTDIR: not a directory, open '/v/a/b.md'"), true), "文件未能写入本机。请稍后重试。", "disk errors name the local cause, not the catch-all");
+  assert.equal(cloudFailureText("LOCAL_WRITE", false), "A file could not be written to this device. Try again later.");
+  assert.equal(cloudFailureText("UNKNOWN", true), "本次同步未能完成，本机文件已保留。请稍后重试；如问题持续，请联系我们。");
+  assert.equal(cloudBlockedText([], true), null);
+  const clash = [{ path: "账/明细", reason: "name-conflict" }] as const;
+  assert.equal(cloudBlockedText(clash, true), "本机文件“账/明细”与云端文件夹同名，该文件夹未能写入。请重命名或移动该文件，之后将自动同步。");
+  assert.equal(cloudBlockedText(clash, false), 'Local file "账/明细" has the same name as a cloud folder, so that folder could not be written. Rename or move the file, and the folder will sync automatically.');
+  const failedWrites = [{ path: "a", reason: "write-failed" }, { path: "b", reason: "write-failed" }] as const;
+  assert.equal(cloudBlockedText(failedWrites, true), "“a”未能写入本机，下次同步时将重试。另有 1 个文件未能写入。");
+  assert.equal(cloudBlockedText(failedWrites, false), '"a" could not be written to this device. It will be retried on the next sync. 1 more file could not be written.');
 
   {
     const sent: string[] = [], pages: unknown[] = [], cursors: number[] = [];
@@ -214,6 +228,13 @@ export async function runSyncCloudTests(): Promise<void> {
       assert.equal(vaultSyncIndicator(view("offline"), true)?.text, "离线 · 2 个改动待上传");
       assert.equal(vaultSyncIndicator(view("offline"), true)?.warn, true);
       assert.equal(vaultSyncIndicator({ ...view("idle"), enabled: false }, true), null, "no status bar item while sync is off");
+      const blockedView = (blocked: readonly CloudBlockedPath[]) => {
+        const idle = view("idle");
+        return { ...idle, status: { ...idle.status, blocked } };
+      };
+      assert.equal(vaultSyncIndicator(blockedView(clash), false)?.text, "1 file not written");
+      assert.equal(vaultSyncIndicator(blockedView(failedWrites), false)?.text, "2 files not written");
+      assert.equal(vaultSyncIndicator(blockedView(failedWrites), true)?.text, "2 个文件未写入");
       assert.equal(noteSyncIndicator(view("syncing", "笔记/日记.md"), "笔记/日记.md", ports(), true)?.icon, "cloud-upload");
       assert.equal(noteSyncIndicator(view("syncing", "笔记/日记.md"), "笔记/别的.md", ports(), true)?.icon, "cloud-check");
       assert.equal(noteSyncIndicator(view("idle"), "笔记/日记.md", ports(true), true)?.icon, "cloud-pending");

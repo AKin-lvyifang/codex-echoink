@@ -28,11 +28,23 @@ export async function runKnowledgeMaintainP4Tests(root: string): Promise<void> {
   testMalformedPreviewMessages();
   testSourceScanLineEndings();
   testMapTypeScope();
+  testGeneratedRawIndexNavigation();
   const completedSourceReview = testCompletedSourceReview();
   const summary = testPlan();
   await testRegistryReaders(root);
   await fs.writeFile(path.join(root, "p4-core-result.json"), JSON.stringify({ passed: true, ...summary, completedSourceReview }, null, 2));
   console.log("Knowledge maintenance P4 core: PASS (priority, all registries, unique source relationships, byte patches, classification scope, idempotence)");
+}
+
+function testGeneratedRawIndexNavigation(): void {
+  const wiki = file("Wiki/index.md", "wiki", "# Wiki 知识索引\n\n<!-- echoink-onboarding-kb-init:start -->\n## EchoInk 知识库入口\n\n- 原始资料：[[raw/index|Raw 索引]]\n<!-- echoink-onboarding-kb-init:end -->\n");
+  const missing = file("Wiki/缺失来源.md", "wiki", "# 缺失来源\n\n## 来源\n[[raw/index]]\n[[raw/sub/index.md]]\n");
+  const base = buildMaintenanceUpgradePlan({ files: [wiki, missing], bindingRevision: 1 });
+  assert.deepEqual(base.issues.map(issue => issue.path), [missing.path, missing.path]);
+  const source = file("raw/术语表.md", "raw", "---\naliases: [index]\n---\n# 术语表\n");
+  const alias = file("Wiki/主题/别名.md", "wiki", "# 别名\n\n## 来源\n[[index]]\n");
+  const withAlias = buildMaintenanceUpgradePlan({ files: [wiki, alias, source], bindingRevision: 1 });
+  assert.deepEqual(withAlias.sourceItems[0].addTargetPaths, [alias.path], "the generated navigation must not match a source alias");
 }
 
 function testMapTypeScope(): void {

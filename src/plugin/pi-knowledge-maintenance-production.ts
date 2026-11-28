@@ -26,7 +26,7 @@ import { readRawDigestRegistry, writeRawDigestRegistry } from "../knowledge-base
 import { registerKnowledgePrivateRoot, knowledgePrivateRoot } from "../knowledge-base/root-paths";
 import { knowledgePathPolicy, knowledgePathRole, getKnowledgeFolderBindings, knowledgeRolePath, resolveKnowledgePath } from "../knowledge-base/root-paths";
 import { knowledgeErrorDetail } from "../knowledge-base/initialization-error";
-import { canonicalRawMarkdownForDigest, rawDigestFingerprint, isKnowledgeMaintenanceSourcePath } from "../knowledge-base/raw-digest";
+import { canonicalRawMarkdownForDigest, rawDigestFingerprint, isKnowledgeMaintenanceSourcePath, isMaintenanceSourceCandidate } from "../knowledge-base/raw-digest";
 
 import { isBilingualWikiFolder, wikiFolderEnglishId } from "../knowledge-base/wiki-folder-names";
 import { knowledgeMayCreateCategoryDirectory } from "../knowledge-base/folder-organization";
@@ -1120,7 +1120,7 @@ export async function privateMaintenanceSourceScope(vaultRoot: string, options: 
       const relative = `${root}/${entry.name}`;
       if (entry.name.startsWith(".") || entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) await walk(relative);
-      else if (entry.isFile() && relative !== bindings?.onboardingGuidePath && isKnowledgeMaintenanceSourcePath(relative) && ["raw", "inbox"].includes(knowledgePathRole(vaultRoot, relative) ?? "")) candidates.add(relative);
+      else if (entry.isFile() && isMaintenanceSourceCandidate(relative, bindings?.onboardingGuidePath) && ["raw", "inbox"].includes(knowledgePathRole(vaultRoot, relative) ?? "")) candidates.add(relative);
     }
   };
   for (const root of new Set(roots)) await walk(root);

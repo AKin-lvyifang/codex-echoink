@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { KnowledgeUpgradeService, createProductionKnowledgeUpgradeService, type KnowledgeUpgradeHost } from "../plugin/knowledge-upgrade-service";
 import { emptyKnowledgeFolderBindings, registerKnowledgeFolderBindings, registerKnowledgePrivateRoot, knowledgePathRole } from "../knowledge-base/root-paths";
-import { projectMaintenanceActivity, maintenanceCompletionText } from "../knowledge-base/maintenance-activity";
+import { projectMaintenanceActivity, maintenanceCompletionText, maintenanceTaskStateLabel, maintenanceTaskStatus } from "../knowledge-base/maintenance-activity";
 import { FileApprovalTicketStore } from "../harness/pi-native/tool-authorization";
 import { FileDomainReceiptStore } from "../harness/pi-native/domain-receipt-store";
 import { readPrivateMaintenanceRecords } from "../plugin/pi-knowledge-maintenance-production";
@@ -175,14 +175,119 @@ export async function runKnowledgeUpgradeServiceTests(root: string): Promise<voi
     report.push("checkup-reuses-upgrade-preview-confirm-stop-cold-resume-byte-preservation");
   }
   await productionDurability(path.join(root, "production"), report);
+  await retryChangedUpgrade(path.join(root, "changed-upgrade"));
+  report.push("changed-snapshot-model-retry-and-abandon-after-partial-write");
   await fs.writeFile(path.join(root, "service-result.json"), JSON.stringify({ passed: true, scenarios: report }, null, 2));
 }
 
+async function retryChangedUpgrade(vault: string) {
+  const wikiPath = "Wiki/待分类.md", pendingPath = "Wiki/待确认.md", rawPath = "raw/资料.md";
+  await put(vault, wikiPath, "# 修改前\n");
+  await put(vault, pendingPath, "---\n类型: 概念\n类型待确认: true\n---\n# 待确认\n");
+  await put(vault, rawPath, "# 已写资料\n");
+  const indexPath = "Wiki/index.md", legacyIssue = { path: indexPath, kind: "review" as const,
+    message: "没有找到来源“raw/index”对应的资料，原链接先保留，请你核对。" };
+  await put(vault, indexPath, "# Wiki 知识索引\n\n<!-- echoink-onboarding-kb-init:start -->\n- 原始资料：[[raw/index|Raw 索引]]\n<!-- echoink-onboarding-kb-init:end -->\n");
+  const records = new Map<string, KnowledgeMaintenanceRecord>(), statuses: string[] = [], classified: string[] = [];
+  let tasks = 0, failModel = false, editBeforeWork = true;
+  const editedWiki = "# 修改后\n", editedPending = "---\n类型: 工具 / 产品\n类型待确认: true\n---\n# 用户修改的待确认页\n";
+  const host: KnowledgeUpgradeHost = {
+    vaultRoot: vault, bindings: () => emptyKnowledgeFolderBindings(), records: async () => [...records.values()],
+    save: async record => { records.set(record.recordId, record); },
+    createTask: async () => `task-${++tasks}`,
+    taskStatus: async (_id, status) => { statuses.push(status); },
+    registerRoots: async () => {
+      if (editBeforeWork) {
+        editBeforeWork = false;
+        await put(vault, wikiPath, editedWiki);
+        await put(vault, pendingPath, editedPending);
+      }
+      return 0;
+    },
+    classify: async item => {
+      classified.push(item.content);
+      if (failModel) throw new KnowledgeUpgradeClassificationError("类型判断失败", "invalid-json", "length");
+      return { type: "概念", uncertain: false };
+    },
+    write: async write => {
+      assert.equal(sha(await fs.readFile(path.join(vault, write.path), "utf8")), write.expectedVersion);
+      await put(vault, write.path, write.content);
+      return { done: true, revision: sha(write.content) };
+    },
+    changed() {}, notice() {},
+  };
+  let service = new KnowledgeUpgradeService(host);
+  const preview = await service.previewUpgrade();
+  await service.confirmUpgrade(preview.id);
+  const first = await settle(service);
+  assert.equal(first.status, "interrupted");
+  assert.deepEqual(first.completed, { sources: 1, links: 0, wiki: 0 });
+  const firstRecord = records.get(first.recordId!)!;
+  assert.equal(firstRecord.upgrade?.writes[wikiPath], undefined);
+  assert.match(firstRecord.upgrade!.skipped[wikiPath], /新修改/u);
+
+  firstRecord.upgrade!.plan.issues.push(legacyIssue);
+  service = new KnowledgeUpgradeService(host);
+  assert.ok(!(await service.getUpgradeSnapshot()).preview?.issues.some(issue => issue.message === legacyIssue.message), "cold preview suppresses the old generated navigation warning");
+  failModel = true;
+  for (let n = 0; n < 2; n++) {
+    await service.resumeUpgrade();
+    assert.equal((await settle(service)).status, "interrupted");
+    assert.equal(records.get(first.recordId!)!.upgrade?.skipped[wikiPath], "类型判断失败");
+  }
+  assert.deepEqual(classified, [editedWiki, editedWiki], "each retry classifies the current text");
+  assert.equal(await fs.readFile(path.join(vault, pendingPath), "utf8"), editedPending);
+  failModel = false;
+  await service.resumeUpgrade();
+  assert.equal((await settle(service)).status, "completed");
+  assert.equal(tasks, 1, "retry completes on the same record");
+  assert.match(await fs.readFile(path.join(vault, wikiPath), "utf8"), /类型: "概念"\n---\n# 修改后/u);
+
+  const stoppedWiki = "Wiki/第二页.md", writtenRaw = "raw/第二篇资料.md";
+  await put(vault, stoppedWiki, "# 第二页\n");
+  await put(vault, writtenRaw, "# 第二篇资料\n");
+  failModel = true;
+  const secondPreview = await service.previewUpgrade();
+  await service.confirmUpgrade(secondPreview.id);
+  const second = await settle(service);
+  assert.equal(second.status, "interrupted");
+  const abandoned = await service.abandonUpgrade();
+  assert.equal(abandoned.status, "ready");
+  assert.notEqual(abandoned.preview?.id, secondPreview.id);
+  const saved = records.get(second.recordId!)!;
+  assert.equal(saved.cancelled, true);
+  assert.equal(saved.upgrade?.phase, "completed");
+  assert.equal(saved.result.status, "partial");
+  assert.equal(saved.upgrade?.skipped[stoppedWiki], "类型判断失败");
+  assert.ok(saved.upgrade?.writes[writtenRaw].done);
+  assert.equal(maintenancePageIsHeld(vault, stoppedWiki), false);
+  assert.equal(statuses.at(-1), "completed");
+  assert.equal(service.ownsTask(second.taskId!), false);
+  const activity = projectMaintenanceActivity(saved)!;
+  assert.equal(maintenanceTaskStatus(activity), "completed");
+  assert.equal(maintenanceTaskStateLabel(activity), "已取消");
+  assert.ok(activity.steps.some(step => step.state === "pending"));
+  assert.equal(activity.upgradeCounts?.sourceCompleted, 1);
+
+  service = new KnowledgeUpgradeService(host);
+  const next = await service.previewUpgrade();
+  assert.equal(maintenancePageIsHeld(vault, stoppedWiki), false, "cold scan does not restore a cancelled hold");
+  failModel = false;
+  await service.confirmUpgrade(next.id);
+  assert.equal((await settle(service)).status, "completed");
+  assert.equal(tasks, 3);
+}
+
 async function productionDurability(root: string, report: string[]) {
-  for (const mode of ["failed-retry", "receipt-gap"] as const) {
+  for (const mode of ["failed-retry", "receipt-gap", "wiki-receipt-gap"] as const) {
     const vault = path.join(root, mode), f = await nativeJournalFixture(vault), privateRoot = path.join(vault, ".obsidian/plugins/codex-echoink/pi-agent-product-v1/knowledge"), storage = path.dirname(privateRoot);
     f.plugin.settings.agentRegistry.moduleOwners["knowledge-base"] = "generalist";
-    await put(vault, "raw/articles/old.md", "# 普通旧来源\n保留正文  \n");
+    if (mode === "wiki-receipt-gap") {
+      await fs.mkdir(path.join(vault, "raw"), { recursive: true });
+      await put(vault, "wiki/待确认.md", "---\n类型: 概念\n类型待确认: true\n---\n# 待确认\n");
+    } else {
+      await put(vault, "raw/articles/old.md", "# 普通旧来源\n保留正文  \n");
+    }
     const bindings = emptyKnowledgeFolderBindings();
     bindings.roles.raw = { ...bindings.roles.raw, enabled: true, writePath: "原始资料", readPaths: ["原始资料"] };
     await fs.mkdir(path.join(vault, "原始资料"), { recursive: true });
@@ -193,7 +298,7 @@ async function productionDurability(root: string, report: string[]) {
     let calls = 0, fail = true, tasks = 0, savedSettings = 0, taskRefreshes = 0;
     const process = f.app.vault.process.bind(f.app.vault);
     f.app.vault.process = async (file: any, callback: any) => { calls++; if (mode === "failed-retry" && fail) throw new Error("synthetic write error"); return process(file, callback); };
-    if (mode === "receipt-gap") {
+    if (mode !== "failed-retry") {
       const persist = receipts.persistReceipt.bind(receipts);
       receipts.persistReceipt = async input => { if (fail) { fail = false; throw new Error("crash before receipt"); } return persist(input); };
     }
@@ -224,6 +329,10 @@ async function productionDurability(root: string, report: string[]) {
       const records = await readPrivateMaintenanceRecords(privateRoot); assert.equal(records.length, 1); assert.equal(records[0].upgrade?.phase, "completed");
       const write = Object.values(records[0].upgrade!.writes)[0]; assert.equal(write.done, true);
       if (mode === "failed-retry") assert.equal(write.attempt, 1, "retry identity is durable in the same record");
+      if (mode === "wiki-receipt-gap") {
+        assert.equal(write.role, "wiki");
+        assert.match(await fs.readFile(path.join(vault, write.path), "utf8"), /类型待确认: false/u);
+      }
       report.push(`production-${mode}`);
     } finally { releaseBindings(); }
   }

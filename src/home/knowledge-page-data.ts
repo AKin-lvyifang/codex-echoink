@@ -1,4 +1,7 @@
 import { NEXT, errorText, failureText, rawErrorText, pickErrorCopy, type ErrorCopy } from "../core/error-copy";
+import { isInboxSourcePending } from "../knowledge-base/maintenance-source-state";
+import { latestMaintenanceSourceStates } from "../knowledge-base/maintenance-record";
+import { isMaintenanceSourceCandidate, readRawDigestRegistry } from "../knowledge-base/raw-digest";
 import { loadKnowledgeMapData } from "./knowledge-map/data";
 import { getDesktopFsPromises } from "../platform/desktop-filesystem";
 import { getDesktopPath } from "../platform/desktop-paths";
@@ -19,7 +22,7 @@ import {
 const fsp = getDesktopFsPromises();
 const path = getDesktopPath();
 export * from "./knowledge-page-core";
-export type KnowledgePageSnapshot = Omit<SharedKnowledgePageSnapshot, "dashboard" | "links" | "sources">;
+export type KnowledgePageSnapshot = Omit<SharedKnowledgePageSnapshot, "dashboard" | "links" | "sources"> & { inboxPendingCount: number | null };
 
 interface DirectoryScan { directory: KnowledgePageDirectory; files: PageFile[]; }
 const markdown = (file: string): boolean => /\.(?:md|markdown)$/iu.test(file);
@@ -79,6 +82,30 @@ async function scanRole(vaultPath: string, bindings: KnowledgeFolderBindings, ro
     count: readable ? counted.size : null, latestMtime: Math.max(0, ...roots.map(root => root.latestMtime)) }, files: [...files.values()] };
 }
 
+async function countPendingInbox(
+  vaultPath: string, scan: DirectoryScan, bindings: KnowledgeFolderBindings,
+  records: SharedKnowledgePageSnapshot["maintenanceRecords"], previous: KnowledgePageHost["settings"]["knowledgeBase"]
+): Promise<number | null> {
+  if (scan.directory.state !== "ready") return null;
+  const candidates = scan.files.filter(file => isMaintenanceSourceCandidate(file.path, bindings.onboardingGuidePath));
+  if (!candidates.length) return 0;
+  const registry = await readRawDigestRegistry(vaultPath, true);
+  const evidence = { registry: registry.entries, maintenance: latestMaintenanceSourceStates(records), previous: previous?.processedSources };
+  let count = 0;
+  for (const [index, file] of candidates.entries()) {
+    const stat = await knowledgePagePathStat(vaultPath, file.path);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("文件位置已变化");
+    const handle = await fsp.open(path.join(vaultPath, file.path), "r");
+    try {
+      const opened = await handle.stat();
+      if (opened.ino !== stat.ino || opened.dev !== stat.dev || opened.nlink !== 1) throw new Error("文件位置已变化");
+      if (isInboxSourcePending(file.path, await handle.readFile("utf8"), evidence)) count++;
+    } finally { await handle.close(); }
+    if ((index + 1) % 32 === 0) await yieldFrame();
+  }
+  return count;
+}
+
 /** No model, write, timer subscription, index rebuild or synthetic fallback is involved. */
 export async function loadKnowledgePageData(host: KnowledgePageHost, now = Date.now()): Promise<KnowledgePageSnapshot> {
   const bindings = structuredClone(host.settingsKnowledgeBindings?.() ?? host.settings.knowledgeBase?.folderBindings ?? emptyKnowledgeFolderBindings());
@@ -124,11 +151,19 @@ export async function loadKnowledgePageData(host: KnowledgePageHost, now = Date.
     errors.activity = [errors.activity, pickErrorCopy(["维护活动记录尚未更新", "Maintenance activity is not up to date"], language)].filter(Boolean).join(language === "en" ? "; " : "；");
   }
   if (scans.some(scan => ["partial", "unavailable"].includes(scan.directory.state))) errors.directories ??= pickErrorCopy(["部分目录尚未读取完成。请重试。", "Some folders have not been read yet. Try again."], language);
+  const inbox = scans.find(scan => scan.directory.role === "inbox")!;
+  const inboxPendingCount = recordsResult.status === "fulfilled"
+    ? await countPendingInbox(vaultPath, inbox, bindings, maintenanceRecords, host.settings.knowledgeBase).catch(() => {
+        errors.directories ??= pickErrorCopy(["部分目录尚未读取完成。请重试。", "Some folders have not been read yet. Try again."], language);
+        return null;
+      })
+    : null;
   const map = await loadKnowledgeMapData(host.app, bindings).catch((error: unknown) => {
     errors.system = message(error, language);
     return { domains: [], reminders: [] };
   });
   return {
+    inboxPendingCount,
     mapDomains: map.domains,
     systemReminders: map.reminders,
     generatedAt: now,

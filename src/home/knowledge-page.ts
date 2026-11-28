@@ -95,6 +95,7 @@ export class KnowledgePageView extends ItemView {
     const source = this.plugin.getKnowledgeActivitySource?.();
     if (source) this.releases.push(source.subscribe(snapshot => {
       if (snapshot.maintenance.some(activity => activity.taskKind === "upgrade")) void this.refreshUpgrade();
+      if (snapshot.maintenance.some(activity => activity.taskKind !== "upgrade" && ["completed", "partial"].includes(activity.status))) this.scheduleRefresh();
     }));
   }
   private unsubscribe(): void { for (const release of this.releases.splice(0)) release(); }
@@ -197,7 +198,7 @@ export class KnowledgePageView extends ItemView {
     this.renderUpgradeBanner();
     this.mapPanel?.update(
       data.mapDomains ?? [], data.systemReminders ?? [],
-      data.directories.find(directory => directory.role === "inbox")?.count ?? null,
+      data.inboxPendingCount,
       data.errors.system,
     );
     renderKnowledgeStatistics(
@@ -290,7 +291,7 @@ export class KnowledgePageView extends ItemView {
       if (!this.closed) { this.renderUpgradeBanner(); if (this.page === "upgrade") this.renderSecondary(); }
     }
   }
-  private async upgradeAction(action: "confirm" | "stop" | "resume"): Promise<void> {
+  private async upgradeAction(action: "confirm" | "stop" | "resume" | "abandon"): Promise<void> {
     if (this.upgradeBusy) return;
     const service = this.upgradeService(), previewId = this.upgradePreview?.id;
     if (!service || action === "confirm" && !previewId) return;
@@ -304,6 +305,10 @@ export class KnowledgePageView extends ItemView {
       } else if (action === "resume") {
         if (!service.resumeUpgrade) throw new Error(this.t("继续升级暂时不可用", "Resume is unavailable"));
         next = await service.resumeUpgrade();
+      } else if (action === "abandon") {
+        if (!service.abandonUpgrade) return;
+        next = await service.abandonUpgrade();
+        this.upgradePreview = next.preview ?? null;
       } else {
         if (!service.stopUpgrade) throw new Error(this.t("停止升级暂时不可用", "Stop is unavailable"));
         await service.stopUpgrade(); next = await service.getUpgradeSnapshot?.();
@@ -378,7 +383,8 @@ export class KnowledgePageView extends ItemView {
       if (upgrade?.message && !activity) status.createDiv({ text: upgrade.message });
       const unfinishedIssues = preview?.issues.filter(item => item.executionFailure) ?? [];
       if (activity?.failures.length || unfinishedIssues.length) {
-        const reasons = page.createEl("details", { cls: "knowledge-rules" }); reasons.createEl("summary", { text: this.t("未处理原因", "Unfinished items") });
+        const reasons = page.createEl("details", { cls: "knowledge-rules" }); reasons.open = upgrade?.status === "interrupted" || upgrade?.status === "failed";
+        reasons.createEl("summary", { text: this.t("未处理原因", "Unfinished items") });
         for (const failure of activity?.failures ?? []) reasons.createDiv({ text: failure.message });
         for (const issue of unfinishedIssues) reasons.createDiv({ text: `${maintenancePageLabel(issue.title || issue.path!)}：${issue.message}` });
       }
@@ -394,7 +400,10 @@ export class KnowledgePageView extends ItemView {
       }
       const actions = page.createDiv({ cls: "knowledge-upgrade-actions" });
       if (upgrade?.status === "running") this.button(actions, this.t("停止", "Stop"), () => this.upgradeAction("stop"), "is-secondary").dataset.upgradeAction = "stop";
-      if (upgrade?.status === "interrupted" || upgrade?.status === "failed" && upgrade.recordId) this.button(actions, this.t("继续升级", "Continue upgrade"), () => this.upgradeAction("resume"), "is-primary").dataset.upgradeAction = "resume";
+      if (upgrade?.recordId && (upgrade.status === "interrupted" || upgrade.status === "failed")) {
+        if (upgrade.purpose !== "checkup") this.button(actions, this.t("结束升级", "End upgrade"), () => this.upgradeAction("abandon"), "is-secondary").dataset.upgradeAction = "abandon";
+        this.button(actions, this.t("继续升级", "Continue upgrade"), () => this.upgradeAction("resume"), "is-primary").dataset.upgradeAction = "resume";
+      }
     }
     const error = this.upgradeError || this.snapshot?.errors.upgrade;
     if (error) page.createDiv({ cls: "knowledge-error", attr: { role: "alert" }, text: error });

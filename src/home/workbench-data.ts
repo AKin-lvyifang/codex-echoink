@@ -1,6 +1,6 @@
 import { isWorkbenchSignalDismissed, workbenchBodyFingerprint } from "./workbench-dismissals";
 import { loadKnowledgeSystemReminders } from "../knowledge-base/knowledge-system-reminders";
-import { resolveMaintenanceSourceState } from "../knowledge-base/maintenance-source-state";
+import { isInboxSourcePending, resolveMaintenanceSourceState, type InboxMaintenanceEvidence } from "../knowledge-base/maintenance-source-state";
 import { getDesktopFsPromises } from "../platform/desktop-filesystem";
 import { getDesktopPath } from "../platform/desktop-paths";
 
@@ -10,7 +10,7 @@ import type { AgentModuleId } from "../agents/types";
 import { hasProPluginAccess } from "../membership/access";
 import { classifyKnowledgePath, type KnowledgeFolderBindings } from "../knowledge-base/folder-bindings";
 import { KnowledgeLinkHealthService, validWorkbenchBindingRoots, type KnowledgeLinkHealth } from "../knowledge-base/link-health";
-import { isKnowledgeMaintenanceSourcePath, rawDigestFingerprint, rawDigestRecordFromMarkdown, readRawDigestRegistry, type RawDigestFrontmatterRecord } from "../knowledge-base/raw-digest";
+import { isKnowledgeMaintenanceSourcePath, isMaintenanceSourceCandidate, rawDigestFingerprint, rawDigestRecordFromMarkdown, readRawDigestRegistry, type RawDigestFrontmatterRecord } from "../knowledge-base/raw-digest";
 
 import { latestMaintenanceSourceStates } from "../knowledge-base/maintenance-record";
 import type { DomainReceipt } from "../harness/pi-native/domain-receipt-store";
@@ -190,6 +190,31 @@ export class WorkbenchDataService implements WorkbenchDataPort {
     return files.filter(file => saved.entries[file.path].enteredAt !== undefined && saved.entries[file.path].processed?.fingerprint !== file.fingerprint)
       .map(file => ({ ...file, enteredAt: saved.entries[file.path].enteredAt }));
   }
+
+  private async readSourceEvidence(): Promise<InboxMaintenanceEvidence> {
+    const recordsRead = this.plugin.getKnowledgeSurfaceService()?.getMaintenanceRecords() ?? Promise.resolve([]);
+    const [registry, records] = await Promise.all([readRawDigestRegistry(this.plugin.getVaultPath(), true), recordsRead]);
+    return { registry: registry.entries, maintenance: latestMaintenanceSourceStates(records), previous: this.plugin.settings.knowledgeBase.processedSources };
+  }
+
+  private async pendingInboxArrivals(now: number, readEvidence: () => Promise<InboxMaintenanceEvidence>): Promise<WorkbenchSourceFile[]> {
+    const arrivals = await this.observeInbox(now);
+    const guide = this.bindings?.onboardingGuidePath;
+    if (!arrivals.some(file => isMaintenanceSourceCandidate(file.path, guide))) return arrivals;
+    if (!this.plugin.getKnowledgeSurfaceService()) throw new Error("收件箱读取失败");
+    const evidence = await readEvidence();
+    const pending: WorkbenchSourceFile[] = [];
+    for (const file of arrivals) {
+      if (!isMaintenanceSourceCandidate(file.path, guide)) {
+        pending.push(file);
+        continue;
+      }
+      const source = this.plugin.app.vault.getAbstractFileByPath(file.path);
+      if (!(source instanceof TFile)) throw new Error("收件箱读取失败");
+      if (isInboxSourcePending(file.path, (await this.readSourceContent(source)).markdown, evidence)) pending.push(file);
+    }
+    return pending;
+  }
   /** Native events touch only their file/subtree; full reconciliation runs on foreground load. */
   private async observeInboxFile(target: string, kind: "create" | "modify" | "delete", observedAt: number): Promise<void> {
     if (!this.plugin.app.workspace.layoutReady) return;
@@ -304,9 +329,11 @@ export class WorkbenchDataService implements WorkbenchDataPort {
     }
     if (authorizedModules.includes("english-diary") && facts.journals[0]?.state === "body") facts.englishMissing = await attempt("英文日记关联读取失败", null,
       () => this.readEnglishMissing(facts.journals[0].path));
-    if (modules.includes("knowledge-base") && !this.initializationError) facts.inbox = await attempt("收件箱读取失败", [], () => this.observeInbox(now));
+    let sourceEvidence: Promise<InboxMaintenanceEvidence> | undefined;
+    const readEvidence = () => sourceEvidence ??= this.readSourceEvidence();
+    if (modules.includes("knowledge-base") && !this.initializationError) facts.inbox = await attempt("收件箱读取失败", [], () => this.pendingInboxArrivals(now, readEvidence));
     if (modules.includes("knowledge-base")) {
-      facts.raw = await attempt("来源状态读取失败", [], () => this.readPendingRaw(issues));
+      facts.raw = await attempt("来源状态读取失败", [], () => this.readPendingRaw(issues, readEvidence));
       if (bindings) {
         facts.knowledgeSystems = await attempt("知识体系提醒读取失败", [], () => loadKnowledgeSystemReminders(this.plugin.app, bindings));
         const health = await attempt<KnowledgeLinkHealth | null>("笔记链接读取失败", null, () => this.loadKnowledgeLinkHealth(bindings));
@@ -323,11 +350,10 @@ export class WorkbenchDataService implements WorkbenchDataPort {
       dismissedCount: Object.keys(this.plugin.settings.workbenchDismissals?.entries ?? {}).length, todayTodos: todos.filter(todo => !todo.done && todo.dueDate === today),
       modules, lockedModules, issues, nextRefreshAt: nextWorkbenchRefreshAt(facts) };
   }
-  private async readPendingRaw(issues: string[]): Promise<WorkbenchSourceFile[]> {
+  private async readPendingRaw(issues: string[], readEvidence = () => this.readSourceEvidence()): Promise<WorkbenchSourceFile[]> {
     const bindings = this.bindings, roots = [...this.roots("raw"), ...this.roots("inbox")];
     if (!bindings || !roots.length) return [];
-    const registry = await readRawDigestRegistry(this.plugin.getVaultPath(), true);
-    const latest = latestMaintenanceSourceStates(await this.plugin.getKnowledgeSurfaceService()?.getMaintenanceRecords() ?? []);
+    const { registry, maintenance, previous } = await readEvidence();
     const result: WorkbenchSourceFile[] = [];
     let batch = 0;
     for (const file of this.plugin.app.vault.getFiles()) {
@@ -336,7 +362,7 @@ export class WorkbenchDataService implements WorkbenchDataPort {
         || bindings.roles.assets.readPaths.some(root => file.path.startsWith(`${root}/`))) continue;
       try {
         const cached = await this.readSourceContent(file), content = cached.markdown;
-        const resolution = resolveMaintenanceSourceState(content, { fingerprint: () => cached.rawFingerprint, registry: registry.entries[file.path], maintenance: latest.get(file.path), previous: this.plugin.settings.knowledgeBase.processedSources[file.path] });
+        const resolution = resolveMaintenanceSourceState(content, { fingerprint: () => cached.rawFingerprint, registry: registry[file.path], maintenance: maintenance.get(file.path), previous: previous?.[file.path] });
         if (resolution.state !== "digested") result.push({ path: file.path, bodyFingerprint: cached.bodyFingerprint, fingerprint: resolution.origin === "new" ? `stat:${file.stat.mtime}:${file.stat.size}` : cached.rawFingerprint });
       } catch (error) { issues.push(`来源暂不可读取：${file.path}：${message(error)}`); }
       if (++batch % 32 === 0) await new Promise<void>(resolve => window.setTimeout(resolve, 0));

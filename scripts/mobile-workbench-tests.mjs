@@ -141,6 +141,34 @@ await test("Inbox baseline is durable, only new entries signal and source versio
   snapshot = await f.workbench.load(); assert.equal(snapshot.signals.find(item => item.id === 6).source.objects.length, 3);
   f.files.set("inbox/新0.md", "更新的版本"); await reject(f.workbench.handoff(signal), /提醒已更新/u); f.close();
 });
+await test("in-place digest updates the shared iPhone and iPad Inbox alert without removing files", async () => {
+  const f = await make({ "inbox/已有.md": "已有" });
+  await f.workbench.load();
+  for (const [name, body] of [["已提炼.md", "原文"], ["只读.md", "只读正文"], ["待处理.md", "待处理"], ["附件.pdf", "PDF"]]) {
+    await f.app.vault.create(`inbox/${name}`, body);
+  }
+  assert.equal((await f.workbench.load()).signals.find(signal => signal.id === 6).source.objects.length, 4);
+  f.files.set("inbox/已提炼.md", "---\n提炼状态: 已提炼\n---\n原文");
+  const recordId = "maintenance-" + "a".repeat(32);
+  const records = "plugin/pi-agent-product-v1/knowledge/records";
+  f.folders.add(records);
+  f.files.set(`${records}/${recordId}.json`, "{}");
+  f.services.readMaintenanceRecord = async id => {
+    assert.equal(id, recordId);
+    const body = "只读正文";
+    return { at: 1, sources: [{ path: "inbox/只读.md", status: "processed", readOnly: true,
+      fingerprint: `sha256:${new TextEncoder().encode(body).length}:${sha256Hex(body)}` }] };
+  };
+  f.workbench.invalidate();
+  const facts = await f.workbench.readFacts();
+  assert.deepEqual(Array.from(facts.inbox, file => file.path).sort(), ["inbox/待处理.md", "inbox/附件.pdf"]);
+  assert.ok(!(await f.workbench.load()).signals.some(signal => signal.id === 6));
+  assert.equal([...f.files.keys()].filter(path => path.startsWith("inbox/")).length, 5);
+  f.files.set("inbox/只读.md", "修改后");
+  f.workbench.invalidate();
+  assert.equal((await f.workbench.load()).signals.find(signal => signal.id === 6).source.objects.length, 3);
+  f.close();
+});
 await test("renaming three baseline Inbox files preserves their existing observation instead of reporting arrivals", async () => {
   const f = await make(Object.fromEntries(Array.from({ length: 3 }, (_, index) => [`inbox/原${index}.md`, `已有${index}`])));
   assert.equal((await f.workbench.readFacts()).inbox.length, 0);
