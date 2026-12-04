@@ -1,3 +1,4 @@
+import { mountKnowledgeMaintenance } from "../mobile/knowledge-maintenance-view";
 import { attachNativeTooltip } from "../native-tooltip";
 import { moduleOwnerActionLabel, moduleOwnerActionPrompt } from "../../home/module-actions";
 import { NEXT, failureText, settingsErrorText } from "../../core/error-copy";
@@ -71,6 +72,7 @@ export function createKnowledgePage(ctx: IPadPageContext): MobileShellPage {
     const activity = view.section(view.body, t(ctx, "近一年新增与整理", "Past year additions and organization"), "activity"); renderActivity(view, activity, data, 365); view.region(activity, data.errors.activity); if (data.weekly.unknownCreatedAtCount) view.region(activity, t(ctx, "部分笔记创建时间无法核实。", "Some note creation dates could not be verified."));
     const columns = el(ctx.document, "div", "pd-knowledge-columns"); view.body.append(columns);
     const directories = view.section(columns, t(ctx, "目录", "Folders"), "directories"); view.button(directories.querySelector(".pd-knowledge-section-head")!, t(ctx, "图谱", "Graph"), () => view.run(() => port.openGraph())).classList.add("is-text"); const directoryRows = view.group(directories);
+    view.row(directoryRows, t(ctx, "整理资料", "Organize sources"), "", "", () => openMaintenance(ctx), "list-checks");
     for (const directory of data.directories) { const root = directory.roots.length === 1 ? directory.roots[0] : undefined; view.row(directoryRows, root?.path || roleLabel(ctx, directory.role), directoryState(ctx, directory), directory.count === null ? "—" : `${directory.count} ${directory.unit}`, () => openDirectory(view, directory), "folder"); } view.region(directoryRows, data.errors.directories);
     const issues = view.section(columns, t(ctx, "可以处理", "Ready to handle"), "issues"); const issueRows = view.group(issues); let found = 0;
     for (const issue of ["isolated", "sources"] as const) { const paths = issuePaths(data, issue); if (!paths.length) continue; found++; const row = el(ctx.document, "div", "pd-knowledge-issue-row"); view.row(row, issueTitle(ctx, issue, paths.length), "", "", () => openIssue(view, issue)); view.button(row, issueAction(ctx, issue), () => handoff(view, issue, false, accept)); issueRows.append(row); }
@@ -79,6 +81,21 @@ export function createKnowledgePage(ctx: IPadPageContext): MobileShellPage {
     const recent = view.section(view.body, t(ctx, "最近整理", "Recent organization"), "recent"); view.button(recent.querySelector(".pd-knowledge-section-head")!, t(ctx, "查看全部", "View all"), () => openHistory(view)); const recentRows = view.group(recent); renderHistoryRows(view, recentRows, sortedHistory(data).slice(0, 3)); view.region(recentRows, data.errors.history); if (!data.maintenanceHistory.length && !data.errors.history) view.empty(recentRows, t(ctx, "暂无整理记录", "No organization records yet"));
   };
   let pending = false; const reload = () => { if (view.busy) { pending = true; return; } pending = false; void view.read(signal => port.read(signal), accept); }; view.onIdle = () => { if (pending) reload(); }; view.cleanup(port.subscribe(reload)); view.cleanup(ctx.host.workbench.subscribe(() => { if (snapshot) render(); })); reload(); return view.page;
+}
+
+async function openMaintenance(ctx: IPadPageContext): Promise<void> {
+  const id = "ipad-knowledge-maintenance";
+  if (ctx.shell.hasPage(id)) { await ctx.shell.backTo(id); return; }
+  const view = new KnowledgeReader(ctx, id, t(ctx, "整理资料", "Organize sources"));
+  view.cleanup(mountKnowledgeMaintenance(view.body, {
+    port: ctx.host.services.knowledgePage.maintenance,
+    english: ctx.host.settings().settingsLanguage === "en", prefix: "pd",
+    button: (parent, title, action, primary) => view.button(parent, title, action, primary),
+    choiceRow: (parent, title, folder, toggle) => view.row(parent, title, folder, "", toggle, undefined, false),
+    checkmark: () => ipadIcon(ctx.document, "check"),
+    openNote: path => ctx.host.openNote(path)
+  }));
+  await view.push();
 }
 
 function directoryState(ctx: IPadPageContext, directory: KnowledgePageDirectory): string {

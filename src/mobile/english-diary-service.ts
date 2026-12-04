@@ -56,10 +56,10 @@ export class MobileEnglishDiaryService implements MobileEnglishDiaryPort {
       generate: async input => {
         this.assertWrite();
         const active = assertMobileEnglishProvider(services.settings), version = active.version;
-        return mobileGenerateText(active.provider, active.model, async params => {
+        return mobileGenerateText(active.provider, active.model, async (params, context) => {
           this.assertWrite();
           if (input.signal.aborted || assertMobileEnglishProvider(services.settings).version !== version) throw new Error("英文日记模型或批准已变化，本次未发送。");
-          return this.request(params);
+          return this.request(params, context);
         }, input.systemPrompt, input.userPrompt, 12_000, input.signal, services.usageObserver, "background");
       }
     }, path => this.readSource(path), this.access);

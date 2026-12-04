@@ -141,7 +141,13 @@ export const Platform = { isMobileApp: true, isMobile: true, isTablet: false };
 export class Scope { constructor(_parent?: unknown) {} register() {} }
 export const MarkdownRenderer = { async render(_app: unknown, text: string, element: HTMLElement) { element.textContent = text; } };
 export async function requestUrl() { throw new Error("Browser fixture cannot call a real Provider"); }
-export class Notice { constructor(text: string, _timeout?: number) { console.info("Fixture notice", text); } hide() {} }
+export class Notice {
+  static onShow?: (content: string | DocumentFragment) => void;
+  constructor(content: string | DocumentFragment, _timeout?: number) {
+    if (Notice.onShow) Notice.onShow(content); else console.info("Fixture notice", content);
+  }
+  hide() {}
+}
 export function sanitizeHTMLToDom(html: string) { const template = document.createElement("template"); template.innerHTML = html; return template.content; }
 installObsidianDom(window);
 for (const owner of [HTMLElement.prototype, SVGElement.prototype]) {

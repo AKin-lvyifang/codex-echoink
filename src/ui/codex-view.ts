@@ -470,7 +470,8 @@ export class CodexView extends ItemView {
       this.resetVirtualWindow(); this.virtualListEl.empty();
       this.renderTaskPlanDock(session); this.renderInteractionDock(session);
       this.taskDetailLoaded = true;
-      this.renderMessages({ forceBottom: true }); this.renderTaskPages(); this.renderToolbar();
+      this.renderTaskPages();
+      this.renderMessages({ forceBottom: true }); this.renderToolbar();
       animateTaskDetailEntry(this.taskDetailEl!, token);
       const unread = projection.catalog.unreadAnswerAt;
       if (unread !== undefined) await this.plugin.setPiConversationTaskMetadata(taskId, { unreadAnswerAt: undefined, lastReadAt: Date.now() }, { markReadThrough: unread });
@@ -2329,7 +2330,8 @@ export class CodexView extends ItemView {
       this.plugin.settings.activeSessionId = taskId; this.closeComposerMenus();
       this.taskDetailLoaded = true; this.taskLoadError = ""; this.restoreTaskComposerDraft();
       this.resetVirtualWindow(); this.virtualListEl.empty(); this.renderTaskPlanDock(derived); this.renderInteractionDock(derived);
-      this.renderMessages({ forceBottom: true }); this.renderTaskPages(); this.renderToolbar();
+      this.renderTaskPages();
+      this.renderMessages({ forceBottom: true }); this.renderToolbar();
       animateTaskDetailEntry(this.taskDetailEl!, navigationToken); this.plugin.getConversationRunService().scheduleSave();
     } catch (error) {
       if (stillCurrent()) {
@@ -2339,7 +2341,8 @@ export class CodexView extends ItemView {
     } finally {
       this.taskDerivationToken = null;
       if (stillCurrent()) {
-        this.renderMessages({ forceBottom: true }); this.renderTaskPages(); this.renderToolbar();
+        this.renderTaskPages();
+        this.renderMessages({ forceBottom: true }); this.renderToolbar();
       }
     }
   }

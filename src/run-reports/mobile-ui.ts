@@ -37,34 +37,48 @@ export function openMobileRunReport(host: MobileReportHost, taskId: string | und
   openSnapshot(host, capture(host, taskId, surface), surface, sheet);
 }
 function openSnapshot(host: MobileReportHost, snapshot: ReportSnapshot, surface: Surface, sheet?: ReportSheet): void {
-  const doc = sheet?.document ?? host.app.workspace.containerEl.ownerDocument;
   const english = host.settings().settingsLanguage === "en", title = english ? "Report a problem" : "上报问题";
-  let modal: Modal | undefined;
-  const form = createRunReportForm({ document: doc, snapshot, english,
-    signedIn: () => !!host.accountService?.read().identity,
-    login: host.reportLogin && host.openLegacy ? async current => {
-      let source: WorkspaceLeaf | undefined;
-      host.app.workspace.iterateAllLeaves(leaf => { if (leaf.view.containerEl.contains(form.content)) source = leaf; });
-      const cancel = host.reportLogin!.request(current, source ?? doc, async (restored, active) => {
-        if (source?.view.containerEl.isConnected) await host.app.workspace.revealLeaf(source);
-        if (!active()) return;
-        const target = sheet && await sheet.restore() ? sheet : undefined;
-        if (!active()) return;
-        openSnapshot(host, restored, surface, target);
-      });
-      if (sheet) sheet.close(); else modal?.close();
-      try { await host.openLegacy!("account"); }
-      catch {
-        cancel(); openSnapshot(host, current, surface, sheet);
-        new Notice(english ? "Account settings did not open. Try again or export the file." : "账号页未打开，请重试或改为导出文件。");
-      }
-    } : undefined,
-    button: (parent, label, action, primary) => mobileButton(doc, parent, label, action, primary),
-    upload: snapshot => uploadRunReport(snapshot, host.accountService), export: (snapshot, support) => exportFile(host, snapshot, support) });
-  if (sheet) { sheet.open({ title, content: form.content, footer: form.footer, onClose: form.dispose }); return; }
-  const reportModal = modal = new Modal(host.app);
-  reportModal.onOpen = () => { reportModal.modalEl.addClass("echoink-run-report-modal", "echoink-run-report-mobile-modal", `is-${surface}`); reportModal.setTitle(title); reportModal.contentEl.append(form.content, form.footer); };
-  reportModal.onClose = () => { form.dispose(); reportModal.contentEl.empty(); };
+  const buildForm = (doc: Document, close: () => void) => {
+    const form = createRunReportForm({ document: doc, snapshot, english,
+      signedIn: () => !!host.accountService?.read().identity,
+      login: host.reportLogin && host.openLegacy ? async current => {
+        let source: WorkspaceLeaf | undefined;
+        host.app.workspace.iterateAllLeaves(leaf => { if (leaf.view.containerEl.contains(form.content)) source = leaf; });
+        const cancel = host.reportLogin!.request(current, source ?? doc, async (restored, active) => {
+          if (source?.view.containerEl.isConnected) await host.app.workspace.revealLeaf(source);
+          if (!active()) return;
+          const target = sheet && await sheet.restore() ? sheet : undefined;
+          if (!active()) return;
+          openSnapshot(host, restored, surface, target);
+        });
+        close();
+        try { await host.openLegacy!("account"); }
+        catch {
+          cancel(); openSnapshot(host, current, surface, sheet);
+          new Notice(english ? "Account settings did not open. Try again or export the file." : "账号页未打开，请重试或改为导出文件。");
+        }
+      } : undefined,
+      button: (parent, label, action, primary) => mobileButton(doc, parent, label, action, primary),
+      upload: snapshot => uploadRunReport(snapshot, host.accountService), export: (snapshot, support) => exportFile(host, snapshot, support) });
+    return form;
+  };
+  if (sheet) {
+    const form = buildForm(sheet.document, () => sheet.close());
+    sheet.open({ title, content: form.content, footer: form.footer, onClose: form.dispose });
+    return;
+  }
+  const reportModal = new Modal(host.app);
+  let disposeForm: (() => void) | undefined;
+  reportModal.onOpen = () => {
+    // The host can move a phone Modal to the sidebar document before onOpen.
+    const { contentEl, modalEl } = reportModal;
+    const form = buildForm(contentEl.doc, () => reportModal.close());
+    disposeForm = form.dispose;
+    modalEl.addClass("echoink-run-report-modal", "echoink-run-report-mobile-modal", `is-${surface}`);
+    reportModal.setTitle(title);
+    contentEl.append(form.content, form.footer);
+  };
+  reportModal.onClose = () => { disposeForm?.(); disposeForm = undefined; reportModal.contentEl.empty(); };
   reportModal.open();
 }
 

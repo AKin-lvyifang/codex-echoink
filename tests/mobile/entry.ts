@@ -27,3 +27,11 @@ export { MobileProfileProtocol, renderPersonalMemoryOverview } from "../../src/h
 export { renderAgentMarkdown, agentSelfFromTemplate, parseAgentCurrentSelf, stableSelfKey } from "../../src/harness/memory/agent-self-model";
 export { emptyAgentSelfMetadata } from "../../src/harness/memory/agent-self-metadata-model";
 export { getAgentTemplate } from "../../src/harness/memory/agent-templates";
+
+export { ensureMobileXiaoecho, mobileStreamingEnabled, mobileXiaoechoModelConfig } from "../../src/mobile/settings";
+export { createMobileXiaoechoRequest } from "../../src/mobile/xiaoecho-request";
+export { MobileModelConfiguration } from "../../src/mobile/model-configuration";
+export { subscribeXiaoechoModelSignals } from "../../src/membership/xiaoecho-model-signal";
+export { XiaoechoCatalogService } from "../../src/plugin/xiaoecho-catalog-service";
+export { createTaskPage as createIPhoneTaskPage } from "../../src/ui/iphone/task-detail";
+export { createTaskPage as createIPadTaskPage } from "../../src/ui/ipad/task-detail";

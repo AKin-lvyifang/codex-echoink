@@ -32,7 +32,9 @@ import { MobileStore, MobileTaskFileChanged, newId, newSession, type MobileSessi
 import { mobileStream, piModel, visibleReasoning, type MobileRequest, type MobileStreamFetch, type MobileUsageObserver } from "./transport";
 import { SHORT_SOCIAL_SYSTEM, shortSocialOutputLimit, shortSocialTurn } from "../harness/short-social-turn";
 import { appendCurrentDateContext } from "../harness/current-date-context";
-import { mobileStreamingEnabled, selectedModel, validateMobileProvider, type MobileSettings } from "./settings";
+import { repairXiaoechoModelSelection } from "../membership/xiaoecho-catalog-state";
+import { mobileXiaoechoLoginError } from "./xiaoecho-request";
+import { isMobileXiaoecho, mobileStreamingEnabled, selectedModel, validateMobileProvider, type MobileSettings } from "./settings";
 import { diagnoseToolCallText, toolCallTextFailureMessage, type ToolCallTextFailureCode } from "../harness/tool-call-text";
 import { mobileTools } from "./tools";
 import { createScopedMobileBodySearch, MobileCapabilityPolicy } from "./capability-policy";
@@ -80,7 +82,7 @@ function providerRunSignature(provider: ApiProviderConfig, model: ApiProviderMod
   const { models, defaultModelId, name, ...connection } = provider;
   return sha256Hex(JSON.stringify([connection, model]));
 }
-interface TurnInput { turn: MobileQueuedTurn; provider: ApiProviderConfig; model: ApiProviderModelConfig; completion: Completion; preparation?: PreparationUpdate[]; draftContext?: MobileSession["draftContext"]; companyRole?: "router" | "worker"; companyProgrammatic?: boolean; companyApprovalKey?: string }
+interface TurnInput { turn: MobileQueuedTurn; provider: ApiProviderConfig; model: ApiProviderModelConfig; completion: Completion; modelAccount?: number | null; preparation?: PreparationUpdate[]; draftContext?: MobileSession["draftContext"]; companyRole?: "router" | "worker"; companyProgrammatic?: boolean; companyApprovalKey?: string }
 export interface MobileComposerSnapshot { text: string; taskId?: string; agentId?: string }
 /** Display-only request; never persisted or used to admit/replay a turn. */
 export interface MobileSubmissionScrollTarget { sequence: number; owner: string; taskId: string; turnId: string; paused: boolean }
@@ -286,7 +288,7 @@ export class MobileRuntime {
   private copy(zh: string, en: string): string { return this.language() === "en" ? en : zh; }
   constructor(private app: App, readonly store: MobileStore, private settings: () => MobileSettings, private request: MobileRequest,
     private context: (sessionId: string, turn?: MobileQueuedTurn, preparation?: PreparationObserver) => Promise<string> = async () => "",
-    private persistSettings: () => Promise<void> = async () => {}, private proAccess?: () => CapabilityAccess | undefined) {}
+    private persistSettings: () => Promise<void> = async () => {}, private proAccess?: () => CapabilityAccess | undefined, private modelAccount?: () => number | null | undefined) {}
   subscribe(listener: (taskId: string) => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   /** Streamed deltas only; task lists and other views keep the regular events. */
   subscribeLive(listener: (taskId: string) => void): () => void { this.liveListeners.add(listener); return () => this.liveListeners.delete(listener); }
@@ -571,8 +573,9 @@ export class MobileRuntime {
     if (!provider) throw new Error(draft?.selectedProviderSettingsId !== undefined
       ? pickErrorCopy(CAUSE.providerModelRemoved, this.language())
       : pickErrorCopy(CAUSE.providerNotConfigured, this.language()));
-    const model = target ? provider.models.find(model => model.id === target.modelId) : draft?.selectedModel !== undefined ? provider.models.find(model => model.id === draft.selectedModel)
-      : draft?.selectedProviderSettingsId !== undefined ? provider.models.find(model => model.id === provider.defaultModelId) : fallback?.model;
+    const requestedModel = target?.modelId ?? draft?.selectedModel ?? (draft?.selectedProviderSettingsId ? provider.defaultModelId : fallback?.model.id);
+    const repairedModel = repairXiaoechoModelSelection(settings, { providerSettingsId: provider.id, modelId: requestedModel }).modelId;
+    const model = provider.models.find(item => item.id === (repairedModel ?? requestedModel));
     if (!model) throw new Error(draft?.selectedModel !== undefined
       ? pickErrorCopy(CAUSE.providerModelRemoved, this.language())
       : pickErrorCopy(CAUSE.providerNotConfigured, this.language()));
@@ -591,7 +594,7 @@ export class MobileRuntime {
     const notePath = draft?.noteMentions !== undefined ? draft.noteMentions[0]?.vaultRelativePath ?? "" : session.notePath;
     const input: TurnInput = { turn: { id: submissionId ?? newId(), text, createdAt: Date.now(), agentSnapshot: policy.snapshot(), providerId: provider.id,
       modelId: model.id, permission, notePath, ...(skillId ? { skillId } : {}) }, provider: structuredClone(provider), model: structuredClone(model),
-      completion: deferred(), ...(draft ? { draftContext: structuredClone((({ text: _text, ...context }) => context)(draft as TaskDraft)) } : {}), ...(companyRole ? { companyRole } : {}), ...(programmatic ? { companyProgrammatic: true, ...(programmatic.approvalKey ? { companyApprovalKey: programmatic.approvalKey } : {}) } : {}) };
+      completion: deferred(), ...(isMobileXiaoecho(provider) ? { modelAccount: this.modelAccount?.() } : {}), ...(draft ? { draftContext: structuredClone((({ text: _text, ...context }) => context)(draft as TaskDraft)) } : {}), ...(companyRole ? { companyRole } : {}), ...(programmatic ? { companyProgrammatic: true, ...(programmatic.approvalKey ? { companyApprovalKey: programmatic.approvalKey } : {}) } : {}) };
     return { input, policy };
   }
   private runSnapshot(input: TurnInput, status: "running" | "waiting") {
@@ -632,9 +635,15 @@ export class MobileRuntime {
     if (run.turn.notePath) run.policy.assertReadPath(run.turn.notePath);
     const provider = this.settings().apiProviders.find(item => item.id === run.provider.id);
     const model = provider?.models.find(item => item.id === run.model.id);
-    if (!provider || !model) throw new Error(pickErrorCopy(CAUSE.providerModelRemoved, this.language()));
+    const managedModel = provider && isMobileXiaoecho(provider) && isMobileXiaoecho(run.provider);
+    if (!provider || !model && !managedModel) throw new Error(pickErrorCopy(CAUSE.providerModelRemoved, this.language()));
     validateMobileProvider(provider);
-    if (providerRunSignature(provider, model) !== providerRunSignature(run.provider, run.model)) throw new Error(this.copy("模型服务配置已变更，内容已保留。请检查后重新发送。", "The model service settings have changed. Your text has been kept; check the settings, then send again."));
+    // A managed catalog refresh may retire the admitted model in the middle of a tool loop.
+    if (managedModel) {
+      if (run.modelAccount !== this.modelAccount?.()) throw mobileXiaoechoLoginError(this.language());
+    } else if (model && providerRunSignature(provider, model) !== providerRunSignature(run.provider, run.model)) {
+      throw new Error(this.copy("模型服务配置已变更，内容已保留。请检查后重新发送。", "The model service settings have changed. Your text has been kept; check the settings, then send again."));
+    }
     if (run.policy.signature() !== run.signature) throw new Error("任务权限或资源已变化，请检查后重新发送。");
   }
   private searchFor(run: ActiveTask): KnowledgeBodySearchPort {
@@ -822,11 +831,13 @@ ${context}${run.expertContext ? `\n${run.expertContext.prompt}` : ""}${run.resum
       this.reviews.delete(id); run.stage = "等待模型"; run.admission.resolve(); this.notify(id);
       this.assertRun(run);
       const fetchStream = mobileStreamingEnabled(run.provider) ? this.streamFetch : undefined;
-      const stream = mobileStream(run.provider, async request => {
-        this.assertRun(run); const response = await this.request(request); this.assertRun(run); return response;
-      }, this.usageObserver(), "conversation", fetchStream && (async (url, init) => {
+      const guardedFetch: MobileStreamFetch | undefined = fetchStream && (isMobileXiaoecho(run.provider) ? fetchStream : async (url, init) => {
         this.assertRun(run); const response = await fetchStream(url, init); this.assertRun(run); return response;
-      }), () => ({ conversationId: id, turnId: turn.id, purpose: run.toolsExecuted ? "tool_step" : "conversation", cache: !shortReply, shortReply }));
+      });
+      const stream = mobileStream(run.provider, async (request, context) => {
+        this.assertRun(run); const response = await this.request(request, context && { ...context, signal: controller.signal }); this.assertRun(run); return response;
+      }, this.usageObserver(), "conversation", guardedFetch,
+      () => ({ conversationId: id, turnId: turn.id, purpose: run.toolsExecuted ? "tool_step" : "conversation", cache: !shortReply, shortReply }));
       run.agent = new Agent({ prepareNextTurnWithContext: async turnContext => ({ context: { ...turnContext.context, tools } }), beforeToolCall: async () => run.toolRoundBudget.block(), initialState: { model: piModel(run.provider, run.model), messages: prepared.messages, systemPrompt: prepared.systemPrompt, tools },
         streamFn: async (model, context, options) => {
           this.assertRun(run);

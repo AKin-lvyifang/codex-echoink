@@ -1,7 +1,9 @@
 import type { ApiProviderConfig, ApiProviderModelConfig } from "../../settings/settings";
 import { getApiProviderPreset, type ApiProviderId, type ApiProviderProtocol } from "../../settings/provider-presets";
 import { MobileModelConfiguration, MOBILE_MODEL_GROUPS, validateMobileModelParameters } from "../../mobile/model-configuration";
-import { mobileModel, mobileProvider, mobileStreamingEnabled, selectedModel, supportedProvider } from "../../mobile/settings";
+import { isMobileXiaoecho, mobileModel, mobileProvider, mobileStreamingEnabled, selectedModel, supportedProvider } from "../../mobile/settings";
+import { mobileModelName, mobileModelPrice, mobileXiaoechoBalance, showMobileProviderModels } from "../mobile/xiaoecho-model";
+import { subscribeXiaoechoCatalogChanges } from "../../membership/xiaoecho-catalog-state";
 import type { MobileShellPage } from "../mobile/shell-types";
 import { settingsMessage, settingsText } from "./settings-language";
 import type { IPhonePageContext } from "./workbench-contract";
@@ -28,29 +30,41 @@ export class IPhoneModelPages {
     const { ctx } = this, id = "iphone-settings-model";
     if (ctx.shell.hasPage(id)) { this.renderList?.(); await ctx.shell.backTo(id); return; }
     const body = settingsBody(ctx);
+    let signature = "";
     const render = () => {
-      body.replaceChildren(); const current = selectedModel(ctx.host.settings());
+      const settings = ctx.host.settings(), current = selectedModel(settings);
+      const key = JSON.stringify([settings.apiProviders, settings.defaultModel, settings.activeApiProviderId,
+        settings.settingsLanguage, ctx.host.accountService?.read().identity?.email, [...this.verified]]);
+      if (signature === key) return;
+      signature = key;
+      body.replaceChildren();
       const defaults = settingsGroup(ctx, body, "默认模型");
-      settingsRow(ctx, defaults, current?.model.displayName || current?.model.id || "选择默认模型", { literal: !!current, leading: current ? settingsBrand(ctx, current.provider.providerId) : iphoneIcon(ctx.document, "sparkles"), detail: current?.provider.name, literalDetail: true, action: () => this.defaults() });
+      settingsRow(ctx, defaults, current ? mobileModelName(current.provider, current.model) : "选择默认模型", { literal: !!current, leading: current ? settingsBrand(ctx, current.provider.providerId) : iphoneIcon(ctx.document, "sparkles"), detail: current?.provider.name, literalDetail: true, action: () => this.defaults() });
       const providers = settingsGroup(ctx, body, "模型服务");
       for (const provider of ctx.host.settings().apiProviders) settingsRow(ctx, providers, provider.name, {
         literal: true, leading: settingsBrand(ctx, provider.providerId), detail: mobileAvailable(provider) ? `${provider.models.length} 个模型${mobileStreamingEnabled(provider) ? "" : " · 回答整段出现"}` : unavailable(provider),
         value: this.verified.get(provider.id) === JSON.stringify(provider) ? "已连接" : undefined, valueLeading: this.verified.get(provider.id) === JSON.stringify(provider) ? iphoneIcon(ctx.document, "circle-check") : undefined,
         action: mobileAvailable(provider) ? () => this.form(provider) : undefined
       });
+      if (ctx.host.accountService && !ctx.host.settings().apiProviders.some(isMobileXiaoecho))
+        settingsRow(ctx, providers, "小echo", { leading: settingsBrand(ctx, "xiaoecho"), detail: "登录使用", action: () => ctx.host.openLegacy("account") });
       settingsRow(ctx, providers, "添加模型服务", { icon: "plus", action: () => this.add() });
     };
     this.renderList = render; render();
-    await pushSettingsPage(ctx, { id, title: "模型", content: body, dispose: () => { if (this.renderList === render) this.renderList = undefined; } });
+    const unsubscribe = ctx.host.accountService?.subscribe(render);
+    const stopCatalog = subscribeXiaoechoCatalogChanges(render);
+    await pushSettingsPage(ctx, { id, title: "模型", content: body, dispose: () => {
+      unsubscribe?.(); stopCatalog(); if (this.renderList === render) this.renderList = undefined;
+    } });
   }
   private refresh(): void { this.renderList?.(); this.changed(); }
   private async defaults(): Promise<void> {
     const { ctx } = this, body = settingsBody(ctx), error = settingsError(ctx, body); let busy = false;
-    const providers = ctx.host.settings().apiProviders.filter(mobileAvailable);
+    const providers = ctx.host.settings().apiProviders.filter(provider => mobileAvailable(provider) && showMobileProviderModels(provider, ctx.host.accountService));
     if (!providers.some(provider => provider.models.length)) settingsRow(ctx, settingsGroup(ctx, body), "添加模型服务", { icon: "plus", action: () => this.add() });
     for (const provider of providers) {
       const group = settingsGroup(ctx, body, provider.name, true);
-      for (const model of provider.models) settingsRow(ctx, group, model.displayName || model.id, { literal: true, leading: settingsBrand(ctx, provider.providerId), selected: ctx.host.settings().activeApiProviderId === provider.id && ctx.host.settings().defaultModel === model.id, action: async () => {
+      for (const model of provider.models) settingsRow(ctx, group, mobileModelName(provider, model), { literal: true, detail: mobileModelPrice(provider, model, ctx.host.settings().settingsLanguage), literalDetail: true, leading: settingsBrand(ctx, provider.providerId), selected: ctx.host.settings().activeApiProviderId === provider.id && ctx.host.settings().defaultModel === model.id, action: async () => {
         if (busy) return; busy = true; error.show(); for (const button of Array.from(body.querySelectorAll("button"))) button.disabled = true;
         try { await this.configuration.selectDefault(provider.id, model.id); this.refresh(); busy = false; await ctx.shell.back(); }
         catch (failure) { error.show(failure); busy = false; for (const button of Array.from(body.querySelectorAll("button"))) button.disabled = false; }
@@ -67,6 +81,7 @@ export class IPhoneModelPages {
     await pushSettingsPage(ctx, { id: "iphone-settings-add-provider", title: "添加模型服务", content: body });
   }
   private async form(source: ApiProviderConfig | ApiProviderId): Promise<void> {
+    if (typeof source !== "string" && isMobileXiaoecho(source)) return this.xiaoecho(source.id);
     const { ctx } = this, editing = typeof source !== "string";
     const draft = this.configuration.createDraft(typeof source === "string" ? mobileProvider(source) : source);
     if (!editing) draft.name = providerName(draft.providerId ?? "custom");
@@ -140,6 +155,46 @@ export class IPhoneModelPages {
     }
     renderModels(); update();
     await pushSettingsPage(ctx, { id: `iphone-settings-provider-${draft.id}`, title: editing ? "编辑模型服务" : "填写模型服务", content: body, footer, canLeave: () => !busy, dispose: () => { disposed = true; fetchRevision++; } });
+  }
+  private async xiaoecho(id: string): Promise<void> {
+    const { ctx } = this, body = settingsBody(ctx), status = settingsGroup(ctx, body), models = el(ctx.document, "div", "");
+    const feedback = el(ctx.document, "div", "ip-settings-detail");
+    feedback.setAttribute("role", "status"); feedback.hidden = true; body.append(feedback);
+    const error = settingsError(ctx, body); body.append(models);
+    let busy = false, disposed = false, signature = "";
+    let testButton: HTMLElement | undefined;
+    const render = () => {
+      const settings = ctx.host.settings(), provider = settings.apiProviders.find(item => item.id === id);
+      const signedIn = !!ctx.host.accountService?.read().identity, balance = mobileXiaoechoBalance(ctx.host.accountService);
+      const key = JSON.stringify([signedIn, balance, provider?.models, settings.settingsLanguage]);
+      if (key === signature || disposed) return;
+      signature = key; status.replaceChildren(); models.replaceChildren();
+      if (!signedIn) {
+        settingsRow(ctx, status, "去登录", { detail: "登录使用", action: () => ctx.host.openLegacy("account") });
+        return;
+      }
+      settingsRow(ctx, status, "AI 点数余额", { value: balance ?? "—", literalValue: true });
+      testButton = settingsRow(ctx, status, "测试连接", { navigation: false, action: async () => {
+        if (busy || disposed) return;
+        busy = true; testButton?.setAttribute("disabled", ""); testButton?.setAttribute("aria-busy", "true"); error.show(); feedback.hidden = false; feedback.textContent = settingsText(ctx, "测试中…");
+        try { await this.configuration.testXiaoecho(id); if (!disposed) feedback.textContent = settingsText(ctx, "已连接"); }
+        catch (failure) { if (!disposed) { feedback.hidden = true; error.show(failure); } }
+        finally { busy = false; testButton?.removeAttribute("disabled"); testButton?.removeAttribute("aria-busy"); }
+      } });
+      testButton.toggleAttribute("disabled", busy);
+      if (busy) testButton.setAttribute("aria-busy", "true");
+      if (provider) {
+        const group = settingsGroup(ctx, models, "模型");
+        for (const model of provider.models) settingsRow(ctx, group, mobileModelName(provider, model), {
+          literal: true, leading: settingsBrand(ctx, provider.providerId),
+          detail: mobileModelPrice(provider, model, settings.settingsLanguage), literalDetail: true
+        });
+      }
+    };
+    render();
+    const unsubscribe = ctx.host.accountService?.subscribe(render), stopCatalog = subscribeXiaoechoCatalogChanges(render);
+    await pushSettingsPage(ctx, { id: `iphone-settings-provider-${id}`, title: "小echo", content: body,
+      dispose: () => { disposed = true; unsubscribe?.(); stopCatalog(); } });
   }
   private async parameters(draft: ApiProviderConfig, models: Map<string, ApiProviderModelConfig>, picked: Set<string>, edited: Set<string>, changed: (manualAdded?: boolean) => void): Promise<void> {
     const { ctx } = this, body = settingsBody(ctx), connection = settingsGroup(ctx, body, "连接"), error = settingsError(ctx, body);

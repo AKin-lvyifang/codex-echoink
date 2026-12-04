@@ -1,4 +1,7 @@
+import { Phase3MaintenanceError, type Phase3MaintenanceErrorCode } from "./maintenance-error";
+export { Phase3MaintenanceError, type Phase3MaintenanceErrorCode } from "./maintenance-error";
 import { patchMaintenanceSourceFrontmatter } from "./maintenance-source-frontmatter";
+import { matchesRawDigest, rawDigestSha256 } from "./raw-digest-core";
 import { knowledgeRolePath } from "./root-paths";
 import { getDesktopCrypto } from "../platform/desktop-crypto";
 import type {
@@ -32,32 +35,6 @@ export const PHASE3_MAINTENANCE_RECOVERED_RETRY_MESSAGE =
 
 export type Phase3MaintenanceSourceMode = "explicit" | "tracker";
 
-export type Phase3MaintenanceErrorCode =
-  | "invalid_input"
-  | "invalid_raw_path"
-  | "proposal_invalid"
-  | "preview_not_found"
-  | "preview_inactive"
-  | "preview_stale"
-  | "approval_failed"
-  | "wal_conflict"
-  | "write_failed"
-  | "write_uncertain"
-  | "recovery_blocked"
-  | "record_pending";
-
-export class Phase3MaintenanceError extends Error {
-  constructor(
-    readonly code: Phase3MaintenanceErrorCode,
-    message: string,
-    readonly relativePath?: string,
-    options?: ErrorOptions
-  ) {
-    super(message, options);
-    this.name = "Phase3MaintenanceError";
-  }
-}
-
 /** The only Phase 3 crash point required by the frozen contract. */
 export class Phase3MaintenanceSimulatedReload extends Error {
   constructor(message = "simulated reload after WAL persistence") {
@@ -76,6 +53,7 @@ export interface Phase3MaintenanceImmutableFileBinding {
 
 export interface Phase3MaintenanceSourceBinding {
   raw: Readonly<Phase3MaintenanceImmutableFileBinding>;
+  originalRawFingerprint?: string;
   attachments: readonly Readonly<Phase3MaintenanceImmutableFileBinding>[];
 }
 
@@ -1147,7 +1125,8 @@ export class Phase3KnowledgeMaintenanceService {
             baselineContent,
             selectedSources: input.selectedSources.map((source) => ({
               relativePath: source.raw.relativePath,
-              contentSha256: source.raw.contentSha256
+              contentSha256: source.raw.contentSha256,
+              ...(source.originalRawFingerprint ? { originalContentSha256: rawDigestSha256(source.originalRawFingerprint) } : {})
             }))
           }, this.pathPolicy);
         } catch (error) {
@@ -1250,7 +1229,8 @@ export class Phase3KnowledgeMaintenanceService {
         }),
         source.raw.relativePath
       );
-      if (current.raw.relativePath !== source.raw.relativePath || current.raw.contentSha256 !== source.raw.contentSha256) {
+      if (current.raw.relativePath !== source.raw.relativePath || !matchesRawDigest(source.raw.contentSha256, current.raw.contentSha256,
+        current.originalRawFingerprint ? rawDigestSha256(current.originalRawFingerprint) : undefined)) {
         throw phase3Error(
           "preview_stale",
           `Raw body changed: ${source.raw.relativePath}`,
@@ -1577,7 +1557,11 @@ function normalizeSourceBinding(
       expectedRawPath
     );
   }
-  return { raw, attachments };
+  const originalRawFingerprint = binding.originalRawFingerprint;
+  if (originalRawFingerprint !== undefined && !/^sha256:\d+:[a-f0-9]{64}$/u.test(originalRawFingerprint)) {
+    throw phase3Error("invalid_input", `Original Raw fingerprint is invalid: ${expectedRawPath}`, expectedRawPath);
+  }
+  return { raw, attachments, ...(originalRawFingerprint ? { originalRawFingerprint } : {}) };
 }
 
 function normalizeImmutableFileBinding(
@@ -1865,6 +1849,7 @@ function freezeSourceBinding(
 ): Readonly<Phase3MaintenanceSourceBinding> {
   return Object.freeze({
     raw: Object.freeze({ ...source.raw }),
+    ...(source.originalRawFingerprint ? { originalRawFingerprint: source.originalRawFingerprint } : {}),
     attachments: Object.freeze(
       source.attachments.map((item) => Object.freeze({ ...item }))
     )

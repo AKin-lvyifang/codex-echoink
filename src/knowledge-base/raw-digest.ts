@@ -1,5 +1,6 @@
 import { RAW_DIGEST_REGISTRY_PATH, RAW_DIGEST_SCHEMA_VERSION, RAW_DIGEST_FIELDS, RAW_DIGEST_STATUS_DIGESTED, RAW_DIGEST_STATUS_PENDING_REINGEST, RAW_DIGEST_STATUS_FAILED, RAW_DIGEST_STATUS_PENDING_CALIBRATION, RAW_DIGEST_MANAGED_KEYS, normalizeRawDigestRegistry, mergeRawDigestRegistries, rawDigestRegistryDirectories,
-  isRawMarkdownPath, canonicalRawMarkdownForDigest, rawDigestRecordFromText, rawDigestFrontmatterKey as frontmatterKey,
+  isRawMarkdownPath, canonicalRawMarkdownForDigest, rawBodyFingerprints, rawDigestRecordFromText, rawDigestFrontmatterKey as frontmatterKey,
+  type RawDigestFingerprints,
   type RawDigestFrontmatterRecord, type RawDigestRegistryEntry, type RawDigestRegistry } from "./raw-digest-core";
 export * from "./raw-digest-core";
 import { resolveKnowledgePath, knowledgeRootEntries, knowledgePrivateRoot, getKnowledgeFolderBindings } from "./root-paths";
@@ -15,6 +16,11 @@ const path = getDesktopPath();
 export function rawDigestFingerprint(relativePath: string, content: Buffer): string {
   if (!isRawMarkdownPath(relativePath)) return contentFingerprint(content);
   return contentFingerprint(Buffer.from(canonicalRawMarkdownForDigest(content.toString("utf8")), "utf8"));
+}
+
+export function rawDigestFingerprints(relativePath: string, content: Buffer): RawDigestFingerprints {
+  if (!isRawMarkdownPath(relativePath)) return [contentFingerprint(content)];
+  return rawBodyFingerprints(content.toString("utf8"), body => contentFingerprint(Buffer.from(body, "utf8")));
 }
 
 export function rawDigestRecordFromMarkdown(content: Buffer): RawDigestFrontmatterRecord | null {

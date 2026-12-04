@@ -9,6 +9,7 @@ import { iphoneButton, iphoneElement as el } from "./workbench-elements";
 import type { IPhonePageContext } from "./workbench-contract";
 import { IPhoneModulePage, moduleDate, moduleText } from "./module-elements";
 import { settingsMessage } from "./settings-language";
+import { configureTodoTitleEditor } from "../components/todo-title-editor";
 
 export async function openIPhoneTodos(ctx: IPhonePageContext): Promise<void> {
   const id = "iphone-module-todos"; if (ctx.shell.hasPage(id)) { await ctx.shell.backTo(id); return; }
@@ -34,7 +35,9 @@ async function openTodoForm(ctx: IPhonePageContext, source: MobileTodoSnapshot, 
   let version = source.contentVersion, target = record; const draft: TodoInput = { title: record?.title ?? "", people: record?.people ?? "", dueDate: record?.dueDate ?? "", dueTime: record?.dueTime ?? "", categoryName: record?.categoryName ?? "", project: record?.project ?? "" }, original = structuredClone(draft), changed = new Set<keyof TodoInput>();
   const change = <K extends keyof TodoInput>(key: K, value: TodoInput[K]) => { draft[key] = value; changed.add(key); view.changed(); };
   view.dirty = () => JSON.stringify(draft) !== JSON.stringify(original);
-  view.field(view.body, "事项", draft.title, value => change("title", value)).required = true;
+  const title = view.textarea(view.body, "事项", draft.title, value => change("title", value));
+  title.required = true;
+  configureTodoTitleEditor(title);
   const projectChoices: [string, string][] = [["", moduleText(ctx, "不属于项目")], ...source.projects.map(item => [item.value, item.label] as [string, string])];
   if (draft.project && !projectChoices.some(([key]) => key === draft.project)) projectChoices.push([draft.project, `${draft.project} · ${moduleText(ctx, "原项目不可用")}`]);
   view.select(view.body, "项目", projectChoices, draft.project ?? "", value => change("project", value));

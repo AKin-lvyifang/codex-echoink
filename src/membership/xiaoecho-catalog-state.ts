@@ -1,9 +1,5 @@
-import {
-  createDiscoveredApiProviderModelConfig,
-  type ApiProviderConfig,
-  type ApiProviderModelConfig,
-  type CodexForObsidianSettings
-} from "../settings/settings";
+import type { ApiProviderConfig, ApiProviderModelConfig, CodexForObsidianSettings } from "../settings/settings";
+import type { DiscoveredProviderModel } from "../settings/provider-model-discovery";
 import { latestXiaoechoCatalog, xiaoechoCatalogBaseUrl, xiaoechoDiscoveredModels } from "./xiaoecho-catalog";
 
 const rejectedModels = new Map<string, Set<string>>();
@@ -30,15 +26,16 @@ export function xiaoechoSelectableModels(provider: ApiProviderConfig): readonly 
   const rejected = rejectedModels.get(xiaoechoCatalogBaseUrl(provider.baseUrl));
   return provider.models.filter(model => model.id === "auto" || (!rejected?.has(model.id) && (!enabled || enabled.has(model.id))));
 }
-export function filterXiaoechoProviderDraft(provider: ApiProviderConfig): void {
+export type XiaoechoModelConfig = (provider: ApiProviderConfig, discovery: DiscoveredProviderModel) => ApiProviderModelConfig;
+
+export function filterXiaoechoProviderDraft(provider: ApiProviderConfig, modelConfig: XiaoechoModelConfig): void {
   if (provider.providerId !== "xiaoecho") return;
   const latest = latestXiaoechoCatalog(provider.baseUrl);
   // A new Provider or an editor opened before refresh must use the accepted catalog.
-  if (latest) provider.models = xiaoechoDiscoveredModels(latest.catalog).map(discovered => createDiscoveredApiProviderModelConfig(
-    "xiaoecho", discovered.id, provider.runtimeProviderId, discovered, provider.models.find(model => model.id === discovered.id)));
+  if (latest) provider.models = xiaoechoDiscoveredModels(latest.catalog).map(discovered => modelConfig(provider, discovered));
   provider.models = [...xiaoechoSelectableModels(provider)];
   if (!provider.models.some(model => model.id === "auto")) {
-    provider.models.unshift(createDiscoveredApiProviderModelConfig("xiaoecho", "auto", provider.runtimeProviderId,
+    provider.models.unshift(modelConfig(provider,
       { id: "auto", displayName: "auto", input: ["text", "image"], toolCalling: true, reasoning: false, contextWindow: 1_000_000, modelMaxTokens: 16_384 }));
   }
   if (!provider.models.some(model => model.id === provider.defaultModelId)) provider.defaultModelId = "auto";
@@ -54,7 +51,7 @@ export function repairXiaoechoModelSelection(
   return { ...selection, providerSettingsId: provider.id, modelId: "auto" };
 }
 
-export function repairSavedXiaoechoSelections(settings: CodexForObsidianSettings): boolean {
+export function repairSavedXiaoechoSelections(settings: Pick<CodexForObsidianSettings, "apiProviders" | "activeApiProviderId" | "defaultModel"> & Partial<Pick<CodexForObsidianSettings, "taskWorkspace">>): boolean {
   let changed = false;
   const current = repairXiaoechoModelSelection(settings, { providerSettingsId: settings.activeApiProviderId, modelId: settings.defaultModel });
   if (current.modelId !== settings.defaultModel) { settings.defaultModel = current.modelId!; changed = true; }

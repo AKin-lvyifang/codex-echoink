@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { DEFAULT_SETTINGS, apiProviderHasUsableCredential, createApiProviderConfig, createApiProviderModelConfig, ensureXiaoechoProvider, getActiveApiProviderModel, normalizeSettingsData, setEchoInkAccountCredentialProbe } from "../settings/settings";
+import { xiaoechoProviderModelConfig, DEFAULT_SETTINGS, apiProviderHasUsableCredential, createApiProviderConfig, createApiProviderModelConfig, ensureXiaoechoProvider, getActiveApiProviderModel, normalizeSettingsData, setEchoInkAccountCredentialProbe } from "../settings/settings";
 import { listXiaoechoModels, parseXiaoechoCatalog, xiaoechoDiscoveredModels, XIAOECHO_CATALOG_MAX_AGE_MS, type XiaoechoModelFetch } from "../membership/xiaoecho-catalog";
 import { normalizeXiaoechoTypicalPoints, xiaoechoDesktopModelName, xiaoechoTypicalPointsLabel } from "../membership/xiaoecho-points";
 import { normalizeDiscoveredProviderModel } from "../settings/provider-model-discovery";
@@ -116,7 +116,7 @@ export async function runXiaoechoCatalogTests(): Promise<void> {
     const fetchImpl: XiaoechoModelFetch = async () => { fetches++; await pending; return { status: 200, json: async () => catalog() }; };
     const service = new XiaoechoCatalogService({ settings, token: () => "fixture-token", persist: async () => {
       writes++; persisted = normalizeSettingsData(JSON.parse(JSON.stringify(settings))).settings;
-    }, notifyModelRetired: () => { notices++; } }, fetchImpl);
+    }, notifyModelRetired: () => { notices++; } }, fetchImpl, xiaoechoProviderModelConfig);
     try {
       const first = service.refresh(true), second = service.refresh(true);
       const editor = listXiaoechoModels({ baseUrl: echo.baseUrl, token: "fixture-token", fetchImpl, timeoutMs: 1000 });
@@ -138,7 +138,7 @@ export async function runXiaoechoCatalogTests(): Promise<void> {
       }
       assert.equal(notices, 1); assert.equal(writes, 1);
       await service.refresh(); assert.equal(fetches, 1, "a successful settings discovery counts toward 10 minutes");
-      filterXiaoechoProviderDraft(staleEditor);
+      filterXiaoechoProviderDraft(staleEditor, xiaoechoProviderModelConfig);
       assert.deepEqual(staleEditor.models.map(model => model.id), ["auto", "available"], "an old editor draft cannot restore retired tiers");
       for (let step = 0; step < 2; step++) {
         const running = settingsForRunningXiaoechoModel(settings, admitted, "deleted");
@@ -156,7 +156,7 @@ export async function runXiaoechoCatalogTests(): Promise<void> {
 
     const failed = fixture("catalog-failure");
     const original = JSON.stringify(failed.settings); let failures = 0;
-    const failedService = new XiaoechoCatalogService({ settings: failed.settings, token: () => "failure-token", persist: async () => { failures++; }, notifyModelRetired: () => { failures++; } }, async () => ({ status: 503, json: async () => ({}) }));
+    const failedService = new XiaoechoCatalogService({ settings: failed.settings, token: () => "failure-token", persist: async () => { failures++; }, notifyModelRetired: () => { failures++; } }, async () => ({ status: 503, json: async () => ({}) }), xiaoechoProviderModelConfig);
     try {
       await failedService.refresh(true);
       assert.equal(JSON.stringify(failed.settings), original, "network failure cannot clear the old list or change selection"); assert.equal(failures, 0);
@@ -172,7 +172,7 @@ export async function runXiaoechoCatalogTests(): Promise<void> {
 
     const signedOut = fixture("catalog-signout"); let token: string | null = "old-account"; let resolve!: () => void;
     const wait = new Promise<void>(done => { resolve = done; });
-    const signedOutService = new XiaoechoCatalogService({ settings: signedOut.settings, token: () => token, persist: async () => assert.fail("stale account cannot persist"), notifyModelRetired: () => assert.fail("stale account cannot notify") }, async () => { await wait; return { status: 200, json: async () => catalog() }; });
+    const signedOutService = new XiaoechoCatalogService({ settings: signedOut.settings, token: () => token, persist: async () => assert.fail("stale account cannot persist"), notifyModelRetired: () => assert.fail("stale account cannot notify") }, async () => { await wait; return { status: 200, json: async () => catalog() }; }, xiaoechoProviderModelConfig);
     try {
       const before = JSON.stringify(signedOut.settings), flight = signedOutService.refresh(true); token = null; resolve(); await flight;
       assert.equal(JSON.stringify(signedOut.settings), before);
@@ -180,7 +180,7 @@ export async function runXiaoechoCatalogTests(): Promise<void> {
 
     const concurrent = fixture("catalog-activation");
     let disk = structuredClone(concurrent.settings);
-    const activationService = new XiaoechoCatalogService({ settings: concurrent.settings, token: () => "activation-token", persist: async () => { disk = structuredClone(concurrent.settings); }, notifyModelRetired: () => {} }, async () => ({ status: 200, json: async () => catalog() }));
+    const activationService = new XiaoechoCatalogService({ settings: concurrent.settings, token: () => "activation-token", persist: async () => { disk = structuredClone(concurrent.settings); }, notifyModelRetired: () => {} }, async () => ({ status: 200, json: async () => catalog() }), xiaoechoProviderModelConfig);
     const activationHost = {
       settings: concurrent.settings, piRunConversations: new Map(), productActivity: new ProductActivityGate(), apiProviderActivation: new ApiProviderActivationService(),
       piRuntimeBundle: null, piRuntimeFlight: null,
@@ -199,7 +199,7 @@ export async function runXiaoechoCatalogTests(): Promise<void> {
     const queued = fixture("catalog-fallback-notice"); let fallbackNotices = 0;
     queued.echo.defaultModelId = "auto"; queued.settings.activeApiProviderId = queued.other.id; queued.settings.defaultModel = queued.other.models[0].id;
     queued.settings.taskWorkspace.newTaskDrafts = {};
-    const fallbackService = new XiaoechoCatalogService({ settings: queued.settings, token: () => "fallback-token", persist: async () => {}, notifyModelRetired: () => { fallbackNotices++; } }, async () => ({ status: 503, json: async () => ({}) }));
+    const fallbackService = new XiaoechoCatalogService({ settings: queued.settings, token: () => "fallback-token", persist: async () => {}, notifyModelRetired: () => { fallbackNotices++; } }, async () => ({ status: 503, json: async () => ({}) }), xiaoechoProviderModelConfig);
     try {
       for (const requestId of ["tool-round-1", "tool-round-2"]) publishXiaoechoModelSignal({ kind: "fallback", requestedModelId: "deleted", baseUrl: queued.echo.baseUrl, requestId });
       assert.equal(fallbackNotices, 1, "a queued old-model response still notifies once when current selections are already valid");

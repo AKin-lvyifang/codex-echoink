@@ -50,10 +50,336 @@ function settings(protocol = "openai-completions") {
   const provider = mobileProvider("custom"); Object.assign(provider, { apiProtocol: protocol, name: "Fixture", baseUrl: "https://provider.example/v1", apiKey: "fixture-not-a-real-key", models: [mobileModel("fixture-model")], defaultModelId: "fixture-model" });
   return loadMobileSettings({ apiProviders: [provider], activeApiProviderId: provider.id, defaultModel: "fixture-model", desktopUnknown: { keep: true }, providerMode: "api" });
 }
-async function setup(protocol, request) {
+async function setup(protocol, request, modelAccount) {
   const host = createHost(); const store = new MobileStore(host.adapter, "plugin/mobile", "fixture-instance"); await store.load(); await store.patchSession(store.session.id, { notePath: "笔记/来源.md" });
-  const config = settings(protocol); const runtime = new MobileRuntime(host.app, store, () => config, request); await runtime.initialize();
+  const config = settings(protocol); const runtime = new MobileRuntime(host.app, store, () => config, request, undefined, undefined, undefined, modelAccount); await runtime.initialize();
   return { ...host, store, config, runtime };
+}
+
+function xiaoechoAccount(token = "synthetic-token") {
+  let revision = 1;
+  const listeners = new Set();
+  return {
+    apiToken: () => token || null,
+    checkInSession: () => token ? revision : null,
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    get subscriptions() { return listeners.size; },
+    refreshed: { account: 0, points: 0 },
+    async refresh() { this.refreshed.account++; },
+    async refreshXiaoechoPoints() { this.refreshed.points++; },
+    switchTo(next) { token = next; revision++; for (const listener of listeners) listener(); }
+  };
+}
+
+await test("mobile xiaoecho uses buffered Bearer on chat and tool return and preserves working defaults", async () => {
+  const { ensureMobileXiaoecho, mobileStreamingEnabled, createMobileXiaoechoRequest } = module.exports;
+  const fixture = settings("openai-completions"), working = fixture.activeApiProviderId;
+  assert.ok(ensureMobileXiaoecho(fixture)); assert.equal(fixture.activeApiProviderId, working);
+  const provider = fixture.apiProviders.find(p => p.providerId === "xiaoecho");
+  provider.mobileStreaming = false; // A legacy saved value does not disable managed streaming.
+  assert.equal(mobileStreamingEnabled(provider), true);
+  assert.equal(provider.authMode, "account"); assert.equal(provider.apiKey, "");
+  const sent = [], account = xiaoechoAccount();
+  const port = createMobileXiaoechoRequest(async request => {
+    const data = JSON.parse(request.body); sent.push(data);
+    assert.equal(data.stream, false); assert.equal(request.headers.Authorization, "Bearer synthetic-token");
+    assert.equal(new URL(request.url).pathname, "/api/xiaoecho/chat/completions");
+    return sent.length === 1 ? answer("openai-completions", "", [["read_1", "note_read", {}]]) : answer("openai-completions", "read completed");
+  }, () => account, () => "en", () => {});
+  const state = await setup("openai-completions", port);
+  try {
+    state.config.apiProviders = [provider]; state.config.activeApiProviderId = provider.id; state.config.defaultModel = "auto";
+    state.runtime.setStreamFetch(undefined);
+    await state.runtime.send("请读取当前笔记", state.store.session.id);
+    assert.equal(sent.length, 2);
+    assert.ok(sent[1].messages.some(message => message.role === "tool" && message.tool_call_id === "read_1"));
+    assert.ok(!JSON.stringify(state.store.state).includes("synthetic-token"));
+  } finally { state.runtime.dispose(); }
+});
+
+await test("mobile xiaoecho isolates credentials, maps account errors, and only repairs retired models", async () => {
+  const { ensureMobileXiaoecho, createMobileXiaoechoRequest, subscribeXiaoechoModelSignals, MobileModelConfiguration } = module.exports;
+  const config = loadMobileSettings({});
+  ensureMobileXiaoecho(config);
+  const provider = config.apiProviders[0], valid = provider.baseUrl + "/chat/completions";
+  const account = xiaoechoAccount("");
+  let calls = 0, response;
+  const notices = [], signals = [];
+  const unsubscribe = subscribeXiaoechoModelSignals(value => signals.push(value.kind));
+  const port = createMobileXiaoechoRequest(async request => {
+    calls++;
+    if (request.url === valid) assert.equal(request.headers.Authorization, `Bearer ${account.apiToken()}`);
+    else assert.equal(request.headers?.Authorization, undefined);
+    return response;
+  }, () => account, () => "en", kind => notices.push(kind));
+  const args = { url: valid, method: "POST", headers: { Authorization: "unsafe-extra-header" } };
+  const context = { xiaoechoModel: "retired" };
+  try {
+    await assert.rejects(port(args, context), /sign in/i);
+    account.switchTo("synthetic-token");
+    await assert.rejects(port({ ...args, url: "https://untrusted.example" }, context));
+    assert.equal(calls, 0);
+    response = { status: 401, json: { error: "AUTH_REQUIRED" } };
+    await assert.rejects(port(args, context), /sign in/i); assert.equal(account.refreshed.account, 1);
+    response = { status: 402, json: { error: "POINTS_INSUFFICIENT" } };
+    await assert.rejects(port(args, context), /not enough AI points/i); assert.ok(notices.includes("points"));
+    response = { ...answer("openai-completions", "OK"), json: { ...answer("openai-completions", "OK").json, xiaoecho: { fallback: true } } };
+    await new MobileModelConfiguration(() => config, async () => {}, port).testXiaoecho(provider.id);
+    assert.deepEqual(signals, []); assert.ok(notices.includes("temporary-fallback"));
+    response = { ...response, headers: { "X-Xiaoecho-Fallback": "auto", "X-Xiaoecho-Requested-Model": "retired" } };
+    await port(args, context); assert.deepEqual(signals, ["fallback"]);
+    response = { status: 503, json: { error: "SERVER_BUSY" } };
+    const before = calls, first = Date.now();
+    await assert.rejects(port(args, context)); assert.equal(calls - before, 2); assert.ok(Date.now() - first >= 1900);
+    const controller = new AbortController();
+    const busy = port(args, { ...context, signal: controller.signal }); controller.abort();
+    await assert.rejects(busy); assert.equal(calls - before, 3);
+    const changed = createMobileXiaoechoRequest(async () => { account.switchTo("another-account"); return response; },
+      () => account, () => "en", () => {});
+    await assert.rejects(changed(args, context), /sign in/i);
+    const activeRun = { ...context, signal: new AbortController().signal };
+    response = answer("openai-completions", "OK");
+    await port(args, activeRun);
+    account.switchTo("new-account");
+    const beforeSwitch = calls;
+    await assert.rejects(port(args, activeRun), /sign in/i);
+    assert.equal(calls, beforeSwitch, "An existing generation cannot send with a new account");
+    await port({ url: "https://untrusted.example" });
+  } finally { unsubscribe(); }
+});
+
+const xiaoechoFrame = value => `data: ${value === "[DONE]" ? value : JSON.stringify(value)}\n\n`;
+const chatDelta = (delta, finish_reason = null) => ({ choices: [{ index: 0, delta, finish_reason }] });
+const settledXiaoecho = { xiaoecho: { charged: "0.01", balance: 7.99 }, choices: [] };
+const xiaoechoStream = (frames, headers) => new Response(frames.map(xiaoechoFrame).join(""), { headers: { "Content-Type": "text/event-stream", ...headers } });
+
+function openXiaoechoStream(signal) {
+  let output;
+  const abort = () => output.error(signal.reason);
+  const body = new ReadableStream({
+    start(controller) { output = controller; signal.addEventListener("abort", abort, { once: true }); },
+    cancel() { signal.removeEventListener("abort", abort); }
+  });
+  return {
+    response: new Response(body, { headers: { "Content-Type": "text/event-stream" } }),
+    send(...frames) { output.enqueue(new TextEncoder().encode(frames.map(xiaoechoFrame).join(""))); },
+    close() { signal.removeEventListener("abort", abort); output.close(); }
+  };
+}
+
+async function setupXiaoecho(fetch, { buffered = () => assert.fail("Unexpected buffered POST"), modelId = "auto", notice } = {}) {
+  const { ensureMobileXiaoecho, createMobileXiaoechoRequest } = module.exports;
+  const account = xiaoechoAccount();
+  const notices = [], posts = [];
+  const request = createMobileXiaoechoRequest(async params => {
+    const body = JSON.parse(params.body);
+    posts.push(body);
+    assert.equal(body.stream, false);
+    assert.equal(params.headers.Authorization, "Bearer synthetic-token");
+    assert.match(params.url, /^https:\/\/echoink\.cn\/api\/xiaoecho\/chat\/completions$/);
+    return buffered(body);
+  }, () => account, () => "zh-CN", kind => { notices.push(kind); notice?.(kind); });
+  const state = await setup("openai-completions", request, account.checkInSession);
+  Object.assign(state.config, { apiProviders: [], defaultModel: "" });
+  ensureMobileXiaoecho(state.config);
+  const provider = state.config.apiProviders[0];
+  if (modelId !== "auto") provider.models.push({ ...provider.models[0], id: modelId });
+  state.config.defaultModel = provider.defaultModelId = modelId;
+  state.runtime.setStreamFetch(async (url, init) => {
+    const body = JSON.parse(init.body);
+    posts.push(body);
+    assert.equal(body.stream, true);
+    assert.equal(url, provider.baseUrl + "/chat/completions");
+    assert.equal(init.method, "POST");
+    assert.equal(init.headers.Authorization, "Bearer synthetic-token");
+    assert.equal(init.headers["X-EchoInk-Client"], "plugin");
+    assert.equal(init.credentials, "omit");
+    assert.equal(init.redirect, "error");
+    return fetch(body, init.signal);
+  });
+  return { ...state, account, notices, posts };
+}
+
+async function waitForStream(check, message) {
+  const end = Date.now() + 2000;
+  while (!check() && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(check(), message);
+}
+
+function mountXiaoechoTaskViews(state) {
+  const { document } = dom.window;
+  const ctx = { document, shell: {}, error: error => { throw error; }, host: {
+    app: state.app, store: state.store, runtime: state.runtime, settings: () => state.config, services: {},
+    workbench: { subscribe: () => () => {} }, renderMarkdown: (text, element) => { element.textContent = text; }
+  } };
+  return [["ip", module.exports.createIPhoneTaskPage], ["pd", module.exports.createIPadTaskPage]].map(([prefix, createPage]) => {
+    const page = createPage(ctx, state.store.session.id);
+    document.body.append(page.content, page.footer);
+    return {
+      live: () => page.content.querySelector(`.${prefix}-task-answer-live`),
+      error: () => page.content.querySelector(`.${prefix}-task-stopbox`)?.textContent,
+      dispose() { page.dispose(); page.content.remove(); page.footer.remove(); }
+    };
+  });
+}
+
+await test("mobile xiaoecho streams split tool arguments and displays two separate live text updates before close", async () => {
+  let writer, sentToolResult = false;
+  const state = await setupXiaoecho((body, signal) => {
+    if (!writer && !body.messages.some(message => message.role === "tool")) return xiaoechoStream([
+      chatDelta({ tool_calls: [{ index: 0, id: "read_stream", function: { name: "note_read", arguments: '{"path":"笔记/' } }] }),
+      chatDelta({ tool_calls: [{ index: 0, function: { arguments: '来源.md"}' } }] }),
+      chatDelta({}, "tool_calls"), settledXiaoecho, "[DONE]"
+    ]);
+    sentToolResult = body.messages.some(message => message.role === "tool" && message.tool_call_id === "read_stream" && message.content.includes("fixture-note-stream"));
+    writer = openXiaoechoStream(signal);
+    writer.send({ xiaoecho: { requestId: "stream-reply" }, choices: [] }, chatDelta({ content: "第一段。" }));
+    return writer.response;
+  });
+  state.files.set("笔记/来源.md", "fixture-note-stream");
+  const id = state.store.session.id;
+  const views = mountXiaoechoTaskViews(state);
+  const pending = state.runtime.send("读取当前笔记后回答。", id);
+  void pending.catch(() => {});
+  try {
+    await waitForStream(() => views.every(view => view.live()?.textContent === "第一段。"), "First text must be shown on iPhone and iPad while the response is open");
+    const textNodes = views.map(view => view.live().firstChild);
+    assert.equal(sentToolResult, true);
+    assert.equal(state.runtime.stateFor(id).busy, true);
+    writer.send(chatDelta({ content: "第二段。" }));
+    await waitForStream(() => views.every(view => view.live()?.textContent === "第一段。第二段。"), "Second text must be shown on both before close");
+    views.forEach((view, index) => assert.equal(view.live().firstChild, textNodes[index]));
+    assert.equal(state.runtime.stateFor(id).busy, true);
+    writer.send(chatDelta({}, "stop"), settledXiaoecho, "[DONE]");
+    writer.close();
+    await pending;
+    assert.equal(state.store.session.messages.at(-1).content[0].text, "第一段。第二段。");
+    assert.equal(state.posts.length, 2);
+    assert.equal(state.account.refreshed.points, 2);
+    assert.equal(state.account.subscriptions, 0);
+  } finally { views.forEach(view => view.dispose()); state.runtime.dispose(); }
+});
+
+for (const [code, copy, expectedRefresh] of [["XIAOECHO_BUSY", /暂时不可用/u, 0], ["POINTS_INSUFFICIENT", /AI 点数不足/u, 1], ["AUTH_REQUIRED", /登录/u, 0]]) {
+  await test(`mobile xiaoecho surfaces late ${code} without replay`, async () => {
+    const state = await setupXiaoecho(() => xiaoechoStream([
+      { xiaoecho: { requestId: "late-error" }, choices: [] },
+      { error: { code, message: code } }
+    ]));
+    try {
+      await assert.rejects(state.runtime.send("请生成一段完整回答。"), copy);
+      assert.match(state.runtime.stateFor(state.store.session.id).error, copy);
+      assert.equal(state.posts.length, 1);
+      assert.equal(state.account.refreshed.points, expectedRefresh);
+      assert.equal(state.account.refreshed.account, code === "AUTH_REQUIRED" ? 1 : 0);
+    } finally { state.runtime.dispose(); }
+  });
+}
+
+await test("mobile xiaoecho merges streamed metadata and changes the default only for a retired model", async () => {
+  const { subscribeXiaoechoModelSignals, XiaoechoCatalogService, mobileXiaoechoModelConfig } = module.exports;
+  const modelId = "fixture-retired", frames = [
+    { xiaoecho: { requestId: "fallback-request" }, choices: [] },
+    { xiaoecho: { model: "auto", fallback: true }, choices: [] },
+    chatDelta({ content: "模型回答。" }, "stop"), settledXiaoecho, "[DONE]"
+  ];
+  let headers;
+  const state = await setupXiaoecho(() => xiaoechoStream(frames, headers), { modelId });
+  const signals = [];
+  const unsubscribe = subscribeXiaoechoModelSignals(signal => signals.push(signal));
+  const catalog = new XiaoechoCatalogService({ settings: state.config, token: state.account.apiToken, persist: async () => {}, notifyModelRetired() {} },
+    async () => ({ status: 502 }), mobileXiaoechoModelConfig);
+  try {
+    await state.runtime.send("临时回退后保留默认模型。");
+    assert.equal(state.config.defaultModel, modelId);
+    assert.deepEqual(state.notices, ["temporary-fallback"]);
+    assert.deepEqual(signals, []);
+    headers = { "X-Xiaoecho-Fallback": "auto", "X-Xiaoecho-Requested-Model": modelId };
+    await state.runtime.send("模型下架后更正默认模型。");
+    assert.equal(state.config.defaultModel, "auto");
+    assert.equal(state.config.apiProviders[0].defaultModelId, "auto");
+    assert.equal(signals[0].kind, "fallback");
+    assert.equal(signals[0].requestId, "fallback-request");
+    assert.deepEqual(state.notices, ["temporary-fallback"]);
+  } finally { catalog.dispose(); unsubscribe(); state.runtime.dispose(); }
+});
+
+await test("mobile xiaoecho retries a readable origin denial once using the buffered account path", async () => {
+  const state = await setupXiaoecho(() => Response.json({ error: "ORIGIN_DENIED" }, { status: 403 }),
+    { buffered: () => answer("openai-completions", "整段回答。") });
+  try {
+    await state.runtime.send("跨域拒绝后的整段回答。");
+    assert.equal(state.posts.length, 2);
+    assert.deepEqual(state.posts[1], { ...state.posts[0], stream: false });
+    assert.equal(state.store.session.messages.at(-1).content[0].text, "整段回答。");
+  } finally { state.runtime.dispose(); }
+});
+
+await test("mobile xiaoecho retries explicit HTTP busy once, keeping streaming and Bearer", async () => {
+  let calls = 0;
+  const state = await setupXiaoecho(() => ++calls === 1
+    ? Response.json({ error: "SERVER_BUSY" }, { status: 503 })
+    : xiaoechoStream([chatDelta({ content: "服务已恢复。" }, "stop"), settledXiaoecho, "[DONE]"]));
+  try {
+    await state.runtime.send("服务繁忙时等待一次。");
+    assert.equal(state.posts.length, 2);
+    assert.deepEqual(state.posts[1], state.posts[0]);
+  } finally { state.runtime.dispose(); }
+});
+
+for (const [name, fetch, expected] of [
+  ["EOF after finish_reason", () => xiaoechoStream([chatDelta({ content: "只收到一部分。" }, "stop")]), /传输中断/u],
+  ["unreadable rejection", () => { throw new TypeError("Failed to fetch"); }, /无法连接/u],
+  ["other HTTP 403", () => Response.json({ error: "FORBIDDEN" }, { status: 403 }), /没有接受/u]
+]) {
+  await test(`mobile xiaoecho ${name} stays at a single POST`, async () => {
+    const state = await setupXiaoecho(fetch);
+    const views = mountXiaoechoTaskViews(state);
+    try {
+      await assert.rejects(state.runtime.send("请求失败时结束本轮。"), expected);
+      const error = state.runtime.stateFor(state.store.session.id).error;
+      assert.match(error, expected);
+      assert.doesNotMatch(error, /参数/u);
+      for (const view of views) {
+        assert.match(view.error(), expected);
+        assert.doesNotMatch(view.error(), /参数/u);
+      }
+      assert.equal(state.posts.length, 1);
+      assert.equal(state.account.refreshed.points, 0);
+    } finally { views.forEach(view => view.dispose()); state.runtime.dispose(); }
+  });
+}
+
+for (const action of ["stop", "account change"]) {
+  await test(`mobile xiaoecho ${action} cancels a live read without a second POST`, async () => {
+    let signal;
+    const state = await setupXiaoecho((_body, activeSignal) => {
+      signal = activeSignal;
+      const stream = openXiaoechoStream(signal);
+      stream.send(chatDelta({ content: "中断前的正文。" }));
+      return stream.response;
+    });
+    const id = state.store.session.id;
+    const pending = state.runtime.send("在前台中断长回答。", id);
+    void pending.catch(() => {});
+    try {
+      await waitForStream(() => state.runtime.stateFor(id).live?.text === "中断前的正文。", "Live text must arrive before cancellation");
+      if (action === "stop") {
+        await state.runtime.stopTask(id);
+        await pending;
+        assert.equal(state.store.session.interruption.reason, "user_stopped");
+      } else {
+        state.account.switchTo("synthetic-token"); // The account revision changes even if the Bearer does not.
+        await assert.rejects(pending, /登录/u);
+        assert.match(state.runtime.stateFor(id).error, /登录/u);
+      }
+      assert.equal(signal.aborted, true);
+      assert.equal(state.runtime.stateFor(id).live, undefined);
+      assert.equal(state.posts.length, 1);
+      assert.equal(state.account.refreshed.points, 0);
+      assert.equal(state.account.subscriptions, 0);
+    } finally { state.runtime.dispose(); }
+  });
 }
 
 await mobileLifecycleScenarios(module.exports, dom.window, test, setup);
@@ -828,8 +1154,8 @@ await test("M7 formal iPad entry keeps central/settings/note independent from th
   } finally { await fixture.dispose(); await services.dispose(); home.remove(); central.remove(); platform.isTablet = previousTablet; }
 });
 
-async function nativeMountFixture(tablet) {
-  const state = await setup("openai-completions", async () => answer("openai-completions", "ok"));
+async function nativeMountFixture(tablet, providedState) {
+  const state = providedState ?? await setup("openai-completions", async () => answer("openai-completions", "ok"));
   const platform = obsidian.exports.Platform, previousTablet = platform.isTablet; platform.isTablet = tablet;
   const containers = Object.fromEntries(["chat", "home", "settings"].map(id => [id, dom.window.document.body.appendChild(dom.window.document.createElement("div"))]));
   for (const element of Object.values(containers)) Object.defineProperty(element, "clientWidth", { value: tablet ? 900 : 390, configurable: true });
@@ -846,6 +1172,38 @@ async function nativeMountFixture(tablet) {
   } };
 }
 function mountGate() { let release; const promise = new Promise(resolve => { release = resolve; }); return { promise, release }; }
+
+await test("mobile xiaoecho zero balance produces one actionable Notice and retains the task error on both devices", async () => {
+  for (const [tablet, language] of [[false, "zh-CN"], [true, "en"]]) {
+    const code = "POINTS_INSUFFICIENT";
+    const fetch = () => tablet ? xiaoechoStream([{ error: { code } }]) : Response.json({ error: code }, { status: 402 });
+    const state = await setupXiaoecho(fetch, { notice: kind => f.plugin.showXiaoechoNotice(kind) });
+    state.config.settingsLanguage = language;
+    const f = await nativeMountFixture(tablet, state);
+    const notices = [], opened = [];
+    obsidian.exports.Notice.onShow = content => notices.push(content);
+    f.plugin.showPage = async page => { opened.push(page); };
+    try {
+      const route = { kind: "task", taskId: f.store.session.id };
+      if (tablet) await f.plugin.openIPadAgent(route); else await f.plugin.openIPhoneRoute(route);
+      const prefix = tablet ? "pd" : "ip", input = f.chat.querySelector(`.${prefix}-composer-input`);
+      input.value = "请写一段关于潮汐的观察。";
+      input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      f.chat.querySelector(`.${prefix}-composer-send`).click();
+      const points = tablet ? /Not enough AI points/u : /AI 点数不足/u;
+      await waitForStream(() => points.test(f.chat.querySelector(`.${prefix}-task-stopbox`)?.textContent ?? ""), "The task must show the point failure");
+      await settle();
+      const matching = notices.filter(content => points.test(typeof content === "string" ? content : content.textContent));
+      assert.equal(matching.length, 1, "One user-visible Notice for the rejected turn");
+      const action = matching[0].querySelector("button");
+      assert.equal(action.textContent, tablet ? "Account & membership" : "账号与会员");
+      action.click(); await settle();
+      assert.deepEqual(opened, ["account"]);
+      assert.equal(f.posts.length, 1);
+      assert.equal(f.account.refreshed.points, 1);
+    } finally { obsidian.exports.Notice.onShow = undefined; await f.close(); }
+  }
+});
 
 for (const tablet of [false, true]) await test(`registered HTML file route loads one FileView and rejects outside workspace: ${tablet ? "iPad" : "iPhone"}`, async () => {
   const f = await nativeMountFixture(tablet);
@@ -978,6 +1336,21 @@ await test("iPad retained default detail synchronizes Header without replacing f
       assert.equal(root.dataset.page, "settings"); assert.ok(!root.querySelector('[aria-label="返回"]'));
     }
   } finally { ui.destroy(); delete root.clientWidth; }
+});
+
+await test("legacy mobile header and sidebar use the document that hosts the view", async () => {
+  const state = await setup("openai-completions", async () => answer("openai-completions", "ok"));
+  const frame = dom.window.document.createElement("iframe"); dom.window.document.body.append(frame);
+  const owner = frame.contentWindow, host = { exports: {} };
+  vm.runInNewContext(hostBuild.outputFiles[0].text, { window: owner, document: owner.document, HTMLElement: owner.HTMLElement, SVGElement: owner.SVGElement, DOMParser: owner.DOMParser, module: host, exports: host.exports, console });
+  const root = owner.document.createElement("div"); owner.document.body.append(root);
+  Object.defineProperty(root, "clientWidth", { value: 820 });
+  const ui = new MobileUI(root, { app: state.app, isTablet: true, settingsOnly: true, store: state.store, runtime: state.runtime, settings: () => state.config, saveSettings: async () => {}, openNote: async () => {}, beginRender() {}, renderMarkdown() {} });
+  try {
+    ui.mount();
+    const header = root.querySelector(".em-header"), aside = root.querySelector(".em-sidebar");
+    assert.deepEqual([header instanceof owner.HTMLElement, aside instanceof owner.HTMLElement], [true, true]);
+  } finally { ui.destroy(); frame.remove(); }
 });
 
 await test("provider branded picker: every brand, nested cancel, keyboard, same-key retention and saved selection", async () => {

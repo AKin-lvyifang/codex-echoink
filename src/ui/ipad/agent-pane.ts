@@ -5,6 +5,7 @@ import { mobileAgentCreationChoice } from "../mobile/expert-ui";
 import { runErrors } from "../../run-reports/recent-errors";
 import { Notice } from "obsidian";
 import { MobileTaskFileChanged } from "../../mobile/store";
+import { isMobileXiaoechoPointsError } from "../../mobile/xiaoecho-request";
 import { createTaskFileRecovery } from "../mobile/task-file-recovery";
 import { SETTINGS_FALLBACK } from "../../core/error-copy/codes/settings";
 import { GENERAL_ASSISTANT_ID } from "../../agents/types";
@@ -200,7 +201,7 @@ export class IPadAgentPane {
   private error(error: unknown): void {
     if (error instanceof MobileTaskFileChanged) return;
     runErrors.record("mobile.page", error, { conversationId: this.shell.activePageId?.startsWith("task:") ? this.shell.activePageId.slice(5) : undefined });
-    new Notice(settingsErrorText(error, SETTINGS_FALLBACK.mobilePage, this.host.settings().settingsLanguage));
+    if (!isMobileXiaoechoPointsError(error)) new Notice(settingsErrorText(error, SETTINGS_FALLBACK.mobilePage, this.host.settings().settingsLanguage));
   }
   dispose(): void {
     if (this.closed) return; this.closed = true; this.observer?.disconnect(); this.unsubscribe.forEach(unsubscribe => unsubscribe());

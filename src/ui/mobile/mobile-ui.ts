@@ -24,6 +24,7 @@ import { MobileSettingsPages, type MobileSettingsPage, type MobileSettingsRoute 
 import { defaultAgentIdentityState } from "../../harness/memory/agent-identity-model";
 import { resolveAgentAvatarUrl } from "../agent-avatar-presets";
 import { renderSettingsGearIcon } from "../codex-icon";
+import { ownedEl } from "../owned-dom";
 import type { AccountService } from "../../membership/account-service";
 import type { MobileResumeSnapshot, MobileTaskInteraction } from "../../mobile/task-contracts";
 import type { EchoInkQuestionAnswer } from "../../types/conversation-turn";
@@ -56,7 +57,7 @@ const permissions: [MobilePermission, string, string][] = [
 ];
 const toolNames: Record<string, string> = { vault_search: "查找笔记", note_read: "读取笔记", note_create: "保存文档", memory_search: "查找记忆", memory_read: "读取记忆", memory_write: "保存记忆" };
 function el<K extends keyof HTMLElementTagNameMap>(parent: HTMLElement, tag: K, className = "", text?: string): HTMLElementTagNameMap[K] {
-  const node = window.createEl(tag); node.className = className;
+  const node = ownedEl(parent.ownerDocument, tag); node.className = className;
   if (text !== undefined) node.textContent = text;
   parent.append(node); return node;
 }
@@ -264,7 +265,7 @@ export class MobileUI {
   }
   private tabletPanels(panels: HTMLElement, body: HTMLElement): boolean {
     const sidebar = (label: string) => {
-      const aside = window.createEl("aside"); aside.className = "em-sidebar"; aside.setAttribute("aria-label", label);
+      const aside = ownedEl(panels.ownerDocument, "aside"); aside.className = "em-sidebar"; aside.setAttribute("aria-label", label);
       panels.prepend(aside); el(aside, "h3", "em-sidebar-title", label); return aside;
     };
     if (this.page === "chat" || this.page === "history") {

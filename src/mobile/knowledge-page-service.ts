@@ -1,3 +1,5 @@
+import type { MobileMaintenanceJournal } from "./knowledge-maintenance-journal";
+import { MobileKnowledgeMaintenanceService } from "./knowledge-maintenance-service";
 import type { MobileKnowledgePagePort } from "./knowledge-page-contracts";
 import type { MobileServices } from "./services";
 import type { EventRef } from "obsidian";
@@ -15,8 +17,9 @@ import { validateKnowledgePageRecord } from "./knowledge-page-records";
 import type { KnowledgeMaintenanceRecord } from "../knowledge-base/maintenance-record";
 import { userFacingErrorText } from "../core/error-copy";
 
-/** Read-only product data. Reads never initialize files or notify their own subscribers. */
+/** Knowledge page data and its dedicated foreground maintenance action. */
 export class MobileKnowledgePageService implements MobileKnowledgePagePort {
+  readonly maintenance: MobileKnowledgeMaintenanceService;
   private readonly links: KnowledgeLinkHealthService;
   private readonly vaultRefs: EventRef[];
   private readonly metadataRefs: EventRef[];
@@ -24,9 +27,11 @@ export class MobileKnowledgePageService implements MobileKnowledgePagePort {
   private generation = 0;
   private disposed = false;
   private notificationPending = false;
-  constructor(private readonly services: MobileServices) {
+  constructor(private readonly services: MobileServices, journal?: MobileMaintenanceJournal) {
     const app = services.app;
     this.links = new KnowledgeLinkHealthService(app);
+    this.maintenance = new MobileKnowledgeMaintenanceService(app, () => services.settings,
+      (system, prompt, limit, signal) => services.generateKnowledgeMaintenanceText(system, prompt, limit, signal), () => this.invalidate(), journal);
     const changed = () => this.invalidate();
     this.vaultRefs = [app.vault.on("create", changed), app.vault.on("modify", changed), app.vault.on("rename", changed), app.vault.on("delete", changed)];
     this.metadataRefs = [app.metadataCache.on("resolved", changed), app.metadataCache.on("changed", changed), app.metadataCache.on("deleted", changed)];
@@ -84,7 +89,10 @@ export class MobileKnowledgePageService implements MobileKnowledgePagePort {
     const errors: KnowledgePageSnapshot["errors"] = {};
     const scans = await Promise.all((["raw", "wiki", "projects", "inbox"] as const).map(role => scanKnowledgePageRole(app.vault.adapter, bindings, role, check)));
     check();
-    const loaded = await this.records(check), maintenanceHistory = mergeKnowledgeMaintenanceHistory(this.services.settings.knowledgeBase.maintenanceHistory ?? [], loaded.records);
+    const loaded = await this.records(check);
+    try { loaded.records.unshift(...(await this.maintenance.journal.read()).history); }
+    catch { errors.history = "本机整理记录暂时无法读取。"; }
+    const maintenanceHistory = mergeKnowledgeMaintenanceHistory(this.services.settings.knowledgeBase.maintenanceHistory ?? [], loaded.records);
     if (loaded.error) errors.history = loaded.error;
     const wiki = scans.find(scan => scan.directory.role === "wiki")!;
     const activity = aggregateKnowledgePageActivity(wiki.files, maintenanceHistory, now);
@@ -127,7 +135,8 @@ export class MobileKnowledgePageService implements MobileKnowledgePagePort {
   readRecord: MobileKnowledgePagePort["readRecord"] = async id => {
     if (this.disposed) throw new Error("知识页面已关闭。");
     if (!/^maintenance-[a-f0-9]{32}$/u.test(id)) throw new Error("维护记录身份无效。");
-    const record = await this.services.readMaintenanceRecord(id);
+    const local = (await this.maintenance.journal.read()).history.find(item => item.recordId === id);
+    const record = local ?? await this.services.readMaintenanceRecord(id);
     if (this.disposed) throw new Error("知识页面已关闭。");
     return validateKnowledgePageRecord(record, id);
   };

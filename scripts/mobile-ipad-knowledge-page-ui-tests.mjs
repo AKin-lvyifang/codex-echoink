@@ -39,6 +39,23 @@ const owner = { id: "knowledge-owner", name: "Actual Owner", avatar: { kind: "de
 const current = () => pages.at(-1).panel, button = label => [...current().querySelectorAll("button")].find(node => node.textContent.trim() === label || node.querySelector(".pd-knowledge-row-title")?.textContent === label), click = async label => { const node = button(label); assert.ok(node, `Button exists: ${label}`); assert.equal(node.disabled, false); node.click(); await tick(); }, emit = async () => { [...listeners].forEach(listener => listener()); await tick(); }, open = async () => { await shell.push(ui.createKnowledgePage(ctx)); await tick(); };
 try {
   await open(); assert.equal(current().querySelectorAll(".pd-knowledge-stat").length, 3); assert.equal(current().querySelectorAll(".pd-knowledge-heat-cell").length, 371); assert.equal(current().querySelector('.pd-knowledge-heat-cell').dataset.date, "2025-12-29"); assert.ok(current().querySelector('[data-date="2025-12-31"].level-1')); assert.equal(current().querySelectorAll(".pd-knowledge-columns").length, 1); assert.equal(current().querySelector(".pd-knowledge-columns").children.length, 2); assert.equal(current().querySelector(".pd-knowledge-recent").parentElement, current().querySelector(".pd-knowledge-body")); assert.ok(current().querySelector(".pd-knowledge-directories .pd-knowledge-section-head").contains(button("图谱"))); await click("图谱"); assert.equal(calls.graph, 1);
+  port.maintenance = { async select() { return { initialized: true, hasBatch: false, files: files.slice(0, 4), hasMore: false }; } };
+  await click("整理资料");
+  const choices = [...current().querySelectorAll("button.echoink-maintenance-choice[role=checkbox]")];
+  assert.equal(choices.length, 4);
+  assert.equal(choices[0].querySelector("button"), null, "The row is the only control");
+  assert.equal(choices[0].lastElementChild.hidden, true);
+  choices[0].firstElementChild.click(); await tick();
+  assert.equal(choices[0].getAttribute("aria-checked"), "true");
+  assert.equal(choices[0].lastElementChild.hidden, false);
+  assert.equal(choices[0].lastElementChild.getAttribute("aria-hidden"), "true");
+  choices[1].click(); choices[2].click(); await tick();
+  assert.equal(choices[3].disabled, true);
+  choices[0].lastElementChild.click(); await tick();
+  assert.equal(choices[0].getAttribute("aria-checked"), "false");
+  assert.equal(choices[3].disabled, false);
+  assert.match(current().querySelector(".echoink-maintenance-status").textContent, /2 \/ 3/u);
+  await shell.back();
   await click("资料来源"); assert.match(shell.activePageId, /roots-raw/); await click("Sources"); assert.equal(current().querySelectorAll(".pd-knowledge-list > button").length, 20); const search = current().querySelector("input"); search.value = "File 24"; search.dispatchEvent(new Event("input")); await click("File 24"); assert.ok(calls.opened.includes("Sources/24.md")); search.value = ""; search.dispatchEvent(new Event("input")); await click("下一页"); assert.equal(current().querySelectorAll(".pd-knowledge-list > button").length, 5); failFolder = true; await emit(); assert.match(current().textContent, /目录读取失败/); assert.equal(current().querySelector("input"), search); failFolder = false; await click("重新读取"); assert.equal(current().querySelectorAll(".pd-knowledge-list > button").length, 5); await shell.back(); await shell.back();
   await click("1 篇笔记没有任何链接"); snapshot.links.isolatedPaths = ["Notes/Wiki/Fresh.md"]; await click("补充关联"); assert.equal(calls.handoff[0].module, "knowledge-base"); assert.match(calls.handoff[0].prompt, /Fresh.md/); assert.doesNotMatch(calls.handoff[0].prompt, /Old.md/); assert.equal(calls.navigation.length, 0); snapshot.links.isolatedPaths = ["Notes/Wiki/Latest.md"]; await click("替换草稿"); assert.match(calls.handoff[1].prompt, /Latest.md/); assert.equal(calls.handoff[1].replaceDraft, true); assert.equal(calls.navigation.length, 1); assert.equal(calls.submits, 0); await shell.back();
   await emit(); await click("1 篇知识成果的来源文件找不到了"); assert.match(current().textContent, /Lost.md/); assert.doesNotMatch(current().textContent, /未标注来源/); failNote = true; await click("Notes/Wiki/Source.md"); assert.match(current().textContent, /文件已移动或不存在/); failNote = false; await shell.back();

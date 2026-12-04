@@ -2,6 +2,7 @@ import { settingsErrorText } from "../../core/error-copy";
 import { runErrors } from "../../run-reports/recent-errors";
 import { Notice } from "obsidian";
 import { MobileTaskFileChanged } from "../../mobile/store";
+import { isMobileXiaoechoPointsError } from "../../mobile/xiaoecho-request";
 import { createTaskFileRecovery } from "../mobile/task-file-recovery";
 import { iphoneButton } from "./workbench-elements";
 import { SETTINGS_FALLBACK } from "../../core/error-copy/codes/settings";
@@ -126,7 +127,7 @@ export class IPhoneWorkbench {
   private error(error: unknown): void {
     if (error instanceof MobileTaskFileChanged) return;
     runErrors.record("mobile.page", error, { conversationId: this.shell.activePageId?.startsWith("task:") ? this.shell.activePageId.slice(5) : undefined });
-    new Notice(settingsErrorText(error, SETTINGS_FALLBACK.mobilePage, this.host.settings().settingsLanguage));
+    if (!isMobileXiaoechoPointsError(error)) new Notice(settingsErrorText(error, SETTINGS_FALLBACK.mobilePage, this.host.settings().settingsLanguage));
   }
   dispose(): void { this.closed = true; this.recovery?.dispose(); this.shell.dispose(); }
 }

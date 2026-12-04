@@ -105,6 +105,7 @@ import {
 } from "../core/workspace-resources";
 import { filterWorkspaceResourceRows } from "../core/workspace-resource-filter";
 import {
+  xiaoechoProviderModelConfig,
   DEFAULT_SETTINGS,
   activateApiProvider,
   activateApiProviderModel,
@@ -3896,7 +3897,7 @@ export class CodexSettingTab extends PluginSettingTab {
 
     try {
       await this.plugin.activateApiProviderSettings((settings) => {
-        filterXiaoechoProviderDraft(draft);
+        filterXiaoechoProviderDraft(draft, xiaoechoProviderModelConfig);
         if (replacedProvider) {
           const index = settings.apiProviders.findIndex(
             (provider) => provider.id === replacedProvider.id

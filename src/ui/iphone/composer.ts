@@ -1,3 +1,4 @@
+import { mobileModelName, mobileModelPrice, showMobileProviderModels } from "../mobile/xiaoecho-model";
 import { CAUSE, pickErrorCopy, settingsErrorText } from "../../core/error-copy";
 import { safeSkillCompareUrl } from "../../membership/skill-delivery";
 import { MobileSubmissionScroller } from "../mobile/submission-scroll";
@@ -192,18 +193,21 @@ export function createIPhoneComposer(ctx: IPhonePageContext, target: { agentId?:
   bar.append(iconButton("引用笔记", "at-sign", notes));
   const model = iPhoneAction(ctx, "", () => {
     const body = shellElement(document, "div", "ip-model-picker"), draft = readDraft();
-    for (const provider of host.settings().apiProviders.filter(provider => supportedProvider(provider) && provider.providerId !== "ollama")) {
+    for (const provider of host.settings().apiProviders.filter(provider => supportedProvider(provider) && provider.providerId !== "ollama" && showMobileProviderModels(provider, host.accountService))) {
       const group = shellElement(document, "section", "ip-model-group"), heading = shellElement(document, "h3", "ip-model-heading");
       const brand = shellElement(document, "span", "ip-brand"); renderProviderBrandIcon(brand, provider.providerId === "openai" ? "openai-codex" : provider.providerId ?? "custom");
       heading.append(brand, shellElement(document, "span", "", provider.name)); group.append(heading); body.append(group);
       for (const item of provider.models) {
         const selected = (draft.selectedProviderSettingsId ?? host.settings().activeApiProviderId) === provider.id
           && (draft.selectedModel ?? (draft.selectedProviderSettingsId === undefined ? host.settings().defaultModel : provider.defaultModelId)) === item.id;
-        const button = row(group, item.displayName || item.id, () => choose(value => { value.selectedProviderSettingsId = provider.id; value.selectedModel = item.id; }), selected);
+        const button = row(group, [mobileModelName(provider, item), mobileModelPrice(provider, item, host.settings().settingsLanguage)].filter(Boolean).join(" · "), () => choose(value => { value.selectedProviderSettingsId = provider.id; value.selectedModel = item.id; }), selected);
         const brand = shellElement(document, "span", "ip-brand"); renderProviderBrandIcon(brand, provider.providerId === "openai" ? "openai-codex" : provider.providerId ?? "custom");
         const visible = button.querySelector(".ip-action-visible")!, mark = visible.querySelector(".ip-icon"); visible.prepend(brand); if (mark) visible.append(mark);
       }
     }
+    if (host.accountService && !host.accountService.read().identity) row(body,
+      host.settings().settingsLanguage === "en" ? "Sign in to use xiaoecho" : "登录使用小echo",
+      () => { ctx.shell.closeSheet(); return host.openLegacy("account"); });
     row(body, host.settings().settingsLanguage === "en" ? "Manage model services" : "管理模型服务", async () => { await flush(); ctx.shell.closeSheet(); return host.openLegacy("providers"); }); open(host.settings().settingsLanguage === "en" ? "Choose model" : "选择模型", body);
   }); model.classList.add("ip-composer-model"); bar.append(model);
   const permission = iconButton("工作区权限", "shield-check", () => {
@@ -279,7 +283,7 @@ export function createIPhoneComposer(ctx: IPhonePageContext, target: { agentId?:
     const selected = draft.selectedProviderSettingsId === undefined && draft.selectedModel === undefined ? fallback?.model : provider?.models.find(item => item.id === (draft.selectedModel ?? provider.defaultModelId));
     const visible = model.querySelector<HTMLElement>(".ip-action-visible")!; visible.replaceChildren();
     if (provider && selected) { const brand = shellElement(document, "span", "ip-brand"); renderProviderBrandIcon(brand, provider.providerId === "openai" ? "openai-codex" : provider.providerId ?? "custom"); visible.append(brand); }
-    visible.append(shellElement(document, "span", "ip-model-label", selected?.displayName || selected?.id || "配置模型")); model.setAttribute("aria-label", `选择模型：${selected?.displayName || selected?.id || "未配置"}`);
+    visible.append(shellElement(document, "span", "ip-model-label", provider && selected ? mobileModelName(provider, selected) : "配置模型")); model.setAttribute("aria-label", `选择模型：${selected?.displayName || selected?.id || "未配置"}`);
     permission.setAttribute("aria-label", `工作区权限：${permissions.find(item => item[0] === effectivePermission())?.[1]}`);
     send.disabled = sending || !!state?.resuming || !input.value.trim() || !isAgentHired(currentAgent()); send.setAttribute("aria-busy", String(sending));
     send.hidden = !!state?.busy && !input.value.trim() && state?.interaction?.status !== "pending";

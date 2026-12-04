@@ -111,7 +111,8 @@ import {
 import type { EchoInkResource } from "./resources/types";
 import { enabledSkillResources } from "./resources/registry";
 import type { ReviewManager } from "./review/manager";
-import { getApiProviderModel, validateApiProvider, newId, apiProviderModelSupportsImage, apiProviderHasUsableCredential,
+import {
+  xiaoechoProviderModelConfig, getApiProviderModel, validateApiProvider, newId, apiProviderModelSupportsImage, apiProviderHasUsableCredential,
   setEchoInkAccountCredentialProbe, ensureXiaoechoProvider, getActiveApiProvider, getActiveApiProviderModel, getEnglishDiaryApiProviderModel, getNoteCommentApiProviderModel, type ChatMessage, type CodexForObsidianSettings, type ResourceManagementTab } from "./settings/settings";
 import { CodexView, VIEW_TYPE_CODEX } from "./ui/codex-view";
 import { registerEchoInkPluginFeatures, registerEchoInkStartupTasks } from "./plugin/bootstrap";
@@ -470,7 +471,7 @@ export default class CodexForObsidianPlugin extends Plugin {
       notifyModelRetired: () => { new Notice(this.settings.settingsLanguage === "en"
         ? "The original model is no longer available. Switched to auto."
         : "原模型已下架，已切换为 auto。"); }
-    }, obsidianProviderFetch);
+    }, obsidianProviderFetch, xiaoechoProviderModelConfig);
     this.register(() => { this.xiaoechoCatalogService?.dispose(); this.xiaoechoCatalogService = null; });
     let catalogAccountToken = this.accountService.apiToken();
     this.register(this.accountService.subscribe(() => {
@@ -2108,7 +2109,7 @@ export default class CodexForObsidianPlugin extends Plugin {
           await this.getSettingsStore().readPersistedApiProviderSettingsSnapshot(),
         applyCandidate: () => {
           // A remote catalog may arrive while activation waits for its save lane.
-          for (const provider of candidateSnapshot.apiProviders) filterXiaoechoProviderDraft(provider);
+          for (const provider of candidateSnapshot.apiProviders) filterXiaoechoProviderDraft(provider, xiaoechoProviderModelConfig);
           restoreApiProviderSettings(this.settings, candidateSnapshot);
           repairSavedXiaoechoSelections(this.settings);
         },

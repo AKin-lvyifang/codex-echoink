@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://echoink.cn">
-    <img width="1024" alt="EchoInk 2.9.5：工作台改版，更新有礼" src="assets/releases/echoink-agent-2.9.5-release.png">
+    <img width="1024" alt="EchoInk 2.9.7：手机小echo与资料整理" src="assets/releases/echoink-agent-2.9.7-release.png">
   </a>
 </p>
 
@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://obsidian.md/plugins?id=codex-echoink"><img src="https://img.shields.io/badge/dynamic/json?logo=obsidian&color=7C3AED&label=downloads&query=%24%5B%22codex-echoink%22%5D.downloads&url=https%3A%2F%2Fraw.githubusercontent.com%2Fobsidianmd%2Fobsidian-releases%2Fmaster%2Fcommunity-plugin-stats.json&style=flat-square" alt="Obsidian 社区插件下载量"></a>
-  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.9.6"><img src="https://img.shields.io/badge/version-2.9.6-0EA5E9?style=flat-square" alt="版本 2.9.6"></a>
+  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.9.7"><img src="https://img.shields.io/badge/version-2.9.7-0EA5E9?style=flat-square" alt="版本 2.9.7"></a>
   <img src="https://img.shields.io/badge/platform-Desktop%20%2B%20Mobile%20Beta-16A34A?style=flat-square" alt="桌面端与移动端 Beta">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20base%20%2B%20Commercial%20PRO-475569?style=flat-square" alt="MIT 基础版 + 商业许可 PRO，范围见 LICENSE"></a>
 </p>
@@ -104,7 +104,7 @@
 | --- | --- | --- | --- |
 | 工作台 | 电脑端分组查看提醒、待确认、今日待办和任务进度，在当前工作台页切换模块并自定义导航 | ✅ | ✅ |
 | 工作台礼物 | 登录后在电脑、iPhone 或 iPad 领取符合条件的礼物 | ✅ | ✅ |
-| AI 点数与模型菜单 | 电脑端在对话输入区查看余额，模型菜单单列小echo | ✅ | ✅ |
+| AI 点数与模型菜单 | 电脑端在对话输入区查看余额。iPhone、iPad 登录后也可在模型菜单选择小echo，在「设置 → 模型」查看余额 | ✅ | ✅ |
 | 日记 | 电脑端登录后，可为满足篇数要求的月份生成日记人格；支持自定义命名；电脑端可预览整理老日记并撤销移动 | ✅ | ✅ |
 | 待办 | 按日期分组，一句话快速添加，支持子任务和分类颜色。日历有月、周、日视图，电脑可拖动改期 | ✅ | ✅ |
 | 财务 | 按月或年看收支，一句话记账，管理固定支出和专项预算，导入账单后生成 AI 月度结账报告 | ❌ | ✅ |
@@ -130,7 +130,7 @@
 | --- | --- |
 | 外观 | 极简黑白（Minimal）免费；荧光笔记（Highlighter）、黄白宣言（Manifesto）需有效 PRO；配套主题到 [echoink.cn/theme](https://echoink.cn/theme) 单独安装 |
 | 电脑端 | 提供上述桌面入口；Windows、Linux 原生环境验证仍未完成 |
-| 移动端 Beta | iPhone、iPad 提供工作台、一人公司、模块负责人、设置和日记、待办、财务、知识库、英文日记页面；问题与审批从「等你定」处理。项目和员工会话暂不跨设备查看、接续，只在 App 前台推进；回到前台按实际中断情况核对后继续。回答与思考可按模型服务设置流式显示，受服务商支持限制。记忆星图、知识体系梳理、知识库体检、资料生成、生成模板设置与 PDF 精读仅在电脑端提供。附件、CLI 和桌面后台知识任务尚未接通；Skills 只使用移动端已有工具，MCP 暂只保存配置。本版新增与修复未经 iPhone/iPad 真机验证，Android 原生验证仍未完成。 |
+| 移动端 Beta | iPhone、iPad 提供工作台、一人公司、模块负责人、设置和日记、待办、财务、知识库、英文日记页面；问题与审批从「等你定」处理。项目和员工会话暂不跨设备查看、接续，只在 App 前台推进；回到前台按实际中断情况核对后继续。回答与思考可按模型服务设置流式显示，受服务商支持限制。知识库整理每批最多选 3 篇，保持应用在前台；中断后可回原设备继续。记忆星图、知识体系梳理、知识库体检、资料生成、生成模板设置与 PDF 精读仅在电脑端提供。附件、CLI 和桌面后台知识任务尚未接通；Skills 只使用移动端已有工具，MCP 暂只保存配置。本版新增与修复未经 iPhone/iPad 真机验证，Android 原生验证仍未完成。 |
 
 </details>
 
@@ -169,7 +169,7 @@
 
 ## 最近更新
 
-**2.9.6**（2026-11-28）修复云同步中断、旧知识升级卡住和收件箱计数问题。完整记录见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/AKin-lvyifang/codex-echoink/releases)。
+**2.9.7**（2026-12-04）手机和平板可用小echo和知识库整理，修复 Obsidian 1.16 移动端兼容问题。完整记录见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/AKin-lvyifang/codex-echoink/releases)。
 
 ## 许可
 

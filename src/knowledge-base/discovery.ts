@@ -2,7 +2,7 @@ import { resolveKnowledgePath } from "./root-paths";
 import { getDesktopPath } from "../platform/desktop-paths";
 import { mimeForKnowledgeFile, requiredModalityForMime } from "./source-media";
 import { createKnowledgeBaseIoBudget, shouldReadKnowledgeBaseFileContent } from "./io-budget";
-import { isRawMarkdownPath, rawDigestRecordFromMarkdown, rawDigestRecordIsTrusted, readRawDigestRegistry } from "./raw-digest";
+import { isRawMarkdownPath, matchesRawDigest, rawDigestRecordFromMarkdown, rawDigestRecordIsTrusted, readRawDigestRegistry } from "./raw-digest";
 import { refreshKnowledgeBaseIndex } from "./incremental-index";
 import type { KnowledgeBaseDiscovery, KnowledgeBaseRunMode, KnowledgeBaseSkippedSource, KnowledgeBaseSource } from "./types";
 import { formatDateForFile } from "./utils";
@@ -84,7 +84,7 @@ export async function discoverKnowledgeBaseSources(
     if (isRawMarkdownPath(entry.path)) {
       const content = Buffer.from(entry.searchText, "utf8");
       const frontmatterRecord = rawDigestRecordFromMarkdown(content);
-      if (rawDigestRecordIsTrusted(frontmatterRecord, entry.fingerprint)) {
+      if (rawDigestRecordIsTrusted(frontmatterRecord, entry.fingerprint, entry.originalFingerprint)) {
         frontmatterProcessed[entry.path] = {
           size: entry.size,
           mtime: entry.mtime,
@@ -121,7 +121,7 @@ export async function discoverKnowledgeBaseSources(
     const previous = mergedProcessed[source.relativePath];
     return {
       ...source,
-      changed: isSourceChanged(source, previous)
+      changed: !matchesRawDigest(previous?.fingerprint, source.fingerprint, refresh.index.entries[source.relativePath]?.originalFingerprint)
     };
   });
   const today = formatDateForFile(new Date());
@@ -155,14 +155,14 @@ export function knowledgeBaseReportPathForMode(mode: KnowledgeBaseRunMode, dateK
 
 function authoritativeRawFingerprint(
   relativePath: string,
-  entry: { size: number; mtime: number; fingerprint: string },
+  entry: { size: number; mtime: number; fingerprint: string; originalFingerprint?: string },
   processed: Record<string, { size: number; mtime: number; fingerprint?: string }>,
   registryEntries: Record<string, { size: number; mtime: number; fingerprint: string }>
 ): string {
   const registry = registryEntries[relativePath];
-  if (registry?.fingerprint === entry.fingerprint && rawFileMetadataMatches(entry, registry)) return entry.fingerprint;
+  if (registry && matchesRawDigest(registry.fingerprint, entry.fingerprint, entry.originalFingerprint) && rawFileMetadataMatches(entry, registry)) return entry.fingerprint;
   const previous = processed[relativePath];
-  if (previous?.fingerprint === entry.fingerprint && rawFileMetadataMatches(entry, previous)) return entry.fingerprint;
+  if (previous && matchesRawDigest(previous.fingerprint, entry.fingerprint, entry.originalFingerprint) && rawFileMetadataMatches(entry, previous)) return entry.fingerprint;
   return "";
 }
 
@@ -176,10 +176,4 @@ function rawFileMetadataMatches(
 function reportFileNameForMode(mode: KnowledgeBaseRunMode, dateKey: string): string {
   const prefix = mode === "lint" ? "kb-check" : "kb-maintenance";
   return `${prefix}-${dateKey}.md`;
-}
-
-function isSourceChanged(source: KnowledgeBaseSource, previous?: { size: number; mtime: number; fingerprint?: string }): boolean {
-  if (!previous) return true;
-  if (previous.fingerprint) return previous.fingerprint !== source.fingerprint;
-  return true;
 }

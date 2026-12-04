@@ -3,7 +3,7 @@ import { extractKnowledgeLinks, extractKnowledgeApplicability, resolveKnowledgeL
 import { locateKnowledgeAnchor } from "./search/markdown-navigation";
 import type { KnowledgeAnchorLocation } from "./search/contracts";
 import { knowledgeRolePath, knowledgeRoleRoots, resolveKnowledgePath, knowledgePathRole, getKnowledgeFolderBindings } from "./root-paths";
-import { isRawMarkdownPath, rawDigestFingerprint } from "./raw-digest";
+import { isRawMarkdownPath, matchesRawDigest, rawDigestFingerprint, rawDigestFingerprints, rawDigestSha256, type RawDigestFingerprints } from "./raw-digest";
 import { getDesktopCrypto } from "../platform/desktop-crypto";
 import { getDesktopFs, getDesktopFsPromises } from "../platform/desktop-filesystem";
 import { getDesktopPath } from "../platform/desktop-paths";
@@ -156,6 +156,7 @@ interface StoredKnowledgeEntry {
   title: string;
   aliases?: string[];
   contentRevision: string;
+  originalBodyRevision?: string | null;
   size: number;
   mtimeMs: number;
   ctimeMs: number;
@@ -412,9 +413,11 @@ export class KnowledgeAgentIndex {
       relativePath
     );
     const bytes = await fsp.readFile(absolutePath);
-    const currentRevision = contentRevision(bytes, relativePath, this.vaultPath);
-    if ((input.expectedContentRevision !== undefined && currentRevision !== input.expectedContentRevision)
-      || (!navigationCurrent && input.expectedContentRevision === undefined && currentRevision !== entry.contentRevision)) {
+    const revisions = entry.kind === "raw" && isRawMarkdownPath(relativePath)
+      ? rawContentRevisions(bytes, relativePath) : [contentRevision(bytes)] as const;
+    const currentRevision = revisions[0];
+    if ((input.expectedContentRevision !== undefined && !matchesRawDigest(input.expectedContentRevision, ...revisions))
+      || (!navigationCurrent && input.expectedContentRevision === undefined && !matchesRawDigest(entry.contentRevision, ...revisions))) {
       this.invalidate(relativePath);
       throw new KnowledgeAgentIndexError(
         "source_changed",
@@ -548,7 +551,7 @@ export class KnowledgeAgentIndex {
     if (!linked.length) return null;
     if (linked.some((entry) => entry.rawSources.some((source) =>
       source.vaultRelativePath === rawPath
-      && source.contentRevision !== raw.contentRevision
+      && !matchesRawDigest(source.contentRevision ?? undefined, raw.contentRevision, raw.originalBodyRevision ?? undefined)
     ))) return null;
     const entries = await Promise.all(linked.map(async (entry) => {
       const current = await this.read({
@@ -594,7 +597,9 @@ export class KnowledgeAgentIndex {
         if (scannedCount % 16 === 0) await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
         if (knowledgePathRole(vaultRoot, file.vaultRelativePath) !== kind) continue;
         const oldEntry = previous.entries[file.vaultRelativePath];
-        if (oldEntry?.relationSchema === 2 && (kind !== "wiki" || oldEntry.wikiPolicy !== undefined) && oldEntry.kind === kind && (previous.bindingRevision ?? 0) === (getKnowledgeFolderBindings(vaultRoot)?.revision ?? 0) && metadataMatches(oldEntry, file.stat)) {
+        if (oldEntry?.relationSchema === 2 && (kind !== "wiki" || oldEntry.wikiPolicy !== undefined)
+          && (kind !== "raw" || !isRawMarkdownPath(file.vaultRelativePath) || oldEntry.originalBodyRevision !== undefined)
+          && oldEntry.kind === kind && (previous.bindingRevision ?? 0) === (getKnowledgeFolderBindings(vaultRoot)?.revision ?? 0) && metadataMatches(oldEntry, file.stat)) {
           reused.set(file.vaultRelativePath, oldEntry);
           reusedCount += 1;
           continue;
@@ -739,6 +744,8 @@ async function buildCandidateEntry(
     || RAW_TEXT_EXTENSIONS.has(path.extname(file.vaultRelativePath).toLowerCase());
   const bytes = isText ? await fsp.readFile(file.absolutePath) : null;
   const text = bytes ? decodeUtf8(bytes) : "";
+  const rawRevisions = bytes && kind === "raw" && isRawMarkdownPath(file.vaultRelativePath)
+    ? rawContentRevisions(bytes, file.vaultRelativePath) : undefined;
   const { title, aliases } = readKnowledgeLinkingDocument(file.vaultRelativePath, text, "");
   return {
     entryId: stableEntryId(file.vaultRelativePath),
@@ -746,9 +753,8 @@ async function buildCandidateEntry(
     kind,
     title,
     aliases,
-    contentRevision: bytes
-      ? contentRevision(bytes, file.vaultRelativePath, vaultRoot)
-      : await streamedContentRevision(file.absolutePath),
+    contentRevision: rawRevisions?.[0] ?? (bytes ? contentRevision(bytes) : await streamedContentRevision(file.absolutePath)),
+    ...(rawRevisions ? { originalBodyRevision: rawRevisions[1] ?? null } : {}),
     size: file.stat.size,
     mtimeMs: file.stat.mtimeMs,
     ctimeMs: file.stat.ctimeMs,
@@ -950,7 +956,7 @@ function materializeHit(
           status: "missing" as const
         };
       }
-      if (!source.contentRevision || source.contentRevision === current.contentRevision) {
+      if (!source.contentRevision || matchesRawDigest(source.contentRevision, current.contentRevision, current.originalBodyRevision ?? undefined)) {
         return {
           vaultRelativePath: source.vaultRelativePath,
           contentRevision: source.contentRevision ?? current.contentRevision,
@@ -976,7 +982,7 @@ function verificationPriority(
     return !current
       || current.kind !== "raw"
       || (source.contentRevision !== null
-        && source.contentRevision !== current.contentRevision);
+        && !matchesRawDigest(source.contentRevision, current.contentRevision, current.originalBodyRevision ?? undefined));
   }) ? 1 : 0;
 }
 
@@ -1199,6 +1205,8 @@ function normalizeStoredEntry(value: unknown, vaultRoot = ""): StoredKnowledgeEn
       ...(record.wikiPolicy && typeof record.wikiPolicy.merged === "boolean" && typeof record.wikiPolicy.specialized === "boolean" ? { wikiPolicy: record.wikiPolicy } : {}),
       aliases: Array.isArray(record.aliases) ? record.aliases.filter((alias): alias is string => typeof alias === "string") : [],
       contentRevision: revision,
+      ...(record.originalBodyRevision === null ? { originalBodyRevision: null } :
+        typeof record.originalBodyRevision === "string" ? { originalBodyRevision: normalizeRevision(record.originalBodyRevision) } : {}),
       size: normalizeNonNegativeNumber(record.size),
       mtimeMs: normalizeNonNegativeNumber(record.mtimeMs),
       ctimeMs: normalizeNonNegativeNumber(record.ctimeMs),
@@ -1251,6 +1259,7 @@ function sameEntry(
     title: left.title,
     aliases: left.aliases,
     revision: left.contentRevision,
+    originalBodyRevision: left.originalBodyRevision,
     pathTokens: left.pathTokens,
     titleTokens: left.titleTokens,
     bodyTokens: left.bodyTokens,
@@ -1265,6 +1274,7 @@ function sameEntry(
     title: right.title,
     aliases: right.aliases,
     revision: right.contentRevision,
+    originalBodyRevision: right.originalBodyRevision,
     pathTokens: right.pathTokens,
     titleTokens: right.titleTokens,
     bodyTokens: right.bodyTokens,
@@ -1418,6 +1428,11 @@ function kindPriority(kind: KnowledgeAgentKind): number {
 function isTextEntry(entry: StoredKnowledgeEntry): boolean {
   return entry.kind !== "raw"
     || RAW_TEXT_EXTENSIONS.has(path.extname(entry.vaultRelativePath).toLowerCase());
+}
+
+function rawContentRevisions(bytes: Uint8Array, relativePath: string): RawDigestFingerprints {
+  const [canonical, original] = rawDigestFingerprints(relativePath, Buffer.from(bytes));
+  return [`sha256:${rawDigestSha256(canonical)}`, original ? `sha256:${rawDigestSha256(original)}` : undefined];
 }
 
 function contentRevision(bytes: Uint8Array, relativePath = "", vaultRoot = ""): string {

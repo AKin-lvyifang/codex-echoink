@@ -218,7 +218,7 @@ function assertReadOnlyLegacyTransition(): void {
     assert.equal(result.origin, ["已提炼", "未提炼"].includes(value) ? "new" : "registry"); assert.ok(result.reason);
   }
   assert.equal(hashes, 0, "daily source state never compares old fingerprints; nonstandard values preserve bytes and fall back to receipt priority");
-  assert.equal(maintenanceSourceState("body", { fingerprint: () => "changed", registry }), "digested");
+  assert.equal(maintenanceSourceState("body", { fingerprints: () => ["changed"], registry }), "digested");
   assert.equal(maintenanceSourceState("body", { fingerprint: current, registry, maintenance: { fingerprint, status: "failed" } }), "failed");
   assert.equal(maintenanceSourceState("body", { fingerprint: current, registry, maintenance: { fingerprint, status: "unread" } }), "pending");
   assert.equal(maintenanceSourceState("body", { fingerprint: current, registry, maintenance: { fingerprint: "old", status: "processed" } }), "digested");

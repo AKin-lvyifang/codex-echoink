@@ -138,7 +138,7 @@ function testPriority(): void {
   const states = { 已提炼: "digested", 未提炼: "pending", 待重新提炼: "changed", 提炼失败: "failed", 待校准: "calibration" } as const;
   for (const [status, state] of Object.entries(states)) {
     const content = `---\n提炼状态: ${status}\n已处理: true\n---\nbody`;
-    const resolution = resolveMaintenanceSourceState(content, { fingerprint: () => { throw new Error("standard states do not hash"); }, registry, maintenance: { fingerprint: "old", status: "failed" } });
+    const resolution = resolveMaintenanceSourceState(content, { fingerprints: () => { throw new Error("standard states do not hash"); }, registry, maintenance: { fingerprint: "old", status: "failed" } });
     assert.equal(resolution.state, state); assert.equal(resolution.origin, "new");
     assert.equal(planMaintenanceSourceMigration({ status, privateProcessed: true }).status, status);
     assert.equal(planMaintenanceSourceMigration({ status, privateProcessed: true }).shouldWrite, false);
@@ -150,10 +150,10 @@ function testPriority(): void {
   assert.equal(resolveMaintenanceSourceState(`---\n提炼指纹: ${fingerprint}\n---\nbody`).state, "pending");
   assert.equal(resolveMaintenanceSourceState("---\n已处理: true\n---\nbody", { maintenance: { fingerprint, status: "unread" }, registry }).state, "pending");
   assert.equal(resolveMaintenanceSourceState("body", { maintenance: { fingerprint: "old", status: "failed" }, registry }).state, "failed");
-  const old = resolveMaintenanceSourceState("body", { fingerprint: () => "new", maintenance: { fingerprint, status: "processed" }, registry });
+  const old = resolveMaintenanceSourceState("body", { fingerprints: () => ["new"], maintenance: { fingerprint, status: "processed" }, registry });
   assert.equal(old.state, "digested");
-  assert.equal(resolveMaintenanceSourceState("body", { fingerprint: () => { throw new Error("daily legacy state must not hash"); }, registry }).state, "digested");
-  assert.equal(resolveMaintenanceSourceState("body", { fingerprint: () => "new", registry }).state, "digested");
+  assert.equal(resolveMaintenanceSourceState("body", { fingerprints: () => { throw new Error("daily legacy state must not hash"); }, registry }).state, "digested");
+  assert.equal(resolveMaintenanceSourceState("body", { fingerprints: () => ["new"], registry }).state, "digested");
   assert.equal(planMaintenanceSourceMigration({ privateProcessed: true, registryProcessed: false, legacyProcessed: false }).status, "已提炼");
   assert.equal(planMaintenanceSourceMigration({ privateProcessed: false, registryProcessed: true, legacyProcessed: true }).status, "未提炼");
   assert.equal(planMaintenanceSourceMigration({ registryProcessed: false, legacyProcessed: true }).status, "未提炼");

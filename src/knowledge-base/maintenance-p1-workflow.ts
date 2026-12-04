@@ -7,10 +7,8 @@ import type { MaintenanceTreeJob } from "./maintenance-p2-contract";
 import { assertMaintenanceWikiTags } from "./maintenance-tag-policy";
 import { isUnknownArray } from "../utils/unknown-array";
 import { maintenanceInspection, type MaintenanceInspectionView } from "./maintenance-p2-receipt";
-import { Phase3MaintenanceError } from "./phase3-maintenance-service";
-import { extractMachineSourceMarkers } from "./knowledge-maintenance-protocol";
-import { getDesktopCrypto } from "../platform/desktop-crypto";
-import { getDesktopUtil } from "../platform/desktop-runtime";
+import { Phase3MaintenanceError } from "./maintenance-error";
+import { sha256Hex as hash } from "../utils/sha256";
 import type { PiKnowledgeMaintenanceToolInput, PiKnowledgeMaintenanceToolResult } from "../harness/pi-native/contracts";
 import { isP1Open, hasP1PartialSettlement, maintenanceP1RetryRecord, maintenanceP1SourceProgress, SOURCE_FRONTMATTER_UNSAFE, type KnowledgeMaintenanceRecord } from "./maintenance-record";
 import type { MaintenanceDecomposition, MaintenanceSourceFields, MaintenanceWritingItem } from "./maintenance-p1-contract";
@@ -19,7 +17,7 @@ import { createMaintenanceSectionSnapshot, applyMaintenanceSectionPatches, appen
 import { appendMaintenanceAliases, maintenancePageTitle } from "./maintenance-page-metadata";
 import { boundedMaintenanceMessage, throwMaintenanceDiagnostics } from "./maintenance-diagnostics";
 import { patchMaintenanceSourceFrontmatter, SourceFrontmatterUnsafeError } from "./maintenance-source-frontmatter";
-import { rawDigestFingerprint } from "./raw-digest";
+import { matchesRawDigest, rawDigestSha256, type RawDigestFingerprints } from "./raw-digest-core";
 import { holdMaintenancePages, releaseMaintenancePages, serializeMaintenancePage } from "./maintenance-page-lock";
 import { groundMaintenanceKnowledgeUnits, prepareMaintenanceNewPage, validateMaintenanceNewPage } from "./maintenance-knowledge-quality";
 import { applyMaintenanceRelatedEntries, maintenancePlanRelations, maintenanceVisibleClassification, validateMaintenanceP2Plan } from "./maintenance-p2-planning";
@@ -29,10 +27,6 @@ import { maintenanceReceiptForRecord } from "./maintenance-activity";
 import { maintenanceFailureText } from "./maintenance-user-copy";
 import { addMaintenanceRange, hasMaintenanceRange } from "./maintenance-read-coverage";
 
-const { createHash } = getDesktopCrypto();
-const { isDeepStrictEqual } = getDesktopUtil();
-
-const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const revision = (s: string) => `sha256:${hash(s)}`;
 export interface MaintenanceP1Host {
   vaultRootPath: string;
@@ -41,6 +35,12 @@ export interface MaintenanceP1Host {
   save(record: KnowledgeMaintenanceRecord): Promise<void>;
   current?(input: Readonly<PiKnowledgeMaintenanceToolInput>, stage: import("./maintenance-activity").MaintenanceActivityStage, path: string): Promise<void>;
   read(path: string): Promise<string | null>;
+  sourceFingerprints(path: string, content: string): RawDigestFingerprints;
+  sourceMarkers(content: string): ReadonlyMap<string, string>;
+  sameUnit(left: MaintenanceKnowledgeUnit, right: MaintenanceKnowledgeUnit): boolean;
+  validateSource?(path: string, content: string | null): void;
+  /** A source update may have succeeded before the parent checkpoint was saved. */
+  committedSourceReceipt?(path: string, toolCallId: string): Promise<boolean>;
   isReadOnlySource?(input: Readonly<PiKnowledgeMaintenanceToolInput>, path: string): Promise<boolean>;
   /** Resolve/reject pending WALs before replacing the basis of an uncommitted page. */
   recoverBeforeRebase(): Promise<void>;
@@ -309,15 +309,16 @@ export class MaintenanceP1Workflow {
       if (!record.sources.some(item => item.path === path && !item.skipReason)) throw new Error(`拆解证据必须来自本批未跳过来源：${path}`);
       const content = await this.host.read(path);
       if (content === null) throw new Error(`来源不存在：${path}；可先跳过这篇再继续。`);
+      this.host.validateSource?.(path, content);
       sources.push({ path, content, contentRevision: revision(content) });
     }
-    const primary = sources[0], fingerprint = rawDigestFingerprint(primary.path, Buffer.from(primary.content));
+    const primary = sources[0], primaryFingerprints = this.host.sourceFingerprints(primary.path, primary.content);
     const segment = d.segment;
     const previousSegmented = state.segmentedSources?.[source.path];
     if (previousSegmented && previousSegmented.sourceRevision !== primary.contentRevision) {
       if (!segment || segment.start !== 0) throw new Error(`来源已变化，请从 offset=0 读取并重新拆解：${source.path}`);
       this.invalidateDecompositions(record, source.path);
-    } else if (state.sourceFingerprints[source.path] && state.sourceFingerprints[source.path] !== fingerprint) {
+    } else if (state.sourceFingerprints[source.path] && !matchesRawDigest(state.sourceFingerprints[source.path], ...primaryFingerprints)) {
       if (!segment || segment.start !== 0 || state.decompositions.some(item => item.sourcePath === source.path)) {
         throw new Error(`来源已变化，原检查点保留：${source.path}`);
       }
@@ -331,8 +332,8 @@ export class MaintenanceP1Workflow {
     const allowed = new Map<string, NonNullable<Readonly<PiKnowledgeMaintenanceToolInput>["sourceReadCoverage"]>[string]["ranges"]>();
     for (const item of sources) {
       const observed = input.sourceReadCoverage?.[item.path];
-      const body = rawDigestFingerprint(item.path, Buffer.from(item.content));
-      if (state.sourceFingerprints[item.path] && state.sourceFingerprints[item.path] !== body) throw new Error(`来源已变化：${item.path}`);
+      const fingerprints = item === primary ? primaryFingerprints : this.host.sourceFingerprints(item.path, item.content);
+      if (state.sourceFingerprints[item.path] && !matchesRawDigest(state.sourceFingerprints[item.path], ...fingerprints)) throw new Error(`来源已变化：${item.path}`);
       const ranges = observed?.sourceRevision === item.contentRevision && observed.totalLength === item.content.length ? observed.ranges : [];
       if (item.path === source.path && segment) {
         if (!hasMaintenanceRange(ranges, segment)) throw new Error(`请先读取当前版本的这段原文：${source.path}`);
@@ -342,7 +343,7 @@ export class MaintenanceP1Workflow {
           throw new Error("请提交实际读过的非空原文段。");
         }
         allowed.set(item.path, [segment]);
-      } else if (input.sourceBodyFingerprints?.[item.path] !== body && !hasMaintenanceRange(ranges, { start: 0, end: item.content.length })) {
+      } else if (!matchesRawDigest(input.sourceBodyFingerprints?.[item.path], ...fingerprints) && !hasMaintenanceRange(ranges, { start: 0, end: item.content.length })) {
         if (!segment || !ranges.length) throw new Error(`请先完整note_read当前来源再拆解：${item.path}`);
         allowed.set(item.path, ranges);
       }
@@ -359,7 +360,7 @@ export class MaintenanceP1Workflow {
       const replayed = savedUnits.some(old => typeof old !== "string"
         && (old.id === unit.id || (state.submittedUnitIds && Object.hasOwn(state.submittedUnitIds, old.id)
           && state.submittedUnitIds[old.id] === unit.id))
-        && isDeepStrictEqual(old, { ...unit, id: old.id }));
+        && this.host.sameUnit(old, { ...unit, id: old.id }));
       if (replayed) continue;
       assertMaintenanceShortTitle(unit.title, `unit.id=${JSON.stringify(unit.id)}, sourcePath=${JSON.stringify(d.sourcePath)}`);
       let id = unit.id;
@@ -387,8 +388,8 @@ export class MaintenanceP1Workflow {
       { sourcePath: source.path, summary: previous?.complete ? existing!.summary : d.summary,
         units: savedUnits }];
     // Canonical fingerprints still protect writes; partial reads are tracked separately.
-    for (const item of sources) state.sourceFingerprints[item.path] = rawDigestFingerprint(item.path, Buffer.from(item.content));
-    source.fingerprint = fingerprint;
+    for (const item of sources) state.sourceFingerprints[item.path] = this.host.sourceFingerprints(item.path, item.content)[0];
+    source.fingerprint = primaryFingerprints[0];
     source.status = "failed";
     await this.host.save(record);
   }
@@ -420,10 +421,13 @@ export class MaintenanceP1Workflow {
     const links: string[] = [];
     for (const p of paths) {
       const raw = await this.host.read(p);
-      const heading = raw === null ? undefined : createMaintenanceSectionSnapshot(raw).regions.map(region => raw.slice(region.start, region.contentStart)).find(heading => /^ {0,3}#\s+/u.test(heading));
+      if (raw === null) throw new Error(`来源已变化：${p}`);
+      const fingerprints = this.host.sourceFingerprints(p, raw);
+      if (!matchesRawDigest(record.p1!.sourceFingerprints[p], ...fingerprints)) throw new Error(`来源已变化：${p}`);
+      const heading = createMaintenanceSectionSnapshot(raw).regions.map(region => raw.slice(region.start, region.contentStart)).find(heading => /^ {0,3}#\s+/u.test(heading));
       const title = heading?.replace(/^ {0,3}#\s+/u, "").trim().replace(/[ \t]+#+[ \t]*$/u, "") || p.split("/").at(-1)!.replace(/\.(?:md|markdown)$/iu, "");
       const label = title.replace(/[[\]|\r\n]/gu, " ");
-      links.push(`[[${p}|${label}]]${eol}<!-- echoink-source: ${JSON.stringify({ path: p, revision: `sha256:${record.p1!.sourceFingerprints[p].split(":").at(-1)}` })} -->`);
+      links.push(`[[${p}|${label}]]${eol}<!-- echoink-source: ${JSON.stringify({ path: p, revision: `sha256:${rawDigestSha256(fingerprints[0])}` })} -->`);
     }
     return links.join(eol);
   }
@@ -546,7 +550,8 @@ export class MaintenanceP1Workflow {
       if (source.skipReason) continue;
       const text = await this.host.read(source.path);
       const segmented = record.p1!.segmentedSources?.[source.path];
-      if (text === null || rawDigestFingerprint(source.path, Buffer.from(text)) !== record.p1!.sourceFingerprints[source.path]
+      this.host.validateSource?.(source.path, text);
+      if (text === null || !matchesRawDigest(record.p1!.sourceFingerprints[source.path], ...this.host.sourceFingerprints(source.path, text))
         || segmented && (record.p1!.phase === "decompose" || record.p1!.phase === "plan") && revision(text) !== segmented.sourceRevision) throw new Error(`来源已变化，停止剩余写入：${source.path}`);
       sources.push({ path: source.path, content: text });
     }
@@ -555,8 +560,8 @@ export class MaintenanceP1Workflow {
   private async withSources(content: string, item: MaintenanceWritingItem, record: KnowledgeMaintenanceRecord, baseline?: string): Promise<string> {
     const snapshot = createMaintenanceSectionSnapshot(content), region = snapshot.regions.find(r => r.kind === "sources");
     const eol = content.includes("\r\n") ? "\r\n" : "\n";
-    const currentMarkers = extractMachineSourceMarkers(content);
-    const retained = [...extractMachineSourceMarkers(baseline ?? "")].filter(([source]) => !item.sourcePaths.includes(source) && !currentMarkers.has(source));
+    const currentMarkers = this.host.sourceMarkers(content);
+    const retained = [...this.host.sourceMarkers(baseline ?? "")].filter(([source]) => !item.sourcePaths.includes(source) && !currentMarkers.has(source));
     const preserved = retained.map(([source, revision]) => { const label = (baseline ?? "").split(`[[${source}|`)[1]?.split("]]", 1)[0] || source.split("/").at(-1)!.replace(/\.md$/iu, ""); return `[[${source}|${label}]]${eol}<!-- echoink-source: ${JSON.stringify({ path: source, revision })} -->`; }).join(eol);
     const links = (preserved ? preserved + eol : "") + await this.sourceLinks(record, item.sourcePaths, eol);
     if (!region) return appendMaintenanceManagedBlock(content, `## 来源${eol}${eol}${links}${eol}`, eol);
@@ -635,8 +640,10 @@ export class MaintenanceP1Workflow {
       await this.assertSources(record);
       const before = await this.host.read(source.path);
       if (before === null) throw new Error("原文暂不可读，反链待恢复。");
+      const fingerprints = this.host.sourceFingerprints(source.path, before);
+      if (!matchesRawDigest(state.sourceFingerprints[source.path], ...fingerprints)) throw new Error(`来源已变化：${source.path}`);
       if (await this.host.isReadOnlySource?.(input, source.path)) {
-        if (rawDigestFingerprint(source.path, Buffer.from(before)) !== source.fingerprint) throw new Error(`来源已变化：${source.path}`);
+        if (!matchesRawDigest(source.fingerprint, ...fingerprints)) throw new Error(`来源已变化：${source.path}`);
         source.readOnly = true;
         state.finalizedSources.push(source.path);
         source.status = "processed";
@@ -645,6 +652,13 @@ export class MaintenanceP1Workflow {
         await this.host.save(record);
         continue;
       }
+      const toolCallId = `${record.recordId}:source:${hash(source.path).slice(0, 16)}`;
+      if (this.host.committedSourceReceipt && await this.host.committedSourceReceipt(source.path, toolCallId)) {
+        state.finalizedSources.push(source.path); source.status = "processed"; source.evidencePaths = targetPaths;
+        await this.host.save(record);
+        continue;
+      }
+      this.host.validateSource?.(source.path, before);
       const fields: MaintenanceSourceFields = { status: "已提炼", summary: state.decompositions.find(d => d.sourcePath === source.path)!.summary, targetPaths };
       let content: string;
       try { content = patchMaintenanceSourceFrontmatter(before, fields); }
@@ -660,7 +674,7 @@ export class MaintenanceP1Workflow {
         await this.host.save(record);
         continue;
       }
-      if (content !== before && !await this.host.commit({ ...input, p1RecordId: record.recordId, toolCallId: `${record.recordId}:source:${hash(source.path).slice(0, 16)}` }, { id: "source", targetPath: source.path, sourcePaths: [source.path], expectedTarget: { kind: "file", contentRevision: revision(before) } }, content, fields)) throw new Error(`知识页已保存，原文反链待恢复：${source.path}；resume只补原文。`);
+      if (content !== before && !await this.host.commit({ ...input, p1RecordId: record.recordId, toolCallId }, { id: "source", targetPath: source.path, sourcePaths: [source.path], expectedTarget: { kind: "file", contentRevision: revision(before) } }, content, fields)) throw new Error(`知识页已保存，原文反链待恢复：${source.path}；resume只补原文。`);
       if (await this.host.read(source.path) !== content) throw new Error(`原文反链回读失败：${source.path}`);
       if (state.sourceFrontmatterFailures) delete state.sourceFrontmatterFailures[source.path];
       record.result = createKnowledgeMaintenanceResultEnvelope({ ...record.result, issues: record.result.issues.filter(issue => issue.code !== SOURCE_FRONTMATTER_UNSAFE || issue.path !== source.path) });

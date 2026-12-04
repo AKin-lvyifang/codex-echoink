@@ -50,3 +50,38 @@
 
 .echoink-iphone .ip-knowledge-section-head > .ip-button { margin-left: auto; }
 .echoink-iphone .ip-knowledge-heat-cell.is-outside { visibility: hidden; }
+
+.echoink-iphone button.echoink-maintenance-choice {
+  gap: 12px;
+  min-height: 44px;
+  height: auto;
+  padding: 14px 0;
+}
+.echoink-iphone .echoink-maintenance-choice .ip-knowledge-sub {
+  overflow-wrap: anywhere;
+}
+.echoink-iphone .echoink-maintenance-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.echoink-iphone .echoink-maintenance-pagination:empty,
+.echoink-iphone .echoink-maintenance-actions:empty {
+  display: none;
+}
+.echoink-iphone .echoink-maintenance-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-top: 12px;
+}
+.echoink-iphone .echoink-maintenance-status {
+  flex: 1 1 12em;
+  margin: 0;
+}
+.echoink-iphone .echoink-maintenance-actions {
+  margin-inline-start: auto;
+}

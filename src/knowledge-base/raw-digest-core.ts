@@ -143,33 +143,59 @@ export function rawDigestRecordFromText(content: string): RawDigestFrontmatterRe
   };
 }
 
-export function rawDigestRecordIsTrusted(record: RawDigestFrontmatterRecord | null, fingerprint: string): boolean {
+export function rawDigestRecordIsTrusted(record: RawDigestFrontmatterRecord | null, fingerprint: string, originalFingerprint?: string): boolean {
   if (!record) return false;
   return record.processed
     && record.status === RAW_DIGEST_STATUS_DIGESTED
-    && record.fingerprint === fingerprint
+    && matchesRawDigest(record.fingerprint, fingerprint, originalFingerprint)
     && Boolean(record.reportPath)
     && record.evidencePaths.length > 0;
 }
 
 export function canonicalRawMarkdownForDigest(text: string): string {
-  const parsed = splitFrontmatter(text);
-  return parsed.body.replace(/^\r?\n/, "");
+  return normalizeBodyLineEndings(rawBodyForDigest(text));
+}
+
+/** The original body, including its whitespace and line endings. */
+export function rawMarkdownBody(text: string): string {
+  return splitFrontmatter(text).body;
+}
+
+export type RawDigestFingerprints = readonly [canonical: string, original?: string];
+
+export function rawBodyFingerprints(text: string, fingerprint: (body: string) => string): RawDigestFingerprints {
+  const original = rawBodyForDigest(text);
+  const canonical = normalizeBodyLineEndings(original);
+  return canonical === original ? [fingerprint(canonical)] : [fingerprint(canonical), fingerprint(original)];
+}
+
+export function matchesRawDigest(expected: string | undefined, canonical: string, original?: string): boolean {
+  return expected !== undefined && (expected === canonical || expected === original);
+}
+
+export function rawDigestSha256(fingerprint: string): string {
+  return fingerprint.slice(fingerprint.lastIndexOf(":") + 1);
+}
+
+function rawBodyForDigest(text: string): string {
+  return rawMarkdownBody(text).replace(/^\r?\n/u, "");
+}
+
+function normalizeBodyLineEndings(body: string): string {
+  return body.replace(/\r\n/gu, "\n");
 }
 
 function splitFrontmatter(text: string): ParsedFrontmatter {
   const withoutBom = text.replace(/^\uFEFF/u, "");
-  const normalized = withoutBom.replace(/\r\n/g, "\n");
-  if (!normalized.startsWith("---\n")) return { hasFrontmatter: false, frontmatter: "", body: withoutBom };
-  const lines = normalized.split("\n");
-  for (let index = 1; index < lines.length; index += 1) {
-    if (lines[index] === "---" || lines[index] === "...") {
-      return {
-        hasFrontmatter: true,
-        frontmatter: lines.slice(1, index).join("\n"),
-        body: lines.slice(index + 1).join("\n")
-      };
-    }
+  const opening = /^---\r?\n/u.exec(withoutBom);
+  if (opening) {
+    const remainder = withoutBom.slice(opening[0].length);
+    const closing = /(?:^|\r?\n)(?:---|\.\.\.)(?:\r?\n|$)/u.exec(remainder);
+    if (closing) return {
+      hasFrontmatter: true,
+      frontmatter: normalizeBodyLineEndings(remainder.slice(0, closing.index)),
+      body: remainder.slice(closing.index + closing[0].length)
+    };
   }
   return { hasFrontmatter: false, frontmatter: "", body: withoutBom };
 }

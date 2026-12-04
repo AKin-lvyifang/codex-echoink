@@ -1,5 +1,46 @@
 # Changelog
 
+## 2.9.7 - 2026-12-04
+<!-- release-type: feat -->
+### 2.9.7 · 手机小echo与资料整理
+
+![EchoInk 2.9.7 手机小echo与资料整理](https://raw.githubusercontent.com/AKin-lvyifang/codex-echoink/2.9.7/assets/releases/echoink-agent-2.9.7-release.png)
+
+### 中文
+
+类型：新功能
+
+#### 更新内容
+
+- **在 iPhone 和 iPad 上用小echo。** 登录 EchoInk 后，在对话的模型菜单选择小echo。无需另配 API Key，有 AI 点数就能用，回答会边生成边显示。点数不足时只弹一次通知，也可以从通知打开「账号与会员」。
+- **在手机和平板上整理知识库资料。** 打开「工作台 → 知识库 → 整理资料」，每批最多选 3 篇 Markdown。用当前默认模型整理，完成后可从「最近整理」查看新建或更新的 Wiki。切到后台或中途退出后，可回原设备继续。
+- 修复 Obsidian 1.16 移动界面相关的跨窗口显示与交互问题，包括侧栏里的问题上报弹窗。
+- 电脑端重新打开对话时定位到最新消息。电脑、iPhone 和 iPad 编辑长待办标题时会自动换行。
+- 修复部分 OpenAI 推理模型因请求参数被拒绝的问题，以及带 Windows 换行格式的资料回写属性后无法继续整理的问题。
+
+#### 下载与升级
+
+在 Obsidian 的第三方插件页检查更新。手动升级时，下载同一版本的 `main.js`、`manifest.json` 和 `styles.css`，替换插件目录里的同名文件，保留 `data.json`。需要 Obsidian 1.11.4 或更新版本。移动端仍为 Beta，Obsidian 1.16 的原生界面待真机验证。
+
+### English
+
+**2.9.7 · Xiaoecho and knowledge organization on mobile**
+
+Type: New
+
+#### What's new
+
+- **Use Xiaoecho on iPhone and iPad.** Sign in to EchoInk and select Xiaoecho in the chat model picker. With available AI credits, you can use it without a separate API key and see replies as they are generated. When credits run out, one notification offers a shortcut to Account and membership.
+- **Organize Knowledge Base sources on your phone or tablet.** Open Workbench → Knowledge → Organize sources and select up to three Markdown notes per batch. EchoInk uses your default model. See the new or updated Wiki pages in Recent organization. If you leave the app or stop partway through, resume on the same device.
+- Fixed cross-window display and interaction issues related to the Obsidian 1.16 mobile interface, including the report dialog in the sidebar.
+- Reopening a conversation on desktop jumps to its latest message. Long to-do titles wrap while you edit them on desktop, iPhone, and iPad.
+- Fixed rejected requests for some OpenAI reasoning models and a problem resuming organization after saving properties to source notes with Windows line endings.
+
+#### Download and upgrade
+
+Check for updates in Obsidian's Community plugins settings. For a manual update, download `main.js`, `manifest.json`, and `styles.css` from the same release, replace the matching files in the plugin folder, and keep `data.json`. Requires Obsidian 1.11.4 or later. Mobile remains in beta. The native Obsidian 1.16 interface still needs testing on physical devices.
+
+
 ## 2.9.6 - 2026-11-28
 <!-- release-type: fix -->
 ### 2.9.6 · 修复云同步与知识库问题

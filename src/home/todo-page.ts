@@ -6,6 +6,7 @@ import type CodexForObsidianPlugin from "../main";
 import { createOriginButton, createOriginSelect, disposeOriginControls } from "../settings/origin-controls";
 import { applyAmicroButton, applyDeleteButton, setAmicroButtonPending } from "../settings/amicro-buttons";
 import { ForegroundView } from "../ui/foreground-view";
+import { configureTodoTitleEditor } from "../ui/components/todo-title-editor";
 import { confirmModal } from "../ui/modals";
 import type { ParsedTodoRecord } from "./todo-markdown";
 import { getTodoProjects, resolveTodoProject, type TodoProject } from "./todo-projects";
@@ -427,8 +428,10 @@ export class TodoPageView extends ItemView {
   private row(list: HTMLElement, record: ParsedTodoRecord): void {
     const key = keyOf(record), item = list.createDiv({ cls: "todo-item" });
     const row = item.createDiv({ cls: `todo-row${record.done ? " is-done" : ""}${this.state.selected === key ? " is-selected" : ""}`, attr: { "data-todo-key": key, tabindex: "0" } });
-    row.onclick = () => this.select(key);
-    row.onkeydown = event => { if (event.key === "Enter") this.select(key); };
+    row.onclick = () => this.selectForEditing(key);
+    row.onkeydown = event => {
+      if (event.target === row && event.key === "Enter") this.selectForEditing(key);
+    };
     this.check(row, record);
     const main = row.createDiv({ cls: "todo-row-main" });
     main.createSpan({ cls: "todo-row-title", text: record.title || this.t("（无标题）", "(Untitled)") });
@@ -658,6 +661,13 @@ export class TodoPageView extends ItemView {
 
   /* ---------- 详情 ---------- */
   private select(key: string): void { this.state.selected = this.state.selected === key ? null : key; this.renderData(); }
+  private selectForEditing(key: string): void {
+    if (this.state.selected !== key) {
+      this.state.selected = key;
+      this.renderData();
+    }
+    this.field("detail").querySelector<HTMLTextAreaElement>(".todo-detail-name")?.focus();
+  }
   private renderDetail(): void {
     const panel = this.field("detail"); disposeOriginControls(panel); panel.empty();
     const record = this.plugin.getTodoStore().snapshot().find(item => keyOf(item) === this.state.selected);
@@ -668,9 +678,10 @@ export class TodoPageView extends ItemView {
     this.iconButton(top, "x", this.t("关闭", "Close"), () => { this.state.selected = null; this.renderData(); });
     const head = panel.createDiv({ cls: "todo-detail-title" });
     this.check(head, record);
-    const title = head.createEl("input", { cls: "todo-detail-name", attr: { type: "text", "aria-label": this.t("事项", "Item") } }); title.value = record.title;
+    const title = head.createEl("textarea", { cls: "todo-detail-name", attr: { "aria-label": this.t("事项", "Item") } });
+    title.value = record.title;
+    configureTodoTitleEditor(title);
     title.onchange = () => { if (title.value.trim() && title.value.trim() !== record.title) void this.update(record, { title: title.value.trim() }); };
-    title.onkeydown = event => { if (event.key === "Enter") title.blur(); };
     const fields = panel.createDiv({ cls: "todo-detail-fields" });
     const row = (icon: string | null, label: string) => {
       const element = fields.createDiv({ cls: "todo-detail-row", attr: { title: label } });

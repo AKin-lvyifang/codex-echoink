@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://echoink.cn">
-    <img width="1024" alt="EchoInk 2.9.5 — a redesigned workbench and an update gift" src="assets/releases/echoink-agent-2.9.5-release.png">
+    <img width="1024" alt="EchoInk 2.9.7 — Xiaoecho and knowledge organization on mobile" src="assets/releases/echoink-agent-2.9.7-release.png">
   </a>
 </p>
 
@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://obsidian.md/plugins?id=codex-echoink"><img src="https://img.shields.io/badge/dynamic/json?logo=obsidian&color=7C3AED&label=downloads&query=%24%5B%22codex-echoink%22%5D.downloads&url=https%3A%2F%2Fraw.githubusercontent.com%2Fobsidianmd%2Fobsidian-releases%2Fmaster%2Fcommunity-plugin-stats.json&style=flat-square" alt="Downloads from Obsidian community plugins"></a>
-  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.9.6"><img src="https://img.shields.io/badge/version-2.9.6-0EA5E9?style=flat-square" alt="Version 2.9.6"></a>
+  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.9.7"><img src="https://img.shields.io/badge/version-2.9.7-0EA5E9?style=flat-square" alt="Version 2.9.7"></a>
   <img src="https://img.shields.io/badge/platform-Desktop%20%2B%20Mobile%20Beta-16A34A?style=flat-square" alt="Desktop and Mobile Beta">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20base%20%2B%20Commercial%20PRO-475569?style=flat-square" alt="MIT base + Commercial PRO — see LICENSE"></a>
 </p>
@@ -104,7 +104,7 @@ You can bring your own model API key on any plan. Signed-in accounts can also re
 | --- | --- | --- | --- |
 | Workbench | See reminders, items awaiting confirmation, today’s to-dos, and task progress on desktop. Switch modules in the same workbench tab and customize its navigation | ✅ | ✅ |
 | Workbench gifts | Sign in to claim eligible gifts on desktop, iPhone, and iPad | ✅ | ✅ |
-| AI points and model picker | On desktop, see your balance in chat and find Xiaoecho in its own group | ✅ | ✅ |
+| AI points and model picker | On desktop, check your balance in chat. On iPhone and iPad, sign in to choose Xiaoecho in the model picker and see your balance under Settings → Models | ✅ | ✅ |
 | Journal | Generate and save a monthly Diary Persona on desktop after signing in if enough entries qualify. Customize naming; preview moves for older journals and undo those moves on desktop | ✅ | ✅ |
 | To-dos | Group by date, add tasks in one line, and use subtasks and category colors. View the calendar by month, week, or day and drag to reschedule on desktop | ✅ | ✅ |
 | Finance | View income and expenses by month or year, add transactions in one line, manage fixed expenses and special budgets, and generate AI closing reports after importing bills | ❌ | ✅ |
@@ -130,7 +130,7 @@ You can bring your own model API key on any plan. Signed-in accounts can also re
 | --- | --- |
 | Appearance | Minimal is free; Highlighter and Manifesto require active PRO. Install the companion theme separately from [echoink.cn/theme](https://echoink.cn/theme) |
 | Desktop | Provides the desktop entries described above; validation in native Windows and Linux environments remains incomplete |
-| Mobile Beta | iPhone and iPad provide the workbench, company workflow, module owners, settings, and Journal, To-dos, Finance, Knowledge, and English Diary pages. Handle questions and approvals in Pending decisions. Projects and employee conversations cannot yet be viewed or resumed across devices; projects advance only in the foreground, with interrupted work checked before resuming. Stream answers and reasoning per model service where supported. Memory constellation, knowledge system organization, knowledge checkups, source generation, generation-template settings, and PDF reading are desktop-only. Attachments, CLI, and desktop background knowledge tasks are not connected; Skills use existing mobile tools, and MCP currently saves configuration only. This version's additions and fixes have not been verified on physical iPhone or iPad devices; native Android validation remains incomplete. |
+| Mobile Beta | iPhone and iPad provide the workbench, company workflow, module owners, settings, and Journal, To-dos, Finance, Knowledge, and English Diary pages. Handle questions and approvals in Pending decisions. Projects and employee conversations cannot yet be viewed or resumed across devices; projects advance only in the foreground, with interrupted work checked before resuming. Stream answers and reasoning per model service where supported. Organize up to three Knowledge Base sources per batch with the app in the foreground. Resume an interrupted batch on the same device. Memory constellation, knowledge system organization, knowledge checkups, source generation, generation-template settings, and PDF reading are desktop-only. Attachments, CLI, and desktop background knowledge tasks are not connected; Skills use existing mobile tools, and MCP currently saves configuration only. This version's additions and fixes have not been verified on physical iPhone or iPad devices; native Android validation remains incomplete. |
 
 </details>
 
@@ -169,7 +169,7 @@ The plugin file exceeds Obsidian Sync Standard's 5 MB per-file limit. Install or
 
 ## What's new
 
-**2.9.6** (2026-11-28) — Fixed cloud sync interruptions, stalled knowledge upgrades, and inbox counts. See the [changelog](CHANGELOG.md) and [releases](https://github.com/AKin-lvyifang/codex-echoink/releases).
+**2.9.7** (2026-12-04) — Xiaoecho and Knowledge Base organization come to phones and tablets, with compatibility fixes for Obsidian 1.16 mobile. See the [changelog](CHANGELOG.md) and [releases](https://github.com/AKin-lvyifang/codex-echoink/releases).
 
 ## License
 

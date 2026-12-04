@@ -23,7 +23,7 @@ export async function pageFixture(api, root, seed) {
     }, async revealLeaf(leaf) { leaf.revealed = true; } };
   const original = api.MobileServices.prototype.readMaintenanceRecord;
   fixture.services.readMaintenanceRecord = id => original.call({ app: fixture.app, preferenceRoot: ".obsidian/plugins/echoink" }, id);
-  const service = new api.MobileKnowledgePageService(fixture.services);
+  const service = new api.MobileKnowledgePageService(fixture.services, { read: async () => ({ version: 1, history: [] }) });
   return { ...fixture, service, vaultEvents, metadataEvents, leaves, graph,
     async record(value) { await fixture.write(`.obsidian/plugins/echoink/pi-agent-product-v1/knowledge/records/${value.recordId}.json`, JSON.stringify({ schemaVersion: 1, kind: "record", vaultId: "fixture", payload: value, payloadDigest: digest(stable(value)) })); },
     resolve(edges = {}) {

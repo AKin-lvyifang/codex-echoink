@@ -26,7 +26,7 @@ import { readRawDigestRegistry, writeRawDigestRegistry } from "../knowledge-base
 import { registerKnowledgePrivateRoot, knowledgePrivateRoot } from "../knowledge-base/root-paths";
 import { knowledgePathPolicy, knowledgePathRole, getKnowledgeFolderBindings, knowledgeRolePath, resolveKnowledgePath } from "../knowledge-base/root-paths";
 import { knowledgeErrorDetail } from "../knowledge-base/initialization-error";
-import { canonicalRawMarkdownForDigest, rawDigestFingerprint, isKnowledgeMaintenanceSourcePath, isMaintenanceSourceCandidate } from "../knowledge-base/raw-digest";
+import { canonicalRawMarkdownForDigest, matchesRawDigest, rawDigestFingerprints, rawDigestSha256, isKnowledgeMaintenanceSourcePath, isMaintenanceSourceCandidate } from "../knowledge-base/raw-digest";
 
 import { isBilingualWikiFolder, wikiFolderEnglishId } from "../knowledge-base/wiki-folder-names";
 import { knowledgeMayCreateCategoryDirectory } from "../knowledge-base/folder-organization";
@@ -66,6 +66,7 @@ import {
 } from "../knowledge-base/phase3-maintenance-service";
 import {
   ECHOINK_KNOWLEDGE_MAINTENANCE_PROTOCOL_VERSION,
+  extractMachineSourceMarkers,
   validateKnowledgeMaintenanceCandidateSources
 } from "../knowledge-base/knowledge-maintenance-protocol";
 import {
@@ -76,7 +77,7 @@ import { KnowledgeAgentIndex } from "../knowledge-base/knowledge-agent-index";
 import { userFacingErrorText } from "../core/error-copy";
 
 const { createHash, randomUUID } = getDesktopCrypto();
-const { TextDecoder } = getDesktopUtil();
+const { TextDecoder, isDeepStrictEqual } = getDesktopUtil();
 
 const { constants: fsConstants } = getDesktopFs();
 const { lstat, mkdir, open, readdir, realpath } = getDesktopFsPromises();
@@ -224,6 +225,9 @@ implements PiKnowledgeMaintenanceToolPort {
       records: () => readPrivateMaintenanceRecords(this.privateKnowledgeRootPath, { vaultId: this.vaultId }),
       processedSources: (paths, records) => readProcessedMaintenanceSources(this.vaultRootPath, paths, records, this.processedSources?.()),
       save: record => this.activity.save(record),
+      sourceFingerprints: (relative, text) => rawDigestFingerprints(relative, Buffer.from(text)),
+      sourceMarkers: extractMachineSourceMarkers,
+      sameUnit: isDeepStrictEqual,
       current: (input, stage, currentPath) => this.activity.lifecycle({ type: "stage", conversationId: input.conversationId, productRunId: input.productRunId, stage, currentPath }),
       read: async relative => { const file = await readImmutableFileIfPresent(this.vaultRootPath, relative); return file ? UTF8_DECODER.decode(file.bytes) : null; },
       isReadOnlySource: async (input, relative) => {
@@ -400,7 +404,8 @@ implements PiKnowledgeMaintenanceToolPort {
     const sourcePaths = item.sourcePaths;
     const before = await readImmutableFileIfPresent(this.vaultRootPath, item.targetPath);
     const proposal: Phase3MaintenanceProposalPort = { generate: async request => {
-      if (!sourceFields) validateKnowledgeMaintenanceCandidateSources({ targetPath: item.targetPath, content, ...(before ? { baselineContent: UTF8_DECODER.decode(before.bytes) } : {}), selectedSources: request.selectedSources.map(source => ({ relativePath: source.raw.relativePath, contentSha256: source.raw.contentSha256 })) }, relative => this.maintenancePolicy(relative));
+      if (!sourceFields) validateKnowledgeMaintenanceCandidateSources({ targetPath: item.targetPath, content, ...(before ? { baselineContent: UTF8_DECODER.decode(before.bytes) } : {}), selectedSources: request.selectedSources.map(source => ({ relativePath: source.raw.relativePath, contentSha256: source.raw.contentSha256,
+        ...(source.originalRawFingerprint ? { originalContentSha256: rawDigestSha256(source.originalRawFingerprint) } : {}) })) }, relative => this.maintenancePolicy(relative));
       return { shadowId: request.previewId, shadowRevision: sha256(content), actions: [{ targetPath: item.targetPath, content, expectedTarget: item.expectedTarget, ...(before ? { baselineContent: UTF8_DECODER.decode(before.bytes) } : {}), ...(sourceFields ? { sourceFields } : {}) }], bookkeeping: { p1RecordId: input.p1RecordId, readSourcePaths: sourcePaths, failedSourcePaths: sourcePaths, issues: [] } };
     } };
     const result = await this.createService(proposal).execute({ vaultId: this.vaultId, dateKey: this.dateKey(), explicitRawPaths: sourcePaths, preference, toolCall: { productRunId: input.productRunId, toolCallId: input.toolCallId, conversationId: input.conversationId, piSessionId: input.piSessionId, vaultId: input.vaultId, userId: this.userId, deviceId: this.deviceId }, ...(input.signal ? { signal: input.signal } : {}) });
@@ -420,7 +425,7 @@ implements PiKnowledgeMaintenanceToolPort {
         || stableJson(contract.orderedActions) !== stableJson(wal.preview.actions) || wal.actions.length !== 1 || wal.preview.actions.length !== 1) throw blocked();
       const readPaths = wal.preview.bookkeeping.readSourcePaths;
       if (wal.preview.selectedSources.length !== sources.size || new Set(wal.preview.selectedSources.map(source => source.raw.relativePath)).size !== sources.size
-        || wal.preview.selectedSources.some(source => !sources.has(source.raw.relativePath) || source.raw.revision !== record.p1?.sourceFingerprints[source.raw.relativePath])
+        || wal.preview.selectedSources.some(source => !sources.has(source.raw.relativePath) || !matchesRawDigest(record.p1?.sourceFingerprints[source.raw.relativePath], source.raw.revision, source.originalRawFingerprint))
         || readPaths.length !== sources.size || new Set(readPaths).size !== sources.size || readPaths.some(source => !sources.has(source))) throw blocked();
       const entry = wal.actions[0], action = entry.action;
       if (stableJson(action) !== stableJson(wal.preview.actions[0]) || action.purpose !== "knowledge" || action.targetPath !== item.targetPath
@@ -970,8 +975,10 @@ implements Phase3MaintenanceSourceSnapshotPort {
       right.relativePath,
       "en"
     ));
+    const [revision, originalRawFingerprint] = rawDigestFingerprints(raw.relativePath, raw.bytes);
     return Object.freeze({
-      raw: Object.freeze({ ...fileBinding(raw), revision: rawDigestFingerprint(raw.relativePath, raw.bytes), contentSha256: rawDigestFingerprint(raw.relativePath, raw.bytes).split(":").at(-1)!, byteLength: Buffer.byteLength(canonicalRawMarkdownForDigest(text), "utf8") }),
+      raw: Object.freeze({ ...fileBinding(raw), revision, contentSha256: rawDigestSha256(revision), byteLength: Buffer.byteLength(canonicalRawMarkdownForDigest(text), "utf8") }),
+      ...(originalRawFingerprint ? { originalRawFingerprint } : {}),
       attachments: Object.freeze(attachments)
     });
   }
@@ -1096,7 +1103,7 @@ async function readProcessedMaintenanceSources(vaultRoot: string, paths: readonl
     const file = await readImmutableFileIfPresent(vaultRoot, relative);
     if (!file) continue;
     const markdown = UTF8_DECODER.decode(file.bytes);
-    if (isMaintenanceSourceProcessed(markdown, { fingerprint: () => rawDigestFingerprint(relative, file.bytes), registry: registry.entries[relative], maintenance: latest.get(relative), previous: previous?.[relative] })) processed.push(relative);
+    if (isMaintenanceSourceProcessed(markdown, { fingerprints: () => rawDigestFingerprints(relative, file.bytes), registry: registry.entries[relative], maintenance: latest.get(relative), previous: previous?.[relative] })) processed.push(relative);
   }
   return processed;
 }

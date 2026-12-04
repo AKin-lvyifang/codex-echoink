@@ -16,6 +16,8 @@ import { configuredReportSecrets, describeSnapshot, reportWithoutConversation, f
 import { RunErrorRecorder } from "../run-reports/recent-errors";
 import { saveRunReport } from "../run-reports/vault-export";
 import { createRunReportForm } from "../run-reports/form";
+import { openMobileRunReport } from "../run-reports/mobile-ui";
+import { Modal, openTestModals } from "./obsidian-shim";
 import { newSession } from "../mobile/store";
 
 const environment: RunReport["environment"] = { pluginVersion: "2.8.6", obsidianVersion: "1.13.4", platform: "macos", surface: "desktop", language: "zh", membership: "free" };
@@ -130,6 +132,46 @@ export async function runReportTests(document: Document): Promise<void> {
     assert.equal(calls, 1); assert.equal(input.value, "工具执行后断开连接"); assert.match(form.footer.textContent!, /运行报告未能处理。请稍后重试，或改为导出文件。/u); assert.doesNotMatch(form.footer.textContent!, /NETWORK_OFFLINE/u);
     form.footer.querySelector("button")!.click(); await new Promise(resolve => setTimeout(resolve, 0)); assert.equal(exported, preview);
     form.dispose(); form.content.remove(); form.footer.remove();
+  });
+  await test("a mobile sidebar Modal creates the report and copies its ID in the host-selected document", async () => {
+    const frame = document.createElement("iframe"); document.body.append(frame);
+    const sidebar = frame.contentWindow!;
+    installObsidianDom(sidebar);
+    const mainCopies: string[] = [], sidebarCopies: string[] = [];
+    const navigator = document.defaultView!.navigator;
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { mainCopies.push(text); } } });
+    Object.defineProperty(sidebar.navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { sidebarCopies.push(text); } } });
+    const open = Modal.prototype.open;
+    let modal: Modal | undefined;
+    Modal.prototype.open = function () { modal = this; sidebar.document.adoptNode(this.containerEl); open.call(this); };
+    const host = {
+      app: { workspace: { containerEl: document.body }, vault: { adapter: {} } },
+      settings: () => ({ settingsLanguage: "en" }),
+      accountService: { read: () => ({ identity: {}, membership: { planId: "free" } }), submitRunReport: async () => ({ id: "R-ABC123" }) }
+    } as unknown as Parameters<typeof openMobileRunReport>[0];
+    try {
+      openMobileRunReport(host, undefined, "iphone");
+      assert.ok(modal);
+      assert.equal(openTestModals.at(-1), modal);
+      const input = modal.contentEl.querySelector("textarea")!;
+      input.value = "Sidebar report fixture";
+      input.dispatchEvent(new sidebar.Event("input", { bubbles: true }));
+      modal.contentEl.querySelector<HTMLButtonElement>("button.is-primary")!.click();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      [...modal.contentEl.querySelectorAll("button")].find(button => button.textContent === "Copy ID")!.click();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      assert.deepEqual({ mainCopies, sidebarCopies }, { mainCopies: [], sidebarCopies: ["R-ABC123"] });
+      assert.ok(input instanceof sidebar.HTMLTextAreaElement, "the form must be created in the sidebar document");
+      modal.close();
+      assert.equal(modal.contentEl.childElementCount, 0);
+    } finally {
+      modal?.close();
+      Modal.prototype.open = open;
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+      frame.remove();
+    }
   });
   await test("8 MiB is measured against the entire UTF-8 request and offers export", () => {
     const raw = report(); raw.entries = ["中".repeat(Math.ceil(RUN_REPORT_LIMIT / 3))]; const snapshot = freezeReport(raw); assert.ok(snapshot.bytes > RUN_REPORT_LIMIT);

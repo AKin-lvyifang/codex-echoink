@@ -908,12 +908,11 @@ class AccountModal extends Modal {
   private readonly opener: HTMLElement | null;
   private escapeDocument: Document | null = null;
   constructor(app: App, private readonly source: HTMLElement, private readonly title: string, private readonly render: (body: HTMLElement, modal: AccountModal) => void, private readonly closed: () => void) {
-    super(app); this.opener = source.ownerDocument.activeElement as HTMLElement | null;
+    super(app); this.opener = source.doc.activeElement as HTMLElement | null;
   }
   private readonly escape = (event: KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); event.stopImmediatePropagation(); this.close(); } };
   onOpen() {
-    const doc = this.source.ownerDocument;
-    if (this.modalEl.ownerDocument !== doc) doc.body.appendChild(doc.adoptNode(this.containerEl));
+    const doc = this.modalEl.doc;
     this.modalEl.classList.add("echoink-account-modal", "echoink-account");
     const mobile = this.source.closest<HTMLElement>(".echoink-mobile");
     if (!mobile) this.modalEl.classList.add("echoink-settings-modal");

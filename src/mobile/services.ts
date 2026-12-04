@@ -32,7 +32,7 @@ import type { MobileExpertRunContext, MobileRuntime } from "./runtime";
 import type { MobileWorkspace } from "./workspace";
 import type { CapabilityAccess } from "../membership/types";
 import { mobileGenerateText } from "./transport";
-import { selectedModel } from "./settings";
+import { selectedModel, validateMobileProvider } from "./settings";
 import { requestUrl } from "obsidian";
 import { EchoInkHomeView, VIEW_TYPE_ECHOINK_HOME } from "../home/home-view";
 import { MobileLifestyleService } from "./finance";
@@ -298,6 +298,14 @@ export class MobileServices implements HomeHost {
     return { resolveById: (id: string) => this.requireAvailableEchoInkSkill(id), recordUse: (id: string) => this.capabilities.recordSkillUse(id) };
   }
   async readEchoInkBuiltinSkill(id: string) { return { fileStatus: "ready", content: await this.requireAvailableEchoInkSkill(id) }; }
+  generateKnowledgeMaintenanceText(system: string, user: string, maxTokens: number, signal: AbortSignal) {
+    const selected = selectedModel(this.settings);
+    if (!selected) throw new Error(CAUSE.providerNotConfigured[0]);
+    validateMobileProvider(selected.provider);
+    const id = crypto.randomUUID();
+    return mobileGenerateText(selected.provider, selected.model, this.host.capabilityRequest ?? requestUrl, system, user, maxTokens, signal,
+      this.usage, "background", undefined, { conversationId: id, turnId: id, purpose: "other" });
+  }
   async generateLifestyleText(system: string, user: string, maxTokens: number, signal: AbortSignal) {
     const selected = selectedModel(this.settings);
     if (!selected) throw new Error(CAUSE.providerNotConfigured[0]);

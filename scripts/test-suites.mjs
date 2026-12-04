@@ -1,5 +1,6 @@
 // Explicit entry inventory. New *-tests.mjs files must be assigned a group.
 export const local = [
+  "scripts/mobile-knowledge-maintenance-tests.mjs",
   "scripts/current-date-context-tests.mjs",
   "scripts/chat-knowledge-candidates-tests.mjs",
   "scripts/chat-knowledge-candidate-search-tests.mjs",

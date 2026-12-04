@@ -3,6 +3,7 @@ import { maintenancePageTitle, MAINTENANCE_KNOWLEDGE_TYPES } from "./maintenance
 import { appendMissingMaintenanceFrontmatterProperties, isMaintenanceSourceTargetPath, patchMaintenanceUpgradeSourceFrontmatter, readMaintenanceFrontmatterProperty, readMaintenanceSourceStateProperty } from "./maintenance-source-frontmatter";
 import { isMaintenanceCanonicalSourceStatus, resolveMaintenanceSourceState } from "./maintenance-source-state";
 import { createMaintenanceSectionSnapshot } from "./maintenance-section-patch";
+import { matchesRawDigest } from "./raw-digest-core";
 import type { MaintenanceCanonicalSourceStatus, MaintenanceUpgradeFile, MaintenanceUpgradeIssue, MaintenanceUpgradePlan, MaintenanceUpgradePlanInput, MaintenanceUpgradePreview } from "./maintenance-upgrade-contract";
 
 const withoutExtension = (value: string) => value.replace(/\.(?:md|markdown)$/iu, "");
@@ -192,7 +193,8 @@ export function buildMaintenanceUpgradePlan(input: MaintenanceUpgradePlanInput):
   for (const file of sources) {
     const status = readMaintenanceSourceStateProperty(file.content), targets = readMaintenanceFrontmatterProperty(file.content, "提炼到");
     const supplied = input.evidence?.[file.path] ?? {};
-    const resolution = resolveMaintenanceSourceState(file.content, { ...supplied, ...(file.fingerprint ? { fingerprint: () => file.fingerprint! } : {}) });
+    const fingerprints = file.fingerprint ? () => [file.fingerprint!, file.originalFingerprint] as const : supplied.fingerprints;
+    const resolution = resolveMaintenanceSourceState(file.content, { ...supplied, fingerprints });
     // Preview alone inspects historical fingerprints even when a standard state
     // already wins. Daily standard-state readers never compute a body digest.
     const legacyProcessed = readMaintenanceFrontmatterProperty(file.content, "已处理").value;
@@ -202,8 +204,8 @@ export function buildMaintenanceUpgradePlan(input: MaintenanceUpgradePlanInput):
       ...(supplied.registry ? [supplied.registry.fingerprint] : []),
       ...((status.value === "已提炼" || legacyProcessed === true || legacyProcessed === "已处理" || legacyProcessed === "processed") && typeof legacyFingerprint === "string" ? [legacyFingerprint] : [])
     ].filter(value => typeof value === "string" && Boolean(value.trim()));
-    const currentFingerprint = completedFingerprints.length ? file.fingerprint ?? supplied.fingerprint?.() : undefined;
-    if (currentFingerprint && completedFingerprints.some(value => value !== currentFingerprint)) {
+    const currentFingerprints = completedFingerprints.length ? fingerprints?.() : undefined;
+    if (currentFingerprints && completedFingerprints.some(value => !matchesRawDigest(value, ...currentFingerprints))) {
       issue(file, "可选：重新提炼。这页在上次整理后改过，看不出改的是排版还是内容。原文不动；想更新的话，可以让 Agent 重新整理这页。", "optional-reingest");
     }
     const inferred = [...(reverse.get(file.path) ?? [])].filter(isMaintenanceSourceTargetPath).sort((a, b) => a.localeCompare(b, "en"));

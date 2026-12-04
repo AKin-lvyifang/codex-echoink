@@ -1,14 +1,14 @@
 import { maintenanceQuoteLength, MAINTENANCE_EVIDENCE_MAX_QUOTES, MAINTENANCE_EVIDENCE_MAX_CHARS, MAINTENANCE_EVIDENCE_TOTAL_CHARS } from "./maintenance-copy-guard";
 import { assertMaintenanceWikiTags } from "./maintenance-tag-policy";
 import { isUnknownArray } from "../utils/unknown-array";
-import { getDesktopCrypto } from "../platform/desktop-crypto";
+import { sha256Hex } from "../utils/sha256";
 import { isMap, isScalar, isSeq, parseDocument } from "yaml";
 import type { MaintenanceKnowledgeEvidence, MaintenanceKnowledgeSource, MaintenanceKnowledgeType, MaintenanceKnowledgeUnit } from "./maintenance-p2-contract";
 import { MAINTENANCE_KNOWLEDGE_TYPES } from "./maintenance-knowledge-types";
 import { assertMaintenanceShortTarget, MAINTENANCE_SHORT_TITLE_POLICY, type MaintenanceTitlePolicy } from "./maintenance-title";
 import { throwMaintenanceDiagnostics } from "./maintenance-diagnostics";
 
-const { createHash } = getDesktopCrypto();
+const utf8 = new TextEncoder();
 
 function nonempty(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
@@ -329,12 +329,12 @@ const MAX_QUOTE_FAILURES = 12;
 const MAX_QUOTE_ERROR_BYTES = 6500;
 
 function utf8Preview(value: string, maximum: number, label: string): string {
-  const bytes = Buffer.byteLength(value, "utf8");
+  const bytes = utf8.encode(value).length;
   if (bytes <= maximum) return value;
   let prefix = "";
   let used = 0;
   for (const character of value) {
-    const size = Buffer.byteLength(character, "utf8");
+    const size = utf8.encode(character).length;
     if (used + size > maximum) break;
     prefix += character;
     used += size;
@@ -356,7 +356,7 @@ function quoteFailureError(failures: readonly QuoteFailure[], quoteTotal: number
   ];
   const entries: string[] = [];
   for (const entry of candidates) {
-    if (entries.length === MAX_QUOTE_FAILURES || Buffer.byteLength([header, ...entries, entry, footer(entries.length + 1)].join("\n"), "utf8") >= MAX_QUOTE_ERROR_BYTES) break;
+    if (entries.length === MAX_QUOTE_FAILURES || utf8.encode([header, ...entries, entry, footer(entries.length + 1)].join("\n")).length >= MAX_QUOTE_ERROR_BYTES) break;
     entries.push(entry);
   }
   return new Error([header, ...entries, footer(entries.length)].join("\n"));
@@ -389,7 +389,7 @@ export function groundMaintenanceKnowledgeUnits(
     const referencingUnits = units.filter((unit) => unit && isUnknownArray(unit.evidence) && unit.evidence.some((evidence) => evidence?.sourcePath === source.path));
     const location = evidenceLocation(referencingUnits.map((unit) => unit.id).join(", ") || "<unreferenced>", source.path);
     if (!/^sha256:[a-f\d]{64}$/u.test(source.contentRevision)) throw new Error(`${location} 版本格式非法：host contentRevision must use sha256:<64 lowercase hex>.`);
-    const actualRevision = `sha256:${createHash("sha256").update(source.content, "utf8").digest("hex")}`;
+    const actualRevision = `sha256:${sha256Hex(source.content)}`;
     if (source.contentRevision !== actualRevision) throw new Error(`${location} 全文版本不匹配：source contentRevision must match its full content.`);
     const parsed = frontmatter(source.content);
     sourceByPath.set(source.path, { content: source.content, revision: source.contentRevision, body: parsed.body, bodyStart: parsed.bodyStart });

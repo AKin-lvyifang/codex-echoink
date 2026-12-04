@@ -1,4 +1,4 @@
-import { canonicalRawMarkdownForDigest, rawDigestRecordFromText, type RawDigestRegistryEntry } from "./raw-digest-core";
+import { matchesRawDigest, rawBodyFingerprints, rawDigestRecordFromText, type RawDigestFingerprints, type RawDigestRegistryEntry } from "./raw-digest-core";
 import { sha256Hex } from "../utils/sha256";
 import type { KnowledgeMaintenanceRecord } from "./maintenance-record";
 import type { KnowledgeBaseRawDigestState } from "./types";
@@ -8,7 +8,7 @@ import type { MaintenanceCanonicalSourceStatus } from "./maintenance-upgrade-con
 
 export interface MaintenanceSourceLegacyEvidence {
   /** Current body digest, computed only when the resolution needs it. */
-  fingerprint?: () => string;
+  fingerprints?: () => RawDigestFingerprints;
   registry?: RawDigestRegistryEntry;
   maintenance?: Readonly<{ fingerprint: string; status: "processed" | "unread" | "failed"; readOnly?: true }>;
   previous?: Readonly<{ fingerprint?: string }>;
@@ -28,8 +28,9 @@ function canonicalState(value: MaintenanceCanonicalSourceStatus): KnowledgeBaseR
 /** Shared transition rule for maintenance, workbench and dashboard; never writes old notes. */
 export function resolveMaintenanceSourceState(markdown: string, evidence: MaintenanceSourceLegacyEvidence = {}): MaintenanceSourceResolution {
   const receipt = evidence.maintenance;
-  if (receipt?.readOnly && receipt.status === "processed" && evidence.fingerprint) {
-    return evidence.fingerprint() === receipt.fingerprint
+  if (receipt?.readOnly && receipt.status === "processed") {
+    const fingerprints = evidence.fingerprints?.() ?? rawBodyFingerprints(markdown, body => `sha256:${new TextEncoder().encode(body).length}:${sha256Hex(body)}`);
+    return matchesRawDigest(receipt.fingerprint, ...fingerprints)
       ? { state: "digested", origin: "private", reason: "私有记录确认已按当前版本整理" }
       : { state: "changed", origin: "private", reason: "原文在只读整理后已变化" };
   }
@@ -63,11 +64,7 @@ export function isInboxSourcePending(path: string, markdown: string, evidence: I
   return resolveMaintenanceSourceState(markdown, {
     maintenance: evidence.maintenance.get(path),
     registry: evidence.registry[path],
-    previous: evidence.previous?.[path],
-    fingerprint: () => {
-      const body = canonicalRawMarkdownForDigest(markdown);
-      return `sha256:${new TextEncoder().encode(body).length}:${sha256Hex(body)}`;
-    }
+    previous: evidence.previous?.[path]
   }).state !== "digested";
 }
 

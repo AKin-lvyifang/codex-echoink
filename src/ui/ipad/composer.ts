@@ -1,3 +1,4 @@
+import { mobileModelName, mobileModelPrice, showMobileProviderModels } from "../mobile/xiaoecho-model";
 import { CAUSE, pickErrorCopy, settingsErrorText } from "../../core/error-copy";
 import { safeSkillCompareUrl } from "../../membership/skill-delivery";
 import { MobileSubmissionScroller } from "../mobile/submission-scroll";
@@ -198,17 +199,20 @@ export function createIPadComposer(ctx: IPadPageContext, target: { agentId?: str
   bar.append(iconButton("引用笔记", "at-sign", notes));
   const model = iPadAction(ctx, "", () => {
     const body = shellElement(document, "div", "pd-model-picker"), draft = readDraft();
-    for (const provider of host.settings().apiProviders.filter(provider => supportedProvider(provider) && provider.providerId !== "ollama")) {
+    for (const provider of host.settings().apiProviders.filter(provider => supportedProvider(provider) && provider.providerId !== "ollama" && showMobileProviderModels(provider, host.accountService))) {
       const group = shellElement(document, "section", "pd-model-group"), heading = shellElement(document, "h3", "pd-model-heading");
       const brand = shellElement(document, "span", "pd-brand"); renderProviderBrandIcon(brand, provider.providerId === "openai" ? "openai-codex" : provider.providerId ?? "custom");
       heading.append(brand, shellElement(document, "span", "", provider.name)); group.append(heading); body.append(group);
       for (const item of provider.models) {
         const selected = (draft.selectedProviderSettingsId ?? host.settings().activeApiProviderId) === provider.id
           && (draft.selectedModel ?? (draft.selectedProviderSettingsId === undefined ? host.settings().defaultModel : provider.defaultModelId)) === item.id;
-        const button = row(group, item.displayName || item.id, () => choose(value => { value.selectedProviderSettingsId = provider.id; value.selectedModel = item.id; }), selected);
+        const button = row(group, [mobileModelName(provider, item), mobileModelPrice(provider, item, host.settings().settingsLanguage)].filter(Boolean).join(" · "), () => choose(value => { value.selectedProviderSettingsId = provider.id; value.selectedModel = item.id; }), selected);
         const brand = shellElement(document, "span", "pd-brand"); renderProviderBrandIcon(brand, provider.providerId === "openai" ? "openai-codex" : provider.providerId ?? "custom"); button.querySelector(".pd-action-visible")!.prepend(brand);
       }
     }
+    if (host.accountService && !host.accountService.read().identity) row(body,
+      host.settings().settingsLanguage === "en" ? "Sign in to use xiaoecho" : "登录使用小echo",
+      () => { ctx.shell.closeSheet(); return host.openLegacy("account"); });
     row(body, host.settings().settingsLanguage === "en" ? "Manage model services" : "管理模型服务", () => { ctx.shell.closeSheet(); return host.openSettings ? host.openSettings("model") : host.openLegacy("providers"); }); open(host.settings().settingsLanguage === "en" ? "Choose model" : "选择模型", body);
   }); model.classList.add("pd-composer-model"); bar.append(model);
   const permission = iconButton("工作区权限", "shield-check", () => {

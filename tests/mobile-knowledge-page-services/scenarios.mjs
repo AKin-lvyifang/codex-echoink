@@ -103,9 +103,11 @@ export async function runPageScenarios(api, root, { wikiOnlyIsolation = true } =
   f.service.subscribe(() => { listenerReads++; void f.service.read().then(readDone); });
   f.vaultEvents.emit("modify"); f.vaultEvents.emit("create"); f.vaultEvents.emit("rename"); await done; await tick();
   assert.equal(listenerReads, 1, "coalesced notifications and subscriber read cannot loop");
-  const realReader = f.services.readMaintenanceRecord; let release;
-  f.services.readMaintenanceRecord = id => new Promise(resolve => { release = () => realReader(id).then(resolve); });
-  const pending = f.service.readRecord(records[1].recordId); f.service.dispose(); release();
+  const realReader = f.services.readMaintenanceRecord; let release, entered;
+  const reading = new Promise(resolve => { entered = resolve; });
+  f.services.readMaintenanceRecord = id => new Promise(resolve => { release = () => realReader(id).then(resolve); entered(); });
+  const pending = f.service.readRecord(records[1].recordId);
+  await reading; f.service.dispose(); release();
   await assert.rejects(pending, /关闭/u); assert.equal(f.vaultEvents.size, 0); assert.equal(f.metadataEvents.size, 0);
   same(f.calls.writes, []); same(f.calls.removes, []); same(f.calls.renames, []); assert.equal(f.calls.model, 0); assert.equal(f.calls.usage, 0);
   console.log("PASS real mobile filesystem: four roles/overlaps/hidden files; ctime/unknown; histories/strict records; actual health/calibration/read budgets; Wiki isolation/current-vs-historical links; source unknown/absent/changed; program source revisions; graph/fallback/stale scope; zero writes/Provider; read/subscription/disposal.");

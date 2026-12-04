@@ -6,7 +6,7 @@ import { getDesktopPath } from "../platform/desktop-paths";
 
 import { pluginDataDir } from "../plugin/plugin-data-paths";
 import { contentFingerprint } from "./raw-integrity";
-import { rawDigestFingerprint } from "./raw-digest";
+import { matchesRawDigest, rawDigestFingerprints } from "./raw-digest";
 import { isMissingPathError, normalizeSlashes, writeFileAtomic } from "./utils";
 
 const { createHash } = getDesktopCrypto();
@@ -32,6 +32,7 @@ export interface KnowledgeBaseIndexEntry {
   mtime: number;
   ctime: number;
   fingerprint: string;
+  originalFingerprint?: string;
   title: string;
   tags: string[];
   links: string[];
@@ -113,7 +114,7 @@ export async function refreshKnowledgeBaseIndex(
         : await buildIndexEntry(file.absolutePath, file.relativePath, root, file.stat, indexedAt, options.maxSearchChars);
       previousEntries[file.relativePath] = next;
       indexedCount += 1;
-      if (!previous || previous.fingerprint !== next.fingerprint) changedPaths.push(file.relativePath);
+      if (!matchesRawDigest(previous?.fingerprint, next.fingerprint, next.originalFingerprint)) changedPaths.push(file.relativePath);
     }
   }
 
@@ -157,7 +158,7 @@ export function selectKnowledgeBaseIncrementalScope(
   const changed = full
     ? entries.map((entry) => entry.path)
     : entries
-      .filter((entry) => previous?.[entry.path] !== entry.fingerprint)
+      .filter((entry) => !matchesRawDigest(previous?.[entry.path], entry.fingerprint, entry.originalFingerprint))
       .map((entry) => entry.path);
   const deletedPaths = previous
     ? Object.keys(previous).filter((relativePath) => !refresh.index.entries[relativePath])
@@ -352,13 +353,15 @@ async function buildIndexEntry(
   }
   const content = await fsp.readFile(absolutePath);
   const text = content.toString("utf8");
+  const [fingerprint, originalFingerprint] = root === "raw" ? rawDigestFingerprints(relativePath, content) : [contentFingerprint(content)];
   return {
     path: relativePath,
     root,
     size: stat.size,
     mtime: stat.mtimeMs,
     ctime: stat.ctimeMs,
-    fingerprint: root === "raw" ? rawDigestFingerprint(relativePath, content) : contentFingerprint(content),
+    fingerprint,
+    ...(originalFingerprint ? { originalFingerprint } : {}),
     title: knowledgeTitle(relativePath, text),
     tags: knowledgeTags(text),
     links: knowledgeLinks(text),

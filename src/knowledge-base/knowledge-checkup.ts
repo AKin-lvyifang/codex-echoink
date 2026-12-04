@@ -12,7 +12,7 @@ import { treeMapSuggestedBranch } from "./maintenance-tree-map";
 import { extractMachineSourceMarkers } from "./knowledge-maintenance-protocol";
 import { createMaintenanceSectionSnapshot } from "./maintenance-section-patch";
 import { getDesktopCrypto } from "../platform/desktop-crypto";
-import { canonicalRawMarkdownForDigest, isRawMarkdownPath } from "./raw-digest-core";
+import { rawBodyFingerprints, isRawMarkdownPath } from "./raw-digest-core";
 
 export const CHECKUP_LABELS = {
   broken: "死链",
@@ -105,7 +105,7 @@ export async function scanKnowledgeCheckup(
           return new Set([
             hash(bytes),
             ...(isRawMarkdownPath(file.path)
-              ? [hash(canonicalRawMarkdownForDigest(new TextDecoder().decode(bytes)))]
+              ? rawBodyFingerprints(new TextDecoder().decode(bytes), hash).filter(revision => revision !== undefined)
               : []),
           ]);
         })(),

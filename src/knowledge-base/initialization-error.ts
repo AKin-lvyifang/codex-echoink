@@ -1,4 +1,4 @@
-import { redactEchoInkLocalSecretsV1 } from "../harness/pi-native/vault-tool-result-safety";
+import { redactEchoInkLocalSecretsV1 } from "../security/local-secrets";
 /** Keep actionable details while removing credentials from persisted/UI errors. */
 export function knowledgeErrorDetail(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);

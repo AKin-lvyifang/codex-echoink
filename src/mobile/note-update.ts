@@ -1,3 +1,4 @@
+import { assertMobileNoteEditors } from "./note-editor-revision";
 import type { TFile, App, EventRef } from "obsidian";
 import { Type } from "typebox";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
@@ -32,14 +33,6 @@ export function mobileKnowledgeSourcesHost(bindings: KnowledgeFolderBindings | n
     path: { normalize: normalized, join: (...values) => normalized(values.filter(Boolean).join("/")), dirname: value => value.includes("/") ? value.slice(0, value.lastIndexOf("/")) : "." }
   };
 }
-function assertEditors(app: App, path: string, expected: string, accepted?: string): void {
-  for (const leaf of app.workspace.getLeavesOfType("markdown")) {
-    const view = leaf.view as unknown as { file?: { path: string }; editor?: { getValue(): string }; getMode?(): string };
-    if (view.file?.path !== path || !view.editor || view.getMode?.() === "preview") continue;
-    const current = view.editor.getValue();
-    if (current !== expected && current !== accepted) fail("原文还有未保存或刚刚输入的修改，已保留；请保存后重新读取。");
-  }
-}
 const markers = (value: string): string => (value.match(/<!--\s*echoink-source[^\n]*?-->/gu) ?? []).join("\n");
 /** Existing Markdown only; final permission and byte comparisons run inside Vault.process. */
 export function mobileNoteUpdateTool(app: App, store: MobileStore, taskId: string, policy: MobileCapabilityPolicy,
@@ -61,7 +54,7 @@ export function mobileNoteUpdateTool(app: App, store: MobileStore, taskId: strin
       const file = app.vault.getAbstractFileByPath(path); if (!isFile(file)) return fail("原笔记不存在，请重新读取。");
       const before = await app.vault.read(file); guard();
       if (sha256Hex(before) !== expectedBefore) return fail("原文已变化，未覆盖；请重新读取后再决定。");
-      assertEditors(app, path, before);
+      assertMobileNoteEditors(app, path, before);
       const sourcePaths = new Set(args.sourcePaths ?? []), refs: EventRef[] = [];
       let sourceChanged = false;
       const changed = (file: { path: string }, oldPath?: string) => { if (sourcePaths.has(file.path) || oldPath && sourcePaths.has(oldPath)) sourceChanged = true; };
@@ -72,7 +65,7 @@ export function mobileNoteUpdateTool(app: App, store: MobileStore, taskId: strin
         for (const source of sources) {
           policy.assertReadPath(source.relativePath);
           if (roleAt(source.relativePath) !== "raw" || source.file.path !== source.relativePath || source.file.stat.mtime !== source.mtime || source.file.stat.size !== source.size) fail("资料来源或目录权限已变化，请重新读取。");
-          assertEditors(app, source.relativePath, source.content);
+          assertMobileNoteEditors(app, source.relativePath, source.content);
         }
       };
       const verifySources = async () => {
@@ -105,10 +98,10 @@ export function mobileNoteUpdateTool(app: App, store: MobileStore, taskId: strin
         sourceGuard();
         await store.updateSession(taskId, task => { sourceGuard(); const current = task.operations?.find(item => item.id === savedOperation.id); if (!current || current.status !== "prepared") fail("改写意图已变化。"); current!.status = "started"; current!.updatedAt = Date.now(); });
         sourceGuard();
-        if (before !== content) await app.vault.process(file, current => { sourceGuard(); if (file.path !== path || sha256Hex(current) !== expectedBefore) return fail("保存时原文已变化，原内容未覆盖。"); assertEditors(app, path, before); return content; });
+        if (before !== content) await app.vault.process(file, current => { sourceGuard(); if (file.path !== path || sha256Hex(current) !== expectedBefore) return fail("保存时原文已变化，原内容未覆盖。"); assertMobileNoteEditors(app, path, before); return content; });
         sourceGuard();
         if (file.path !== path || sha256Hex(await app.vault.read(file)) !== afterHash) fail("改写回读尚未核实，请先核对现状，不要重放。");
-        await verifySources(); sourceGuard(); assertEditors(app, path, before, content);
+        await verifySources(); sourceGuard(); assertMobileNoteEditors(app, path, before, content);
         await store.updateSession(taskId, task => { sourceGuard(); const current = task.operations?.find(item => item.id === savedOperation.id); if (!current || current.status !== "started") fail("改写回执已变化。"); current!.status = "completed"; current!.updatedAt = Date.now(); });
         for (const observed of execution.resume?.observations ?? []) if (observed.target === `note_create:${path}` || observed.target === `note_update:${path}`) observed.version = `sha256:${afterHash}`;
         const details = { path, beforeHash: expectedBefore, afterHash, changed: before !== content, readbackVerified: true, sourceEvidence: evidence };

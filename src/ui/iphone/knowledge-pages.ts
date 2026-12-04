@@ -1,3 +1,4 @@
+import { mountKnowledgeMaintenance } from "../mobile/knowledge-maintenance-view";
 import { attachNativeTooltip } from "../native-tooltip";
 import { moduleOwnerActionLabel, moduleOwnerActionPrompt } from "../../home/module-actions";
 import { NEXT, failureText, settingsErrorText } from "../../core/error-copy";
@@ -70,6 +71,7 @@ export async function openIPhoneKnowledge(ctx: IPhonePageContext): Promise<void>
     for (const [label, value] of [[t(ctx, "知识健康", "Knowledge health"), validHealth ? String(data.health!.score) : "—"], [t(ctx, "本周新增", "Added this week"), data.weekly.added === null || data.weekly.unknownCreatedAtCount > 0 ? "—" : t(ctx, `+${data.weekly.added} 篇`, `+${data.weekly.added} notes`)], [t(ctx, "本周整理", "Organized this week"), data.weekly.organized === null || data.errors.history ? "—" : t(ctx, `${data.weekly.organized} 次`, `${data.weekly.organized} times`)]]) { const stat = el(ctx.document, "div", "ip-knowledge-stat"); stat.append(el(ctx.document, "strong", "", value), el(ctx.document, "span", "", label)); stats.append(stat); } view.body.append(stats); view.region(stats, data.errors.health);
     const activity = view.section(view.body, t(ctx, "新增与整理", "Additions and organization"), "activity"); activity.querySelector(".ip-knowledge-section-head")!.append(el(ctx.document, "span", "ip-knowledge-sub", t(ctx, "近 20 周", "Past 20 weeks"))); renderActivity(view, activity, data, 140); view.region(activity, data.errors.activity); if (data.weekly.unknownCreatedAtCount) view.region(activity, t(ctx, "部分笔记创建时间无法核实。", "Some note creation dates could not be verified."));
     const directories = view.section(view.body, t(ctx, "目录", "Folders"), "directories"); view.button(directories.querySelector(".ip-knowledge-section-head")!, t(ctx, "图谱", "Graph"), () => view.run(() => port.openGraph())).classList.add("is-text"); const directoryRows = view.group(directories);
+    view.row(directoryRows, t(ctx, "整理资料", "Organize sources"), "", "", () => openMaintenance(ctx), "list-checks");
     for (const directory of data.directories) { const root = directory.roots.length === 1 ? directory.roots[0] : undefined; view.row(directoryRows, root?.path || roleLabel(ctx, directory.role), directoryState(ctx, directory), directory.count === null ? "—" : `${directory.count} ${directory.unit}`, () => openDirectory(view, directory), "folder"); } view.region(directoryRows, data.errors.directories);
     const issues = view.section(view.body, t(ctx, "可以处理", "Ready to handle"), "issues"); const issueRows = view.group(issues); let found = 0;
     for (const issue of ["isolated", "sources"] as const) { const paths = issuePaths(data, issue); if (!paths.length) continue; found++; const row = el(ctx.document, "div", "ip-knowledge-issue-row"); view.row(row, issueTitle(ctx, issue, paths.length), "", "", () => openIssue(view, issue)); view.button(row, issueAction(ctx, issue), () => handoff(view, issue, false, accept)); issueRows.append(row); }
@@ -78,6 +80,21 @@ export async function openIPhoneKnowledge(ctx: IPhonePageContext): Promise<void>
     const recent = view.section(view.body, t(ctx, "最近整理", "Recent organization"), "recent"); view.button(recent.querySelector(".ip-knowledge-section-head")!, t(ctx, "查看全部", "View all"), () => openHistory(view)); const recentRows = view.group(recent); renderHistoryRows(view, recentRows, sortedHistory(data).slice(0, 3)); view.region(recentRows, data.errors.history); if (!data.maintenanceHistory.length && !data.errors.history) view.empty(recentRows, t(ctx, "暂无整理记录", "No organization records yet"));
   };
   let pending = false; const reload = () => { if (view.busy) { pending = true; return; } pending = false; void view.read(signal => port.read(signal), accept); }; view.onIdle = () => { if (pending) reload(); }; view.cleanup(port.subscribe(reload)); view.cleanup(ctx.host.workbench.subscribe(() => { if (snapshot) render(); })); await view.push(); reload();
+}
+
+async function openMaintenance(ctx: IPhonePageContext): Promise<void> {
+  const id = "iphone-knowledge-maintenance";
+  if (ctx.shell.hasPage(id)) { await ctx.shell.backTo(id); return; }
+  const view = new KnowledgeReader(ctx, id, t(ctx, "整理资料", "Organize sources"));
+  view.cleanup(mountKnowledgeMaintenance(view.body, {
+    port: ctx.host.services.knowledgePage.maintenance,
+    english: ctx.host.settings().settingsLanguage === "en", prefix: "ip",
+    button: (parent, title, action, primary) => view.button(parent, title, action, primary),
+    choiceRow: (parent, title, folder, toggle) => view.row(parent, title, folder, "", toggle, undefined, false),
+    checkmark: () => iphoneIcon(ctx.document, "check"),
+    openNote: path => ctx.host.openNote(path)
+  }));
+  await view.push();
 }
 
 function directoryState(ctx: IPhonePageContext, directory: KnowledgePageDirectory): string {

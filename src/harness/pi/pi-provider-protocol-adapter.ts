@@ -135,7 +135,7 @@ export class PiProviderProtocolDispatcher {
       options: {
         ...streamOptions,
         ...(reasoningEffort ? { reasoningEffort } : {}),
-        onPayload: composeReasoningPayloadTransform(
+        onPayload: composeProviderPayloadTransform(
           clampedReasoning,
           onPayload
         ),
@@ -168,7 +168,7 @@ export class PiProviderProtocolDispatcher {
       state: input.autoOutputLimitState,
       options: {
         ...streamOptions,
-        onPayload: composeReasoningPayloadTransform(
+        onPayload: composeProviderPayloadTransform(
           clampedReasoning,
           onPayload
         ),
@@ -293,7 +293,7 @@ function xiaoechoModelResponseStream(
   });
 }
 
-function composeReasoningPayloadTransform(
+function composeProviderPayloadTransform(
   level: ModelThinkingLevel | undefined,
   downstream: StreamOptions["onPayload"]
 ): NonNullable<StreamOptions["onPayload"]> {
@@ -303,9 +303,19 @@ function composeReasoningPayloadTransform(
       model,
       level
     );
-    if (!downstream) return transformed;
-    return await downstream(transformed, model) ?? transformed;
+    const request = downstream ? await downstream(transformed, model) ?? transformed : transformed;
+    if (omitsOpenAIReasoningTemperature(model) && request && typeof request === "object" && "temperature" in request) {
+      const { temperature: _temperature, ...withoutTemperature } = request;
+      return withoutTemperature;
+    }
+    return request;
   };
+}
+
+function omitsOpenAIReasoningTemperature(model: Model<Api>): boolean {
+  if (model.api !== "openai-completions" && model.api !== "openai-responses") return false;
+  const id = model.id.slice(model.id.lastIndexOf("/") + 1);
+  return /(?:^|:)(?:gpt-(?:[5-9]|[1-9]\d+)|o[134])(?=$|[.:_-])/iu.test(id);
 }
 
 export class PiProviderProtocolTransport

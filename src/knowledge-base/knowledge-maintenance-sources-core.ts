@@ -1,4 +1,6 @@
 /** Shared source authoring/validation; all filesystem policy is supplied by its host. */
+import { matchesRawDigest } from "./raw-digest-core";
+
 export interface KnowledgeMaintenanceSourcesHost {
   normalizePath(value: string): string;
   rolePath(value: string): string;
@@ -9,6 +11,7 @@ const REVISION = /^sha256:[a-f0-9]{64}$/u;
 export interface KnowledgeMaintenanceRawBinding {
   readonly relativePath: string;
   readonly contentSha256: string;
+  readonly originalContentSha256?: string;
 }
 
 export interface KnowledgeMaintenanceSourceEvidence {
@@ -65,7 +68,7 @@ export function validateKnowledgeMaintenanceCandidateSources(input: Readonly<{
   const targetPath = host.normalizePath(input.targetPath);
   const allowed = new Map(input.selectedSources.map((source) => [
     normalizeRawPath(source.relativePath, host),
-    normalizeDigest(source.contentSha256)
+    { contentSha256: normalizeDigest(source.contentSha256), originalContentSha256: source.originalContentSha256 === undefined ? undefined : normalizeDigest(source.originalContentSha256) }
   ]));
   const baseline = baselineSources(input.baselineContent, targetPath, host);
   const links = readableSourceLinks(input.content, targetPath, host, new Set([...allowed.keys(), ...baseline.links]));
@@ -92,7 +95,7 @@ export function validateKnowledgeMaintenanceCandidateSources(input: Readonly<{
     if (!revision) {
       throw new Error("knowledge_candidate_source_outside_snapshot");
     }
-    if (revision !== `sha256:${expectedDigest}`) {
+    if (!matchesRawDigest(revision.slice("sha256:".length), expectedDigest.contentSha256, expectedDigest.originalContentSha256)) {
       throw new Error("knowledge_candidate_source_revision_mismatch");
     }
     evidence.push(Object.freeze({ relativePath, revision }));

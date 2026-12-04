@@ -7,6 +7,7 @@ import type { CloudSyncController } from "../sync/cloud/controller";
 import { MOBILE_DEVICE_SETTING_KEYS, deviceSettingsSnapshot, mergeExternalSettings, overlayDeviceSettings, readDeviceSettings, writeDeviceSettings } from "../sync/device-settings";
 import type { AgentEditorCreationOptions } from "../ui/codex-view/agent-editor-contract";
 import { settingsReportNoticeContent } from "../run-reports/notice";
+import { ownedEl, ownedFragment } from "../ui/owned-dom";
 import { openMobileRunReport } from "../run-reports/mobile-ui";
 import { RunReportLogin } from "../run-reports/login";
 import { runErrors } from "../run-reports/recent-errors";
@@ -43,6 +44,12 @@ import { IPadWorkbench } from "../ui/ipad/workbench";
 import { IPadAgentPane } from "../ui/ipad/agent-pane";
 import type { IPadAgentRoute, IPadWorkbenchHost } from "../ui/ipad/workbench-contract";
 import type { AgentModuleId } from "../agents/types";
+import { XiaoechoCatalogService } from "../plugin/xiaoecho-catalog-service";
+import { repairXiaoechoModelSelection, subscribeXiaoechoCatalogChanges } from "../membership/xiaoecho-catalog-state";
+import { XIAOECHO_API_BASE_URL } from "../settings/provider-presets";
+import { ensureMobileXiaoecho, mobileXiaoechoModelConfig } from "./settings";
+import { createMobileXiaoechoRequest, mobileXiaoechoLoginError } from "./xiaoecho-request";
+import { xiaoechoFailureText } from "../membership/xiaoecho-catalog";
 import { webviewFetch, type MobileRequest, type MobileStreamFetch } from "./transport";
 import { DecisionClient, setDecisionClient } from "../membership/decision-client";
 import { createDecisionFetch, membershipApiUrl } from "../membership/transport";
@@ -76,6 +83,8 @@ export default class EchoInkMobilePlugin extends Plugin {
   ipadNavigation?: IPadShellWorkspace;
   workbench?: MobileWorkbenchService;
   modelRequest?: MobileRequest;
+  private xiaoechoCatalog?: XiaoechoCatalogService;
+  get capabilityRequest(): MobileRequest | undefined { return this.modelRequest; }
   /** Streaming transport; absent where the WebView has no fetch. */
   modelFetch?: MobileStreamFetch;
   private settingsWrites: Promise<void> = Promise.resolve();
@@ -126,8 +135,10 @@ export default class EchoInkMobilePlugin extends Plugin {
       this.store = new MobileStore(this.app.vault.adapter, mobileDirectory, instanceId, taskStorageIssue);
       await this.initializeTaskData(() => this.store.load());
       this.usage = new MobileUsageStore(this.app.vault.adapter, mobileDirectory, instanceId);
-      this.runtime = new MobileRuntime(this.app, this.store, () => this.settings, requestUrl,
-        (id, turn, preparation) => this.services.context(id, turn, preparation), () => this.saveSettings(), () => this.accountService);
+      this.modelRequest = createMobileXiaoechoRequest(this.modelRequest ?? requestUrl, () => this.accountService,
+        () => this.settings.settingsLanguage, kind => this.showXiaoechoNotice(kind));
+      this.runtime = new MobileRuntime(this.app, this.store, () => this.settings, this.modelRequest,
+        (id, turn, preparation) => this.services.context(id, turn, preparation), () => this.saveSettings(), () => this.accountService, () => this.accountService?.checkInSession());
       this.modelFetch ??= webviewFetch(); this.runtime.setStreamFetch(this.modelFetch);
       this.navigation = new MobileWorkspace(this.app.workspace, Platform.isTablet);
       this.services = new MobileServices(this, `${this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`}/mobile`);
@@ -141,6 +152,7 @@ export default class EchoInkMobilePlugin extends Plugin {
       this.register(this.accountService.onSignInReturned(() => this.reportLogin.returned()));
       this.accountService.setStatisticsSource({ read: () => this.usage.readStatistics(), subscribe: listener => this.usage.subscribe(listener) });
       this.startDecisionClient();
+      this.startXiaoechoCatalog();
       await this.initializeTaskData(() => this.startTaskServices());
       this.registerTaskLifecycle();
       const noteSync = (file: { path: string }, kind: "create" | "modify" | "delete" | "rename", oldPath?: string) => { this.company?.overview?.noteVaultChange(file.path); this.company?.requests?.noteVaultChange(file.path); this.cloudSync?.noteVaultChange(file.path, kind, oldPath); };
@@ -154,7 +166,7 @@ export default class EchoInkMobilePlugin extends Plugin {
         if (this.settings.lifestyle.finance.enabled || this.services.lifestyle.store.snapshot().financeEntries.length)
           void this.services.lifestyle.finance.initialize().catch(error => this.failureNotice(error, "财务账本未能初始化，原有数据未受影响。请重新打开“财务”后重试。", "The finance ledger could not be initialized; your data is unaffected. Reopen Finance and try again."));
       });
-      this.registerDomEvent(window, "focus", () => { void this.accountService.refresh(); this.cloudSync?.wake(); });
+      this.registerDomEvent(window, "focus", () => { void this.accountService.refresh(); this.refreshXiaoechoCatalog(); this.cloudSync?.wake(); });
       this.registerInterval(window.setInterval(() => { void this.accountService.refresh(); this.archiveMobileTasks(); }, 300000));
       registerGalleryFeature(this);
       this.registerWorkspaceViews();
@@ -454,6 +466,88 @@ export default class EchoInkMobilePlugin extends Plugin {
       this.refreshSettingsSurfaces();
     } catch (error) { console.error("EchoInk external settings change could not be applied", error); }
   }
+  private startXiaoechoCatalog(): void {
+    const readSettings = () => this.settings;
+    const token = () => this.accountService.apiToken();
+    const service = new XiaoechoCatalogService({
+      get settings() { return readSettings(); }, token,
+      persist: () => this.saveSettings(),
+      notifyModelRetired: () => new Notice(this.settings.settingsLanguage === "en"
+        ? "The model was retired. Switched to auto." : "所选模型已下架，已切换到 auto。")
+    }, async (url, init) => {
+      if (url !== `${XIAOECHO_API_BASE_URL}/models` || init.signal?.aborted) throw new Error("Invalid xiaoecho catalog request");
+      const response = await requestUrl({ url, method: "GET", headers: { ...init.headers as Record<string, string> }, throw: false });
+      if (init.signal?.aborted || (init.headers as Record<string, string>).authorization !== `Bearer ${token()}`) throw new Error("Xiaoecho session changed");
+      if (response.status === 401) void this.accountService.refresh(true).catch(() => undefined);
+      return { status: response.status, json: async () => response.json as unknown };
+    }, mobileXiaoechoModelConfig);
+    this.xiaoechoCatalog = service;
+    this.register(() => { service.dispose(); this.xiaoechoCatalog = undefined; });
+    this.register(subscribeXiaoechoCatalogChanges(() => this.repairMobileXiaoechoDrafts()));
+    let previous: number | null | undefined;
+    const changed = () => {
+      // AccountService publishes its generation after verifying the saved or new identity.
+      const current = this.accountService.read().identity ? this.accountService.checkInSession() : null;
+      if (current === previous) return;
+      previous = current;
+      if (current === null) return;
+      const added = ensureMobileXiaoecho(this.settings);
+      if (added) void this.saveSettings().catch(() => undefined);
+      this.repairMobileXiaoechoDrafts();
+      this.refreshXiaoechoCatalog(true);
+    };
+    this.register(this.accountService.subscribe(changed));
+    changed();
+  }
+
+  private refreshXiaoechoCatalog(force = false): void {
+    void this.xiaoechoCatalog?.refresh(force).catch(() => undefined);
+  }
+
+  private repairMobileXiaoechoDrafts(): void {
+    const settings = this.settings;
+    const repair = (draft: { selectedModel?: string; selectedProviderSettingsId?: string }) => {
+      if (draft.selectedModel === undefined) return;
+      const resolved = repairXiaoechoModelSelection(settings, { providerSettingsId: draft.selectedProviderSettingsId, modelId: draft.selectedModel });
+      if (resolved.modelId === draft.selectedModel) return;
+      draft.selectedModel = resolved.modelId;
+      draft.selectedProviderSettingsId = resolved.providerSettingsId;
+    };
+    const diary = settings.englishDiary;
+    if (diary.providerSettingsId && diary.modelId) {
+      const choice = { selectedProviderSettingsId: diary.providerSettingsId, selectedModel: diary.modelId };
+      repair(choice);
+      if (choice.selectedModel !== diary.modelId) {
+        diary.modelId = choice.selectedModel;
+        // Consent stays bound to the original model; the user can approve auto on the diary page.
+        void this.saveSettings().catch(() => undefined);
+      }
+    }
+    if (this.store.unavailableReason || this.store.taskFileChanged) return;
+    void this.store.update(state => {
+      for (const draft of Object.values(state.newTaskDrafts ?? {})) repair(draft);
+      for (const task of state.sessions) if (task.draftContext) repair(task.draftContext);
+    }, { skipUnchanged: true }).then(() => this.runtime.onChange()).catch(() => undefined);
+  }
+
+  private showXiaoechoNotice(kind: "login" | "points" | "temporary-fallback"): void {
+    if (this.unloaded) return;
+    const language = this.settings.settingsLanguage;
+    const english = language === "en";
+    if (kind === "temporary-fallback") {
+      new Notice(english ? "The selected route was busy. Auto answered this time." : "所选线路暂不可用，本次由 auto 回答。");
+      return;
+    }
+    const doc = this.app.workspace.containerEl?.ownerDocument ?? document;
+    const content = ownedFragment(doc), message = ownedEl(doc, "p"), button = ownedEl(doc, "button");
+    message.textContent = kind === "login" ? mobileXiaoechoLoginError(language).message : xiaoechoFailureText("POINTS_INSUFFICIENT", language);
+    button.type = "button";
+    button.textContent = kind === "login" ? english ? "Sign in" : "去登录" : english ? "Account & membership" : "账号与会员";
+    content.append(message, button);
+    const notice = new Notice(content, 12000);
+    button.onclick = () => { notice.hide(); void this.showPage("account").catch(() => undefined); };
+  }
+
   private startDecisionClient(): void {
     if (!membershipApiUrl) return;
     const token = () => this.accountService?.apiToken() ?? null;

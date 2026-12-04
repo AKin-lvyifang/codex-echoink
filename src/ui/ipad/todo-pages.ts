@@ -6,6 +6,7 @@ import { newMobileTodoPlannerState, renderMobileTodoPlanner } from "../mobile/to
 import type { MobileShellPage } from "../mobile/shell-types";
 import type { IPadPageContext } from "./workbench-contract";
 import { ipadIcon } from "./workbench-elements";
+import { configureTodoTitleEditor } from "../components/todo-title-editor";
 import { createModuleForm, el, moduleButton, moduleEmpty, moduleView, moduleSettingsGroup, moduleNavigationRow, moduleField, moduleText as t } from "./module-elements";
 
 export function createTodoPage(ctx: IPadPageContext): MobileShellPage {
@@ -29,11 +30,12 @@ export function createTodoPage(ctx: IPadPageContext): MobileShellPage {
 function createTodoForm(ctx: IPadPageContext, snapshot: MobileTodoSnapshot, record: ParsedTodoRecord | null): MobileShellPage {
   const api = ctx.host.services.modules.todos, project = resolveTodoProject(record?.project, snapshot.projects), projectValue = project.status === "resolved" ? project.project!.value : record?.project ?? "";
   const page = createModuleForm(ctx, `ipad-todo-form-${record?.id || "new"}`, t(ctx, record ? "编辑待办" : "新增待办", record ? "Edit to-do" : "Add to-do"), [
-    { key: "title", label: t(ctx, "事项", "To-do"), value: record?.title ?? "" }, { key: "people", label: t(ctx, "相关人员", "People"), value: record?.people ?? "" },
+    { key: "title", label: t(ctx, "事项", "To-do"), value: record?.title ?? "", multiline: true }, { key: "people", label: t(ctx, "相关人员", "People"), value: record?.people ?? "" },
     { key: "project", label: t(ctx, "项目", "Project"), value: projectValue, options: [["", t(ctx, "不属于项目", "No project")], ...snapshot.projects.map(item => [item.value, item.label] as const), ...(projectValue && project.status !== "resolved" ? [[projectValue, `${projectValue} · ${project.label}`] as const] : [])] },
     { key: "categoryName", label: t(ctx, "分类", "Category"), value: record?.categoryName ?? "", options: [["", t(ctx, "无分类", "No category")], ...snapshot.categories.map(item => [item.name, item.name] as const), ...(record?.categoryName && !snapshot.categories.some(item => item.name === record.categoryName) ? [[record.categoryName, record.categoryName] as const] : [])] },
     { key: "dueDate", label: t(ctx, "截止日期", "Due date"), value: record?.dueDate ?? "", type: "date" }, { key: "dueTime", label: t(ctx, "截止时间", "Due time"), value: record?.dueTime ?? "", type: "time" }
   ], async values => { if (!values.title.trim()) throw new Error(t(ctx, "请填写事项。", "Enter a to-do.")); if (record) await api.update(record, values, snapshot.contentVersion, snapshot.sourcePath); else await api.add({ ...values, title: values.title }, snapshot.contentVersion, snapshot.sourcePath); }, record ? { remove: { message: t(ctx, "删除这条待办？完成历史会保留。", "Delete this to-do? Completion history is retained."), action: () => api.remove(record, snapshot.contentVersion, snapshot.sourcePath) } } : {});
+  configureTodoTitleEditor(page.content.querySelector<HTMLTextAreaElement>("textarea")!);
   const dueDate = page.content.querySelector<HTMLInputElement>('input[type="date"]')!, dueTime = page.content.querySelector<HTMLInputElement>('input[type="time"]')!;
   dueTime.step = "60";
   dueTime.parentElement!.append(el(ctx.document, "span", "pd-module-secondary", t(ctx, "截止时间会保存，此设备不会发送系统提醒。", "The due time is saved. This device does not send system reminders.")));

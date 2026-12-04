@@ -8,7 +8,7 @@ import { isP1Open, hasP1PartialSettlement, SOURCE_FRONTMATTER_UNSAFE, type Knowl
 import { patchMaintenanceSourceFrontmatter, SourceFrontmatterUnsafeError } from "../knowledge-base/maintenance-source-frontmatter";
 import { createKnowledgeMaintenanceResultEnvelope } from "../knowledge-base/knowledge-maintenance-result";
 import { maintenanceReceiptForRecord, projectMaintenanceActivity } from "../knowledge-base/maintenance-activity";
-import { rawDigestFingerprint } from "../knowledge-base/raw-digest";
+import { rawDigestFingerprint, rawDigestFingerprints } from "../knowledge-base/raw-digest";
 import { emptyKnowledgeFolderBindings, registerKnowledgeFolderBindings, registerKnowledgePrivateRoot } from "../knowledge-base/root-paths";
 import { FilePhase3MaintenanceStateStore, privateMaintenanceSourceScope, readPrivateMaintenanceRecords, readOpenMaintenanceSelection, assertMaintenanceRetrySelection } from "../plugin/pi-knowledge-maintenance-production";
 import type { PiKnowledgeMaintenanceToolInput } from "../harness/pi-native/contracts";
@@ -177,6 +177,8 @@ async function oldCheckpoint(vault: string) {
   let fault: string | undefined;
   const controller = new AbortController();
   const host: MaintenanceP1Host = { vaultRootPath: vault, records: async () => [structuredClone(saved)], processedSources: async () => [],
+    sourceFingerprints: (path, content) => rawDigestFingerprints(path, Buffer.from(content)),
+    sourceMarkers: () => new Map(), sameUnit: (left, right) => JSON.stringify(left) === JSON.stringify(right),
     save: async record => { if (fault === "save") throw new Error("Synthetic state save failure"); await store.saveP1Record(record); saved = structuredClone(record); },
     read, recoverBeforeRebase: async () => {}, committedPageReceipt: async () => null, sourcePath: file => file, targetPath: async file => file,
     candidates: async () => [], planMaps: async () => [], now: () => 1, date: () => "2026-11-01",

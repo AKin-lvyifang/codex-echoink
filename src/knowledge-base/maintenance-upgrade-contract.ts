@@ -11,6 +11,7 @@ export interface MaintenanceUpgradeFile {
   revision: string;
   /** Historical body-only digest; never used to decide that a completed source is unread. */
   fingerprint?: string;
+  originalFingerprint?: string;
 }
 export interface MaintenanceUpgradeRootAddition {
   role: "raw" | "inbox" | "wiki" | "outputs";

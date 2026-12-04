@@ -8,7 +8,7 @@ import type CodexForObsidianPlugin from "../main";
 import type { KnowledgeFolderBindings } from "../knowledge-base/folder-bindings";
 import { emptyKnowledgeFolderBindings } from "../knowledge-base/folder-bindings";
 import { knowledgePrivateRoot, knowledgeRootRole } from "../knowledge-base/root-paths";
-import { isKnowledgeMaintenanceSourcePath, rawDigestFingerprint, readRawDigestRegistry } from "../knowledge-base/raw-digest";
+import { isKnowledgeMaintenanceSourcePath, rawDigestFingerprints, readRawDigestRegistry } from "../knowledge-base/raw-digest";
 import { latestMaintenanceSourceStates, type KnowledgeMaintenanceRecord } from "../knowledge-base/maintenance-record";
 import { createKnowledgeMaintenanceResultEnvelope } from "../knowledge-base/knowledge-maintenance-result";
 import { cancelledUpgradeSummary, newMaintenanceProgress, projectMaintenanceActivity } from "../knowledge-base/maintenance-activity";
@@ -341,7 +341,8 @@ export class KnowledgeUpgradeService {
         else if (entry.isFile() && /\.(?:md|markdown)$/iu.test(entry.name) && (role === "wiki" || isKnowledgeMaintenanceSourcePath(target))) {
           const bytes = await fs.readFile(this.absolute(target));
           const content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-          files.set(target, { path: target, role, content, revision: version(content), ...(role !== "wiki" ? { fingerprint: rawDigestFingerprint(target, bytes) } : {}) });
+          const fingerprints = role === "wiki" ? undefined : rawDigestFingerprints(target, bytes);
+          files.set(target, { path: target, role, content, revision: version(content), ...(fingerprints ? { fingerprint: fingerprints[0], originalFingerprint: fingerprints[1] } : {}) });
         }
       }
     };

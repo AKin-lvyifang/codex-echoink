@@ -13,6 +13,8 @@ const build = await esbuild.build({
     export {PiProviderProtocolDispatcher,PiProviderProtocolTransport,classifyPiProviderConnectionFailure} from "./src/harness/pi/pi-provider-protocol-adapter";
     export {sanitizeProviderFailureDetail,providerFailureDetailText} from "./src/harness/pi/provider-failure";`, resolveDir: root, loader: "ts" },
   bundle: true, write: false, platform: "node", target: "node20", format: "cjs",
+  // Keep Pi's thinking-level table initialized before the lazy SDK sends its first request.
+  ignoreAnnotations: true,
   external: ["electron", "obsidian"], plugins: [piDesktopProviderTransportPlugin, {
     name: "network-fixture-without-session-cli",
     setup(build) {
@@ -82,15 +84,84 @@ function write(response, list) { for(const e of list) response.emit("data",sse(e
 function finish(response, list) { write(response,list);response.emit("end");response.emit("close"); }
 const user={role:"user",content:"fixture",timestamp:1};
 const tool={name:"fixture_read",description:"Read fixture",parameters:{type:"object",properties:{value:{type:"number"}}}};
-async function start(api,{signal,timeoutMs=1000,messages=[user],method="streamSimple"}={}) {
+async function start(api, {
+  signal, timeoutMs = 1000, messages = [user], method = "streamSimple",
+  modelOverrides, reasoning, tools = [tool]
+} = {}) {
   const count=requests.length;
-  const model={api,provider:api==="anthropic-messages"?"anthropic":"openai",id:"fixture",name:"Fixture",baseUrl:"https://fixture.invalid/v1",reasoning:false,input:["text"],cost:{input:0,output:0,cacheRead:0,cacheWrite:0},contextWindow:32000,maxTokens:2048};
-  const ctx={messages,tools:[tool]};
+  const model = {
+    api, provider: api === "anthropic-messages" ? "anthropic" : "openai",
+    id: "fixture", name: "Fixture", baseUrl: "https://fixture.invalid/v1",
+    reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 32000, maxTokens: 2048, ...modelOverrides
+  };
+  const ctx = { messages, tools };
   const dispatcher=new PiProviderProtocolDispatcher();
-  const stream=method==="stream"?dispatcher.stream({model,context:ctx,apiKey:key,options:{signal,timeoutMs,maxRetries:0,maxTokens:64}}):await new PiProviderProtocolTransport({authorityId:"fixture",storeSetId:"fixture",resolveAuthToken:()=>key,dispatcher}).stream({runId:"r",turnId:"t",conversationId:"c",correlationId:"x",model,context:ctx,provider:{providerId:model.provider,baseUrl:model.baseUrl,apiProtocol:api,modelRef:model.id,authMode:"api-key"},options:{signal,timeoutMs,maxRetries:0,cacheRetention:"none",temperature:0}});
+  const options = {
+    signal, timeoutMs, maxRetries: 0, cacheRetention: "none", temperature: 0,
+    ...(reasoning === undefined ? {} : { reasoning })
+  };
+  const stream = method === "stream"
+    ? dispatcher.stream({ model, context: ctx, apiKey: key, options: { ...options, maxTokens: 64 } })
+    : await new PiProviderProtocolTransport({
+      authorityId: "fixture", storeSetId: "fixture", resolveAuthToken: () => key, dispatcher
+    }).stream({
+      runId: "r", turnId: "t", conversationId: "c", correlationId: "x", model, context: ctx,
+      provider: { providerId: model.provider, baseUrl: model.baseUrl, apiProtocol: api, modelRef: model.id, authMode: "api-key" },
+      options
+    });
   const received=[]; const collecting=(async()=>{for await(const e of stream)received.push(e);})();
   await until(()=>{const error=received.find(e=>e.type==="error");if(error)throw Error(JSON.stringify(error));return requests.length>count;});
   return {stream,received,collecting,request:requests.at(-1)};
+}
+for (const api of ["openai-completions", "openai-responses"]) {
+  await test(`${api}: custom Luna omits temperature with reasoning on, off, or unset`, async () => {
+    const modelOverrides = {
+      id: "gpt-5.6-luna", provider: "echoink-custom", reasoning: true,
+      ...(api === "openai-completions" ? { compat: { supportsReasoningEffort: true } } : {})
+    };
+    for (const method of ["stream", "streamSimple"]) {
+      for (const reasoning of ["low", "off", undefined]) {
+        const tools = method === "streamSimple" ? [tool] : [];
+        const { request, stream } = await start(api, { method, modelOverrides, reasoning, tools });
+        const body = request.body;
+        finish(request.respond(), events(api));
+        assert.equal(Object.hasOwn(body, "temperature"), false, `${method}, reasoning=${reasoning}`);
+        if (reasoning === "low") {
+          assert.equal(body.reasoning?.effort ?? body.reasoning_effort, "low");
+        }
+        if (tools.length) {
+          const definition = body.tools[0].function ?? body.tools[0];
+          assert.equal(definition.name, tool.name);
+          assert.deepEqual(definition.parameters, tool.parameters);
+        }
+        assert.equal((await bounded(stream.result())).stopReason, "stop");
+      }
+    }
+  });
+  await test(`${api}: temperature follows the model family, including prefixed IDs`, async () => {
+    const cases = [
+      ["router/OpenAI/GPT-6-mini", undefined],
+      ["openai:GPT-10", undefined],
+      ["openai/O1-preview", undefined],
+      ["o3", undefined],
+      ["o4-mini", undefined],
+      ["gpt-4.1", 0],
+      ["o10", 0],
+      ["gpt-5/gateway/deepseek-reasoner", 0],
+      ["qwen/qwen3.8-max", 0]
+    ];
+    for (const [id, temperature] of cases) {
+      const { request, stream } = await start(api, {
+        modelOverrides: { id, provider: "echoink-custom", reasoning: temperature === 0 }
+      });
+      const body = request.body;
+      finish(request.respond(), events(api));
+      assert.equal(body.model, id);
+      assert.equal(body.temperature, temperature, id);
+      assert.equal((await bounded(stream.result())).stopReason, "stop");
+    }
+  });
 }
 for(const api of ["openai-completions","openai-responses","anthropic-messages"]) {
   await test(`${api}: settings and chat use native bytes, text appears before HTTP end`,async()=>{

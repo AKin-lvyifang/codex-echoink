@@ -1,7 +1,7 @@
 import { runWorkbenchNoticeTests } from "./workbench-notices";
 import { installObsidianDom } from "./obsidian-dom";
 import * as assert from "node:assert/strict";
-import { App, Platform, openTestModals } from "obsidian";
+import { App, Modal, Platform, openTestModals } from "obsidian";
 import { mountAccountMembership, appendAccountComingSoon } from "../settings/account-membership";
 import { createUnavailableAccountAdapter, type AccountMembershipViewModel } from "../settings/account-membership-model";
 import { normalizeSettingsData, DEFAULT_SETTINGS } from "../settings/settings";
@@ -141,6 +141,33 @@ export async function runAccountMembershipTests(win: Window & typeof globalThis)
   await cloudSyncPresentationTests(win);
   const adapter = createUnavailableAccountAdapter();
   const vm = adapter.read();
+  const frame = win.document.createElement("iframe"); win.document.body.append(frame);
+  const sidebar = frame.contentWindow!;
+  installObsidianDom(sidebar);
+  const legacyRoot = win.document.createElement("div"); legacyRoot.className = "echoink-mobile";
+  win.document.body.append(legacyRoot);
+  const legacy = mountAccountMembership(legacyRoot, { app: new App(), viewModel: vm, language: "zh-CN", openProviders() {} });
+  const openModal = Modal.prototype.open;
+  Modal.prototype.open = function () { sidebar.document.adoptNode(this.containerEl); openModal.call(this); };
+  try {
+    const opener = legacyRoot.querySelector<HTMLButtonElement>(".account-login-action")!;
+    opener.focus(); opener.click();
+    const modal = openTestModals.at(-1)!;
+    assert.ok(sidebar.document.body.contains(modal.containerEl), "legacy account keeps the host-selected parent");
+    assert.ok(modal.contentEl.contains(sidebar.document.activeElement), "focus enters the account form");
+    win.document.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+    assert.equal(modal.containerEl.isConnected, true, "Escape in the source document leaves the modal open");
+    const escape = () => new sidebar.KeyboardEvent("keydown", { key: "Escape", cancelable: true });
+    assert.equal(sidebar.document.dispatchEvent(escape()), false, "Escape closes the modal from its own document");
+    assert.equal(modal.containerEl.isConnected, false);
+    assert.equal(win.document.activeElement, opener);
+    assert.equal(sidebar.document.dispatchEvent(escape()), true, "close removes the sidebar's Escape listener");
+    console.log("OK legacy mobile account modal keeps host document, cleans up Escape and restores focus");
+  } finally {
+    legacy.dispose();
+    Modal.prototype.open = openModal;
+    legacyRoot.remove(); frame.remove();
+  }
   assert.equal(vm.identity, null);
   assert.equal(vm.serviceAvailable, false);
   assert.equal(vm.statistics.totalTokens, null);

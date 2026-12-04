@@ -34,6 +34,9 @@ export function installObsidianDom(value: unknown): void {
     createFragment: (callback?: (fragment: DocumentFragment) => void) => { const fragment = win.document.createDocumentFragment(); callback?.(fragment); return fragment; }
   });
   // DOMParser documents have no defaultView, but still belong to this realm.
+  Object.defineProperty(win.Node.prototype, "doc", { configurable: true, get(this: Node) {
+    return this.nodeType === 9 ? this : this.ownerDocument;
+  } });
   Object.defineProperty(win.Node.prototype, "win", { configurable: true, get(this: Node) {
     const document = this.nodeType === 9 ? this as Document : this.ownerDocument;
     return document?.defaultView ?? win;

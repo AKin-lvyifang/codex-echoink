@@ -58,7 +58,7 @@ import { isFinanceTool } from "../harness/pi-native/finance-tool-policy";
 import { getKnowledgeFolderBindings, knowledgePathRole } from "../knowledge-base/root-paths";
 import { knowledgeMayCreateCategoryDirectory, knowledgeMayOrganizeMove, knowledgeOrganizationBinding } from "../knowledge-base/folder-organization";
 import { knowledgeFolderConflicts, knowledgeOrganizationSettings } from "../knowledge-base/folder-bindings";
-import { canonicalRawMarkdownForDigest } from "../knowledge-base/raw-digest";
+import { rawMarkdownBody } from "../knowledge-base/raw-digest";
 import { normalizeVaultRelativePath } from "../harness/pi-native/vault-target-resolver";
 import type { PiWorkspaceAccess } from "../harness/pi-native/pi-workspace-access";
 
@@ -511,7 +511,7 @@ async function assertProductionFolderPolicy(
       const resolver = new VaultTargetResolver(adapter);
       const target = await resolver.resolve({ vaultId: adapter.vaultId, relativePath, mustExist: true, expectedKind: "file" });
       const before = await requireSnapshot(adapter, target);
-      if (canonicalRawMarkdownForDigest(before.content) !== canonicalRawMarkdownForDigest(requireString(args.content))) {
+      if (rawMarkdownBody(before.content) !== rawMarkdownBody(requireString(args.content))) {
         throw new PiVaultToolAuthorizationError("tool_policy_blocked");
       }
     }

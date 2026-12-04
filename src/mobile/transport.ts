@@ -8,6 +8,7 @@ import { anthropicCacheRoute, applyPromptCacheBoundary, providerCacheKey, stable
 import { withXiaoechoTurn, type XiaoechoTurn } from "../membership/xiaoecho-turn";
 import { withOpenCodeRequestHeaders } from "../harness/pi/opencode-go-headers";
 import { providerFailureText, providerPlanFailureCode } from "../harness/pi/provider-failure";
+import { isMobileXiaoecho, validateMobileProvider } from "./settings";
 import { apiProviderRequestUrl } from "../settings/provider-presets";
 import { applyEchoInkProviderReasoningWirePolicy, resolveEchoInkProviderReasoningWirePolicy, withEchoInkProviderReasoningWirePolicy } from "../harness/pi/provider-reasoning-wire-policy";
 import { observeUsageStream, type ObserveUsageOptions, type UsageSource } from "../harness/usage/usage-stream";
@@ -19,9 +20,17 @@ import { providerStatusCopy } from "../core/error-copy/codes/settings";
 const ANSWER_FAILED = CAUSE.providerNotRespondingMobile[0];
 const TRANSFER_INTERRUPTED = `回答传输中断。${NEXT.retry[0]}`;
 
-export type MobileRequest = (request: RequestUrlParam) => Promise<{ status: number; json: unknown }>;
+export interface MobileModelRequestContext {
+  readonly xiaoechoModel: string;
+  readonly signal?: AbortSignal;
+  readonly readStream?: (request: RequestUrlParam, signal: AbortSignal, assertCurrent: () => void) => Promise<MobileModelResponse>;
+}
+type MobileModelResponse = {
+  status: number; json: unknown; headers?: Readonly<Record<string, string>>;
+};
+export type MobileRequest = (request: RequestUrlParam, context?: MobileModelRequestContext) => Promise<MobileModelResponse>;
 /** WebView fetch subset: requestUrl buffers the whole body, so streaming needs fetch. */
-export type MobileStreamFetch = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal }) => Promise<MobileStreamResponse>;
+export type MobileStreamFetch = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal; credentials?: "omit"; redirect?: "error" }) => Promise<MobileStreamResponse>;
 export interface MobileStreamResponse {
   readonly status: number;
   readonly headers: { get(name: string): string | null };
@@ -179,9 +188,9 @@ export function buildMobileRequest(provider: ApiProviderConfig, model: Model<Api
     || model.provider === "xiaoecho" && /^gpt-/u.test(model.id))) body.prompt_cache_key = providerCacheKey(turn.conversationId);
   const prepared = applyPromptCacheBoundary(body, useCache && anthropicCacheRoute(model.provider, model.id, model.api));
   const url = new URL(apiProviderRequestUrl(provider.baseUrl, provider.apiProtocol));
-  for (const [key, value] of Object.entries(provider.queryParams ?? {})) url.searchParams.set(key, value);
+  if (!isMobileXiaoecho(provider)) for (const [key, value] of Object.entries(provider.queryParams ?? {})) url.searchParams.set(key, value);
   const headers = withOpenCodeRequestHeaders(model, {
-    headers: provider.apiKey.trim() ? { Authorization: `Bearer ${provider.apiKey.trim()}` } : {},
+    headers: !isMobileXiaoecho(provider) && provider.apiKey.trim() ? { Authorization: `Bearer ${provider.apiKey.trim()}` } : {},
     ...(turn?.conversationId ? { sessionId: providerCacheKey(turn.conversationId) } : {})
   }).headers as Record<string, string>;
   return { url: url.toString(), method: "POST", contentType: "application/json", headers, body: JSON.stringify(withXiaoechoTurn(prepared, model.provider, turn)), throw: false };
@@ -197,6 +206,8 @@ function abortable<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
 }
 /** With streamFetch the answer streams; the stored message keeps the buffered shape either way. */
 export function mobileStream(provider: ApiProviderConfig, request: MobileRequest, observer?: MobileUsageObserver, source: UsageSource = "conversation", streamFetch?: MobileStreamFetch, currentTurn?: () => XiaoechoTurn): StreamFn {
+  const xiaoecho = isMobileXiaoecho(provider);
+  const answerFailed = xiaoecho ? CAUSE.providerUnavailable[0] : ANSWER_FAILED;
   return (model, context, options) => {
     const stream = createAssistantMessageEventStream();
     let outputTokens = 0;
@@ -207,14 +218,20 @@ export function mobileStream(provider: ApiProviderConfig, request: MobileRequest
       try {
         if (options?.signal?.aborted) throw new Error("已停止");
         stream.push({ type: "start", partial: live?.partial ?? message });
+        if (xiaoecho) validateMobileProvider(provider);
         const turn = currentTurn?.();
+        const responses = provider.apiProtocol === "openai-responses";
         const built = buildMobileRequest(provider, model, context, options?.reasoning, !!live, turn);
-        const response = await abortable(live && streamFetch
-          ? streamedResponse(streamFetch, built, provider.apiProtocol === "openai-responses", live, options?.signal)
-          : request(built), options?.signal);
+        const readStream = live && streamFetch
+          ? (authorized: RequestUrlParam, signal?: AbortSignal, assertCurrent?: () => void) => streamedResponse(streamFetch, authorized, responses, live, signal, assertCurrent)
+          : undefined;
+        const pending = xiaoecho
+          ? request(built, { xiaoechoModel: model.id, signal: options?.signal, readStream })
+          : readStream ? readStream(built, options?.signal) : request(built);
+        const response = await abortable(pending, options?.signal);
+        live?.close();
         if (options?.signal?.aborted) throw new Error("已停止");
         const data = record(response.json);
-        const responses = provider.apiProtocol === "openai-responses";
         if (observer) outputTokens = await returnedOutputTokens(data, responses);
         if (options?.signal?.aborted) throw new Error("已停止");
         if (response.status < 200 || response.status >= 300 || data.error || data.status === "failed") {
@@ -223,7 +240,7 @@ export function mobileStream(provider: ApiProviderConfig, request: MobileRequest
           const providerErrorType = record(data.error).type;
           const planCode = providerPlanFailureCode(`${typeof providerErrorType === "string" ? providerErrorType : ""} ${typeof providerError === "string" ? providerError : ""}`);
           const planText = planCode ? providerFailureText(planCode) : null;
-          throw new Error(planText ?? (status ? providerStatusCopy(status)[0] : ANSWER_FAILED), { cause: `HTTP ${response.status}: ${typeof providerError === "string" ? providerError : ""}` });
+          throw new Error(planText ?? (status ? providerStatusCopy(status)[0] : answerFailed), { cause: `HTTP ${response.status}: ${typeof providerError === "string" ? providerError : ""}` });
         }
         message.usage = usage(data.usage, responses);
         message.responseId = typeof data.id === "string" ? data.id : undefined;
@@ -245,7 +262,7 @@ export function mobileStream(provider: ApiProviderConfig, request: MobileRequest
           if (data.status === "incomplete") message.stopReason = "length";
         } else {
           const choice = records(data.choices)[0];
-          if (!choice?.message) throw new Error(CAUSE.providerProtocolMismatch[0]);
+          if (!choice?.message) throw new Error(xiaoecho ? answerFailed : CAUSE.providerProtocolMismatch[0]);
           const content = record(choice.message);
           if (typeof content.content === "string" && content.content) message.content.push({ type: "text", text: content.content });
           if (typeof content.reasoning_content === "string") message.mobileReasoning = content.reasoning_content;
@@ -272,7 +289,7 @@ export function mobileStream(provider: ApiProviderConfig, request: MobileRequest
         message.stopReason = options?.signal?.aborted ? "aborted" : "error";
         // Upstream wording goes to the run report; the answer keeps a plain sentence.
         if (!options?.signal?.aborted && error instanceof Error && error.cause !== undefined) runErrors.record("mobile.provider", error);
-        const detail = userFacingErrorText(error, ANSWER_FAILED);
+        const detail = userFacingErrorText(error, answerFailed);
         message.errorMessage = provider.apiKey ? detail.split(provider.apiKey).join("[已隐藏]") : detail;
         stream.push({ type: "error", reason: message.stopReason, error: message });
       } finally { stream.end(message); }
@@ -283,42 +300,58 @@ export function mobileStream(provider: ApiProviderConfig, request: MobileRequest
 }
 
 /** Streams SSE into `live` and rebuilds the buffered JSON shape for the shared parser. */
-async function streamedResponse(streamFetch: MobileStreamFetch, built: RequestUrlParam, responses: boolean, live: LiveAssistant, signal?: AbortSignal): Promise<{ status: number; json: unknown }> {
+async function streamedResponse(streamFetch: MobileStreamFetch, built: RequestUrlParam, responses: boolean, live: LiveAssistant, signal?: AbortSignal, assertXiaoecho?: () => void): Promise<MobileModelResponse> {
   let response: MobileStreamResponse;
   try {
-    response = await streamFetch(built.url, { method: "POST", headers: { ...built.headers, "Content-Type": "application/json" }, body: typeof built.body === "string" ? built.body : "", signal });
+    response = await streamFetch(built.url, { method: "POST", headers: { ...built.headers, "Content-Type": "application/json" }, body: typeof built.body === "string" ? built.body : "", signal,
+      ...(assertXiaoecho ? { credentials: "omit", redirect: "error" } : {}) });
   } catch (error) {
+    assertXiaoecho?.();
     if (signal?.aborted) throw new Error("已停止");
     // WebView rejects without detail when CORS or the network blocks the call.
-    throw new Error(MOBILE_STREAM_BLOCKED, { cause: error });
+    throw new Error(assertXiaoecho ? CAUSE.providerNetwork[0] : MOBILE_STREAM_BLOCKED, { cause: error });
   }
-  if (!/^text\/event-stream/iu.test(response.headers.get("content-type") ?? "")) {
+  const headers: Record<string, string> = {};
+  if (assertXiaoecho) for (const key of ["x-xiaoecho-fallback", "x-xiaoecho-requested-model"]) {
+    const value = response.headers.get(key);
+    if (value !== null) headers[key] = value;
+  }
+  const isSse = /^text\/event-stream/iu.test(response.headers.get("content-type") ?? "");
+  if (!isSse || (assertXiaoecho && (response.status < 200 || response.status >= 300))) {
     // Errors (401, 429 …) and endpoints that ignore `stream` answer plain JSON.
     const text = await response.text();
-    try { return { status: response.status, json: JSON.parse(text) as unknown }; } catch { return { status: response.status, json: {} }; }
+    assertXiaoecho?.();
+    let json: unknown;
+    try { json = JSON.parse(text) as unknown; } catch { /* Keep the HTTP status for non-JSON errors. */ }
+    return { status: response.status, json, headers };
   }
-  const sse = responses ? new ResponsesStream(live) : new ChatStream(live);
+  const chat = responses ? undefined : new ChatStream(live, !!assertXiaoecho);
+  const sse = chat ?? new ResponsesStream(live);
+  const emit = (data: string) => { assertXiaoecho?.(); sse.push(data); };
   const decoder = new TextDecoder(); let buffer = "";
   const reader = response.body?.getReader();
-  if (!reader) buffer = drainSse(await response.text() + "\n\n", data => sse.push(data));
+  if (!reader) buffer = await response.text();
   else try {
     let received = false;
     for (;;) {
+      assertXiaoecho?.();
       if (signal?.aborted) throw new Error("已停止");
       let chunk: { done: boolean; value?: Uint8Array };
       try { chunk = await reader.read(); }
       catch (error) {
+        assertXiaoecho?.();
         if (signal?.aborted) throw new Error("已停止");
-        throw new Error(received ? TRANSFER_INTERRUPTED : MOBILE_STREAM_BLOCKED, { cause: error });
+        throw new Error(received || assertXiaoecho ? TRANSFER_INTERRUPTED : MOBILE_STREAM_BLOCKED, { cause: error });
       }
       if (chunk.done) break;
       received = true;
-      buffer = drainSse(buffer + decoder.decode(chunk.value, { stream: true }), data => sse.push(data));
+      buffer = drainSse(buffer + decoder.decode(chunk.value, { stream: true }), emit);
+      if (assertXiaoecho && chat?.ended) break;
     }
   } finally { void reader.cancel().catch(() => undefined); }
-  drainSse(buffer + decoder.decode() + "\n\n", data => sse.push(data));
-  live.close();
-  return { status: response.status, json: sse.result() };
+  assertXiaoecho?.();
+  drainSse(buffer + decoder.decode() + (assertXiaoecho ? "" : "\n\n"), emit);
+  return { status: response.status, json: sse.result(), headers };
 }
 /** Emits each complete SSE `data:` payload and returns the unfinished tail. */
 function drainSse(buffer: string, emit: (data: string) => void): string {
@@ -329,8 +362,8 @@ function drainSse(buffer: string, emit: (data: string) => void): string {
   }
   return rest;
 }
-function streamChunk(data: string): Record<string, unknown> {
-  try { return record(JSON.parse(data)); } catch { throw new Error("未能解析模型服务返回的流式内容。请在 设置 → 模型服务 的“参数”中关闭“流式输出”后重试。"); }
+function streamChunk(data: string, xiaoecho = false): Record<string, unknown> {
+  try { return record(JSON.parse(data)); } catch { throw new Error(xiaoecho ? TRANSFER_INTERRUPTED : "未能解析模型服务返回的流式内容。请在 设置 → 模型服务 的“参数”中关闭“流式输出”后重试。"); }
 }
 function streamFailure(value: unknown): Error {
   const message = record(value).message;
@@ -341,11 +374,18 @@ class ChatStream {
   private readonly data: Record<string, unknown> = {};
   private text = ""; private reasoning?: string; private refusal = ""; private finish = ""; private done = false;
   private readonly calls = new Map<number, { id: string; name: string; args: string }>();
-  constructor(private readonly live: LiveAssistant) {}
+  constructor(private readonly live: LiveAssistant, private readonly xiaoecho: boolean) {}
+  get ended(): boolean { return this.done || !!this.data.error; }
   push(raw: string): void {
+    if (this.xiaoecho && this.ended) return;
     if (raw === "[DONE]") { this.done = true; return; }
-    const chunk = streamChunk(raw);
-    if (chunk.error) throw streamFailure(chunk.error);
+    const chunk = streamChunk(raw, this.xiaoecho);
+    if (this.xiaoecho && chunk.xiaoecho) this.data.xiaoecho = { ...record(this.data.xiaoecho), ...record(chunk.xiaoecho) };
+    if (chunk.error) {
+      if (!this.xiaoecho) throw streamFailure(chunk.error);
+      this.data.error = chunk.error;
+      return;
+    }
     for (const key of ["id", "model"] as const) if (typeof chunk[key] === "string") this.data[key] ??= chunk[key];
     if (chunk.usage && typeof chunk.usage === "object") this.data.usage = chunk.usage;
     const choice = records(chunk.choices)[0];
@@ -366,7 +406,8 @@ class ChatStream {
     }
   }
   result(): Record<string, unknown> {
-    if (!this.finish && !this.done) throw new Error(TRANSFER_INTERRUPTED);
+    if (this.data.error) return this.data;
+    if (!this.done && (this.xiaoecho || !this.finish)) throw new Error(TRANSFER_INTERRUPTED);
     const toolCalls = [...this.calls].sort(([a], [b]) => a - b).map(([, call]) => ({ id: call.id, type: "function", function: { name: call.name, arguments: call.args || "{}" } }));
     const message: Record<string, unknown> = { role: "assistant", content: this.text, ...(this.reasoning !== undefined ? { reasoning_content: this.reasoning } : {}), ...(this.refusal ? { refusal: this.refusal } : {}), ...(toolCalls.length ? { tool_calls: toolCalls } : {}) };
     return { ...this.data, choices: [{ message, finish_reason: this.finish || "stop" }] };

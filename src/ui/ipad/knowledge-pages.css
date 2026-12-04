@@ -56,3 +56,38 @@
 .echoink-ipad .pd-knowledge-activity { padding: 12px 14px; border: 1px solid var(--pd-line); border-radius: 12px; }
 .echoink-ipad .pd-knowledge-activity .pd-knowledge-section-head h2 { font-size: .8125em; font-weight: 400; color: var(--pd-secondary); }
 .echoink-ipad .pd-knowledge-activity .pd-knowledge-heat-grid { padding: 0; border: 0; border-radius: 0; }
+
+.echoink-ipad button.echoink-maintenance-choice {
+  gap: 12px;
+  min-height: 44px;
+  height: auto;
+  padding: 14px 0;
+}
+.echoink-ipad .echoink-maintenance-choice .pd-knowledge-sub {
+  overflow-wrap: anywhere;
+}
+.echoink-ipad .echoink-maintenance-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.echoink-ipad .echoink-maintenance-pagination:empty,
+.echoink-ipad .echoink-maintenance-actions:empty {
+  display: none;
+}
+.echoink-ipad .echoink-maintenance-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-top: 12px;
+}
+.echoink-ipad .echoink-maintenance-status {
+  flex: 1 1 12em;
+  margin: 0;
+}
+.echoink-ipad .echoink-maintenance-actions {
+  margin-inline-start: auto;
+}

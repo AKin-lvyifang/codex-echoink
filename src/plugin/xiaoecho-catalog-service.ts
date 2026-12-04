@@ -1,10 +1,10 @@
 import type { CodexForObsidianSettings } from "../settings/settings";
 import { listXiaoechoModels, latestXiaoechoCatalog, subscribeXiaoechoCatalog, xiaoechoCatalogBaseUrl, type XiaoechoCatalogUpdate, type XiaoechoModelFetch } from "../membership/xiaoecho-catalog";
-import { filterXiaoechoProviderDraft, publishXiaoechoCatalogChanges, rejectXiaoechoModel, repairSavedXiaoechoSelections } from "../membership/xiaoecho-catalog-state";
+import { filterXiaoechoProviderDraft, publishXiaoechoCatalogChanges, rejectXiaoechoModel, repairSavedXiaoechoSelections, type XiaoechoModelConfig } from "../membership/xiaoecho-catalog-state";
 import { subscribeXiaoechoModelSignals, type XiaoechoModelSignal } from "../membership/xiaoecho-model-signal";
 
 export interface XiaoechoCatalogHost {
-  readonly settings: CodexForObsidianSettings;
+  readonly settings: Pick<CodexForObsidianSettings, "apiProviders" | "activeApiProviderId" | "defaultModel"> & Partial<Pick<CodexForObsidianSettings, "taskWorkspace">>;
   token(): string | null;
   persist(): Promise<void>;
   notifyModelRetired(): void;
@@ -17,7 +17,7 @@ export class XiaoechoCatalogService {
   private readonly notified = new Set<string>();
   private persistence: Promise<void> = Promise.resolve();
 
-  constructor(private readonly host: XiaoechoCatalogHost, private readonly fetchImpl: XiaoechoModelFetch) {
+  constructor(private readonly host: XiaoechoCatalogHost, private readonly fetchImpl: XiaoechoModelFetch, private readonly modelConfig: XiaoechoModelConfig) {
     this.stop = [
       subscribeXiaoechoCatalog(update => this.accept(update)),
       subscribeXiaoechoModelSignals(signal => this.unavailable(signal))
@@ -59,7 +59,7 @@ export class XiaoechoCatalogService {
     for (const provider of settings.apiProviders) {
       if (provider.providerId !== "xiaoecho" || xiaoechoCatalogBaseUrl(provider.baseUrl) !== xiaoechoCatalogBaseUrl(baseUrl)) continue;
       const oldDefault = provider.defaultModelId;
-      filterXiaoechoProviderDraft(provider);
+      filterXiaoechoProviderDraft(provider, this.modelConfig);
       if (provider.defaultModelId !== oldDefault) unavailableDefaults.push(oldDefault);
     }
     const oldDefault = settings.defaultModel;

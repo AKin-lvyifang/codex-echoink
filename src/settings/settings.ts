@@ -1211,6 +1211,11 @@ export function createApiProviderModelConfig(
   };
 }
 
+export function xiaoechoProviderModelConfig(provider: ApiProviderConfig, discovery: DiscoveredProviderModel): ApiProviderModelConfig {
+  return createDiscoveredApiProviderModelConfig("xiaoecho", discovery.id, provider.runtimeProviderId, discovery,
+    provider.models.find(model => model.id === discovery.id));
+}
+
 export function createDiscoveredApiProviderModelConfig(
   providerId: ApiProviderId,
   modelId: string,

@@ -5,7 +5,7 @@ import { openCodeGoPlanFailureCode, providerFailureText } from "../harness/pi/pr
 import type { ApiProviderConfig, ApiProviderModelConfig } from "../settings/settings";
 import { apiProviderModelsUrl, isOpenCodeGoApiProviderUrl, normalizeApiProviderBaseUrl, type ApiProviderId } from "../settings/provider-presets";
 import { parseProviderModelResponse } from "../settings/provider-model-discovery";
-import { MOBILE_PROVIDER_UNSUPPORTED, mobileModel, mobileProvider, mobileStreamingEnabled, supportedProvider, type MobileSettings } from "./settings";
+import { MOBILE_PROVIDER_UNSUPPORTED, isMobileXiaoecho, mobileModel, mobileProvider, mobileStreamingEnabled, supportedProvider, type MobileSettings } from "./settings";
 import { mobileGenerateText, MOBILE_STREAM_BLOCKED, type MobileRequest, type MobileStreamFetch, type MobileUsageObserver } from "./transport";
 import { enableTargetToolCalling, type ToolCallRecoveryTarget } from "../agents/tool-call-recovery";
 
@@ -74,6 +74,20 @@ export class MobileModelConfiguration {
     const current = this.settings().apiProviders.find(item => item.id === draft.id);
     this.drafts.set(draft, current ? copy(provider ?? current) : null);
     return draft;
+  }
+
+  async testXiaoecho(providerId: string): Promise<void> {
+    const settings = this.settings();
+    const provider = settings.apiProviders.find(item => item.id === providerId);
+    if (!provider || !isMobileXiaoecho(provider)) throw conflict();
+    const model = provider.models.find(item => item.id === (settings.activeApiProviderId === providerId ? settings.defaultModel : provider.defaultModelId))
+      ?? provider.models.find(item => item.id === "auto");
+    if (!model) throw conflict();
+    await this.timed(async signal => {
+      const text = await mobileGenerateText(provider, { ...model, reasoningEnabled: false }, this.request,
+        "Connection check. Reply with OK only.", "只回复 OK", 32, signal, this.usage, "connection-test");
+      if (!text.trim()) throw new Error("连接测试未返回有效内容。请重试。");
+    });
   }
 
   fetchModels(provider: ApiProviderConfig): Promise<{ models: ApiProviderModelConfig[]; incomplete: boolean }> {

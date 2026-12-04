@@ -10,7 +10,7 @@ import type { AgentModuleId } from "../agents/types";
 import { hasProPluginAccess } from "../membership/access";
 import { classifyKnowledgePath, type KnowledgeFolderBindings } from "../knowledge-base/folder-bindings";
 import { KnowledgeLinkHealthService, validWorkbenchBindingRoots, type KnowledgeLinkHealth } from "../knowledge-base/link-health";
-import { isKnowledgeMaintenanceSourcePath, isMaintenanceSourceCandidate, rawDigestFingerprint, rawDigestRecordFromMarkdown, readRawDigestRegistry, type RawDigestFrontmatterRecord } from "../knowledge-base/raw-digest";
+import { isKnowledgeMaintenanceSourcePath, isMaintenanceSourceCandidate, rawDigestFingerprints, rawDigestRecordFromMarkdown, readRawDigestRegistry, type RawDigestFingerprints, type RawDigestFrontmatterRecord } from "../knowledge-base/raw-digest";
 
 import { latestMaintenanceSourceStates } from "../knowledge-base/maintenance-record";
 import type { DomainReceipt } from "../harness/pi-native/domain-receipt-store";
@@ -37,7 +37,7 @@ const scopeKey = (roots: readonly string[]): string => workbenchFingerprint([...
 interface CachedSourceContent {
   markdown: string;
   fingerprint: string;
-  rawFingerprint: string;
+  rawFingerprints: RawDigestFingerprints;
   bodyFingerprint: string;
   rawDigest: RawDigestFrontmatterRecord | null;
 }
@@ -89,8 +89,8 @@ export class WorkbenchDataService implements WorkbenchDataPort {
     if (previous?.mtime === mtime && previous.size === size) return previous.result;
     const result = this.plugin.app.vault.readBinary(file).then(content => {
       const bytes = Buffer.from(content);
-      let full: string | undefined, raw: string | undefined, body: string | undefined;
-      return { markdown: bytes.toString("utf8"), get bodyFingerprint() { return body ??= workbenchBodyFingerprint(bytes.toString("utf8"), target); }, get fingerprint() { return full ??= workbenchFingerprint(bytes); }, get rawFingerprint() { return raw ??= rawDigestFingerprint(target, bytes); },
+      let full: string | undefined, raw: RawDigestFingerprints | undefined, body: string | undefined;
+      return { markdown: bytes.toString("utf8"), get bodyFingerprint() { return body ??= workbenchBodyFingerprint(bytes.toString("utf8"), target); }, get fingerprint() { return full ??= workbenchFingerprint(bytes); }, get rawFingerprints() { return raw ??= rawDigestFingerprints(target, bytes); },
         rawDigest: /\.(?:md|markdown)$/iu.test(target) ? rawDigestRecordFromMarkdown(bytes) : null };
     });
     const cached = { mtime, size, result };
@@ -362,8 +362,8 @@ export class WorkbenchDataService implements WorkbenchDataPort {
         || bindings.roles.assets.readPaths.some(root => file.path.startsWith(`${root}/`))) continue;
       try {
         const cached = await this.readSourceContent(file), content = cached.markdown;
-        const resolution = resolveMaintenanceSourceState(content, { fingerprint: () => cached.rawFingerprint, registry: registry[file.path], maintenance: maintenance.get(file.path), previous: previous?.[file.path] });
-        if (resolution.state !== "digested") result.push({ path: file.path, bodyFingerprint: cached.bodyFingerprint, fingerprint: resolution.origin === "new" ? `stat:${file.stat.mtime}:${file.stat.size}` : cached.rawFingerprint });
+        const resolution = resolveMaintenanceSourceState(content, { fingerprints: () => cached.rawFingerprints, registry: registry[file.path], maintenance: maintenance.get(file.path), previous: previous?.[file.path] });
+        if (resolution.state !== "digested") result.push({ path: file.path, bodyFingerprint: cached.bodyFingerprint, fingerprint: resolution.origin === "new" ? `stat:${file.stat.mtime}:${file.stat.size}` : cached.rawFingerprints[0] });
       } catch (error) { issues.push(`来源暂不可读取：${file.path}：${message(error)}`); }
       if (++batch % 32 === 0) await new Promise<void>(resolve => window.setTimeout(resolve, 0));
     }

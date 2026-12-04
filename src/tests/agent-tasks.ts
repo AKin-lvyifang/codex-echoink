@@ -787,7 +787,19 @@ async function hiddenSurfaceDuringRead(f: any, view: any): Promise<void> {
     assert.match(view.taskLoadError, /任务未能打开/u); assert.doesNotMatch(view.taskLoadError, /broken B Session/);
     assert.equal(view.messagesEl.parentElement.hidden, true); assert.equal(view.interactionDockEl.hidden, true);
     f.plugin.readPiConversationProjection = read;
-    await view.openTaskDetail("B");
+    const renderMessages = view.renderMessages;
+    let visibleAtFirstBottomRender: boolean | undefined;
+    view.renderMessages = (options?: { forceBottom?: boolean }) => {
+      // JSDOM has no scroll geometry. A hidden ancestor would make the
+      // viewport height zero when the real renderer tries to pin the bottom.
+      if (options?.forceBottom) visibleAtFirstBottomRender ??= !view.messagesEl.closest("[hidden]");
+    };
+    try {
+      await view.openTaskDetail("B");
+      assert.equal(visibleAtFirstBottomRender, true, "opening the task positions its visible transcript at the latest message");
+    } finally {
+      view.renderMessages = renderMessages;
+    }
     assert.equal(f.settings.activeSessionId, "B");
     assert.equal(view.messagesEl.parentElement.hidden, false);
     assert.equal(view.virtualListEl.textContent.includes("A-PRIVATE-RECORD"), false);

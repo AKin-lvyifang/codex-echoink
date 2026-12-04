@@ -2,7 +2,9 @@ import { attachNativeTooltip } from "../native-tooltip";
 import type { ApiProviderConfig } from "../../settings/settings";
 import { getApiProviderPreset } from "../../settings/provider-presets";
 import { MOBILE_MODEL_GROUPS } from "../../mobile/model-configuration";
-import { mobileProvider, mobileStreamingEnabled, selectedModel, supportedProvider } from "../../mobile/settings";
+import { isMobileXiaoecho, mobileProvider, mobileStreamingEnabled, selectedModel, supportedProvider } from "../../mobile/settings";
+import { mobileModelName, mobileModelPrice, mobileXiaoechoBalance, showMobileProviderModels } from "../mobile/xiaoecho-model";
+import { subscribeXiaoechoCatalogChanges } from "../../membership/xiaoecho-catalog-state";
 import type { MobileShellPage } from "../mobile/shell-types";
 import { createModelParametersPage, type IPadProviderDraft } from "./model-parameters";
 import { settingsText as t } from "./settings-i18n";
@@ -19,7 +21,7 @@ export function createModelPage(ctx: IPadSettingsContext): MobileShellPage {
     const settings = ctx.host.settings(), key = JSON.stringify([settings.settingsLanguage, settings.apiProviders, settings.activeApiProviderId, settings.defaultModel]);
     if (key === signature) return; signature = key; content.replaceChildren();
     const current = selectedModel(settings);
-    settingsRow(ctx, settingsGroup(ctx, content, t(ctx, "默认模型")), current?.model.displayName || current?.model.id || t(ctx, "选择默认模型"), "", () => ctx.push(createDefaultModelPage(ctx)), current ? settingsBrand(ctx, current.provider) : undefined, current?.provider.name);
+    settingsRow(ctx, settingsGroup(ctx, content, t(ctx, "默认模型")), current ? mobileModelName(current.provider, current.model) : t(ctx, "选择默认模型"), "", () => ctx.push(createDefaultModelPage(ctx)), current ? settingsBrand(ctx, current.provider) : undefined, current?.provider.name);
     const group = settingsGroup(ctx, content, t(ctx, "模型服务"));
     for (const provider of settings.apiProviders) {
       const available = supportedProvider(provider) && provider.providerId !== "ollama";
@@ -27,6 +29,8 @@ export function createModelPage(ctx: IPadSettingsContext): MobileShellPage {
       settingsRow(ctx, group, provider.name, available ? "" : t(ctx, "仅电脑可用"), available ? () => ctx.push(createProviderPage(ctx, provider)) : undefined,
         settingsBrand(ctx, provider), available && !mobileStreamingEnabled(provider) ? `${count} · ${t(ctx, "回答整段出现")}` : count);
     }
+    if (ctx.host.accountService && !settings.apiProviders.some(isMobileXiaoecho))
+      settingsRow(ctx, group, "小echo", "", () => ctx.host.openLegacy("account"), settingsBrand(ctx, { providerId: "xiaoecho" }), t(ctx, "登录使用"));
     settingsRow(ctx, group, t(ctx, "添加模型服务"), "", () => ctx.push(createAddModelPage(ctx)));
   };
   return liveSettingsPage(ctx, { id: "ipad-settings-model", title: "模型", content }, render);
@@ -37,17 +41,17 @@ export function createDefaultModelPage(ctx: IPadSettingsContext): MobileShellPag
   const render = () => {
     const settings = ctx.host.settings(), key = JSON.stringify([settings.settingsLanguage, settings.apiProviders, settings.activeApiProviderId, settings.defaultModel]);
     if (key === signature) return; signature = key; content.replaceChildren();
-    for (const provider of settings.apiProviders.filter(item => supportedProvider(item) && item.providerId !== "ollama")) {
+    for (const provider of settings.apiProviders.filter(item => supportedProvider(item) && item.providerId !== "ollama" && showMobileProviderModels(item, ctx.host.accountService))) {
       const group = settingsGroup(ctx, content, provider.name);
       for (const model of provider.models) {
         const selected = settings.activeApiProviderId === provider.id && settings.defaultModel === model.id;
-        const row = settingsRow(ctx, group, model.displayName || model.id, selected ? t(ctx, "已选择") : "", async () => {
+        const row = settingsRow(ctx, group, mobileModelName(provider, model), selected ? t(ctx, "已选择") : "", async () => {
           if (busy) return; busy = true;
           content.querySelectorAll<HTMLButtonElement>("button").forEach(button => { button.disabled = true; });
           try { await ctx.models.selectDefault(provider.id, model.id); ctx.refresh(); await ctx.back(); }
           catch (failure) { showSettingsError(error, failure, ctx); }
           finally { busy = false; content.querySelectorAll<HTMLButtonElement>("button").forEach(button => { button.disabled = false; }); }
-        }, settingsBrand(ctx, provider)); row.setAttribute("aria-pressed", String(selected)); attachNativeTooltip(row, model.displayName || model.id);
+        }, settingsBrand(ctx, provider), mobileModelPrice(provider, model, settings.settingsLanguage)); row.setAttribute("aria-pressed", String(selected)); attachNativeTooltip(row, model.displayName || model.id);
       }
     }
     if (!content.childElementCount) content.append(el(ctx.document, "p", "pd-settings-empty", t(ctx, "尚未配置模型服务")));
@@ -68,7 +72,45 @@ export function createAddModelPage(ctx: IPadSettingsContext): MobileShellPage {
   return { id: "ipad-model-add", title: t(ctx, "添加模型服务"), content };
 }
 
+function createXiaoechoPage(ctx: IPadSettingsContext, id: string): MobileShellPage {
+  const content = settingsContent(ctx), status = settingsGroup(ctx, content, ""), models = el(ctx.document, "div", "");
+  const feedback = el(ctx.document, "div", "pd-settings-label"), error = settingsError(ctx);
+  feedback.setAttribute("role", "status"); feedback.hidden = true; content.append(feedback, error, models);
+  let signature = "", busy = false, disposed = false;
+  let testButton: HTMLElement | undefined;
+  const render = () => {
+    const settings = ctx.host.settings(), provider = settings.apiProviders.find(item => item.id === id);
+    const signedIn = !!ctx.host.accountService?.read().identity, balance = mobileXiaoechoBalance(ctx.host.accountService);
+    const key = JSON.stringify([signedIn, balance, provider?.models, settings.settingsLanguage]);
+    if (key === signature || disposed) return;
+    signature = key; status.replaceChildren(); models.replaceChildren();
+    if (!signedIn) {
+      settingsRow(ctx, status, t(ctx, "去登录"), "", () => ctx.host.openLegacy("account"), undefined, t(ctx, "登录使用"));
+      return;
+    }
+    settingsRow(ctx, status, t(ctx, "AI 点数余额"), balance ?? "—");
+    testButton = settingsRow(ctx, status, t(ctx, "测试连接"), "", async () => {
+      if (busy || disposed) return;
+      busy = true; testButton?.setAttribute("disabled", ""); testButton?.setAttribute("aria-busy", "true"); error.hidden = true; feedback.hidden = false; feedback.textContent = t(ctx, "测试中…");
+      try { await ctx.models.testXiaoecho(id); if (!disposed) feedback.textContent = t(ctx, "已连接"); }
+      catch (failure) { if (!disposed) { feedback.hidden = true; showSettingsError(error, failure, ctx); } }
+      finally { busy = false; testButton?.removeAttribute("disabled"); testButton?.removeAttribute("aria-busy"); }
+    }, undefined, undefined, false);
+    testButton.toggleAttribute("disabled", busy);
+    if (busy) testButton.setAttribute("aria-busy", "true");
+    if (provider) {
+      const group = settingsGroup(ctx, models, t(ctx, "模型"));
+      for (const model of provider.models) settingsRow(ctx, group, mobileModelName(provider, model), "", undefined,
+        settingsBrand(ctx, provider), mobileModelPrice(provider, model, settings.settingsLanguage));
+    }
+  };
+  const unsubscribe = ctx.host.accountService?.subscribe(render), stopCatalog = subscribeXiaoechoCatalogChanges(render);
+  return liveSettingsPage(ctx, { id: `ipad-model-provider-${id}`, title: "小echo", content,
+    dispose: () => { disposed = true; unsubscribe?.(); stopCatalog(); } }, render);
+}
+
 export function createProviderPage(ctx: IPadSettingsContext, input: ApiProviderConfig): MobileShellPage {
+  if (isMobileXiaoecho(input)) return createXiaoechoPage(ctx, input.id);
   const provider = ctx.models.createDraft(input), existing = ctx.host.settings().apiProviders.some(item => item.id === provider.id);
   // Preset suggestions are not a fetched model list or an explicit manual choice.
   if (!existing) { provider.models = []; provider.defaultModelId = ""; }

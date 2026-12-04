@@ -10,7 +10,7 @@ import { emptyArrayOnMissingPathOrWarn } from "../core/error-handling";
 import type { KnowledgeBaseHealthHistoryEntry, KnowledgeBaseMaintenanceHistoryEntry, KnowledgeBaseMaintenanceMode, KnowledgeBaseSettings } from "../settings/settings";
 import { rawDigestStateLabel } from "./digest-status";
 import { createKnowledgeBaseIoBudget, type KnowledgeBaseIoBudget } from "./io-budget";
-import { isKnowledgeMaintenanceSourcePath, rawDigestFingerprint, rawDigestRecordFromMarkdown, rawDigestRecordIsTrusted, readRawDigestRegistry, type RawDigestFrontmatterRecord, type RawDigestRegistryEntry } from "./raw-digest";
+import { isKnowledgeMaintenanceSourcePath, matchesRawDigest, rawDigestFingerprints, rawDigestRecordFromMarkdown, rawDigestRecordIsTrusted, readRawDigestRegistry, type RawDigestFingerprints, type RawDigestFrontmatterRecord, type RawDigestRegistryEntry } from "./raw-digest";
 import { readKnowledgeBaseTrackerHints } from "./tracker";
 import type { KnowledgeBaseRawDigestState, KnowledgeBaseRawDigestStatus, KnowledgeBaseRunCompletion } from "./types";
 import { isMissingPathError, exists, normalizeSlashes, walkFiles } from "./utils";
@@ -24,6 +24,7 @@ export interface KnowledgeBaseDashboardFile {
   mtime: number;
   createdAt?: number;
   fingerprint?: string;
+  originalFingerprint?: string;
   rawDigest?: RawDigestFrontmatterRecord | null;
   refinementProcessed?: boolean;
   refinementState?: KnowledgeBaseRawDigestState;
@@ -460,11 +461,11 @@ async function attachRawFingerprints(
   const result: KnowledgeBaseDashboardFile[] = [];
   for (const file of files) {
     const content = await fsp.readFile(path.join(vaultPath, file.path)).catch(() => { coverage.failed += 1; return null; });
-    let fingerprint: string | undefined;
-    const state = content === null ? "pending" : maintenanceSourceState(content.toString("utf8"), { fingerprint: () => fingerprint = rawDigestFingerprint(file.path, content), registry: registryEntries[file.path], maintenance: maintenance.get(file.path), previous: processed[file.path] });
+    let fingerprints: RawDigestFingerprints | undefined;
+    const state = content === null ? "pending" : maintenanceSourceState(content.toString("utf8"), { fingerprints: () => fingerprints = rawDigestFingerprints(file.path, content), registry: registryEntries[file.path], maintenance: maintenance.get(file.path), previous: processed[file.path] });
     result.push({
       ...file,
-      ...(fingerprint ? { fingerprint } : {}),
+      ...(fingerprints ? { fingerprint: fingerprints[0], ...(fingerprints[1] ? { originalFingerprint: fingerprints[1] } : {}) } : {}),
       refinementState: state,
       ...(content !== null ? {
         refinementProcessed: state === "digested",
@@ -501,9 +502,9 @@ function authoritativeProcessedSources(
     const previous = processed[file.path];
     const registry = registryEntries[file.path];
     if (
-      rawDigestRecordIsTrusted(file.rawDigest ?? null, file.fingerprint)
-      || registry?.fingerprint === file.fingerprint
-      || previous?.fingerprint === file.fingerprint
+      rawDigestRecordIsTrusted(file.rawDigest ?? null, file.fingerprint, file.originalFingerprint)
+      || matchesRawDigest(registry?.fingerprint, file.fingerprint, file.originalFingerprint)
+      || matchesRawDigest(previous?.fingerprint, file.fingerprint, file.originalFingerprint)
     ) {
       result[file.path] = { size: file.size, mtime: file.mtime, fingerprint: file.fingerprint };
     }

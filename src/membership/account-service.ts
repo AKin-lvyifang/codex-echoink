@@ -245,13 +245,23 @@ export class AccountService implements CapabilityAccess {
       this.call("/api/points/history?page=1", "GET", undefined, operation) as Promise<PointsHistory>,
     ]);
     this.assertCurrent(operation);
-    const rights = this.state.rights;
-    if (rights?.entitlements) {
-      this.state = { ...this.state, rights: { ...rights, entitlements: { ...rights.entitlements, points: { ...rights.entitlements.points, balanceMilli: points.balanceMilli, balance: points.balance, nextExpiry: points.nextExpiry } } } };
-      this.emit();
-    }
+    this.updateXiaoechoPoints(points);
     const latest = history?.items?.[0];
     return { fallback: !!latest && latest.createdAt >= since - 120_000 && latest.fallback === true, balance: points.balance };
+  }
+  async refreshXiaoechoPoints(): Promise<void> {
+    const operation = this.operation();
+    if (!operation.token) return;
+    const points = await this.getPoints();
+    this.assertCurrent(operation);
+    this.updateXiaoechoPoints(points);
+  }
+  private updateXiaoechoPoints(points: PointsSummary): void {
+    const rights = this.state.rights;
+    const previous = rights?.entitlements?.points;
+    if (!rights?.entitlements || !previous || previous.balanceMilli === points.balanceMilli && previous.nextExpiry === points.nextExpiry) return;
+    this.state = { ...this.state, rights: { ...rights, entitlements: { ...rights.entitlements, points: { ...previous, balanceMilli: points.balanceMilli, balance: points.balance, nextExpiry: points.nextExpiry } } } };
+    this.emit();
   }
   /** An opaque in-memory session revision; no token or PRO/device lease is exposed. */
   checkInSession(): number | null { return !this.closed && this.state.token ? this.generation : null; }

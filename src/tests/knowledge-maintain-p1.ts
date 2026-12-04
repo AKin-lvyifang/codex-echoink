@@ -3,6 +3,7 @@ import { fixtureKnowledgeUnit } from "./maintenance-staged-fixture";
 import type { MaintenanceKnowledgeUnit } from "../knowledge-base/maintenance-p2-contract";
 import { KnowledgeLinkingService } from "../plugin/knowledge-linking-service";
 import { readKnowledgeLinkingDocument } from "../knowledge-base/knowledge-linking";
+import { KnowledgeAgentIndex } from "../knowledge-base/knowledge-agent-index";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
@@ -10,7 +11,7 @@ import * as path from "node:path";
 import { nativeJournalFixture } from "./native-journal-fixture";
 import { ObsidianVaultDomainAdapter } from "../plugin/obsidian-vault-domain-adapter";
 import { VaultDomainService } from "../harness/pi-native/vault-domain-service";
-import { ProductionPiKnowledgeMaintenanceToolPort, privateMaintenanceSourceScope, readPrivateMaintenanceRecords } from "../plugin/pi-knowledge-maintenance-production";
+import { FilePhase3MaintenanceStateStore, ProductionPiKnowledgeMaintenanceToolPort, privateMaintenanceSourceScope, readPrivateMaintenanceRecords } from "../plugin/pi-knowledge-maintenance-production";
 import { emptyKnowledgeFolderBindings, registerKnowledgeFolderBindings } from "../knowledge-base/root-paths";
 import { rawDigestFingerprint } from "../knowledge-base/raw-digest";
 import { isMaintenanceSourceProcessed } from "../knowledge-base/maintenance-source-state";
@@ -145,6 +146,83 @@ export async function runKnowledgeMaintainP1Tests(root: string): Promise<void> {
     const after = await f.read(source); assert.ok(after.startsWith("\uFEFF---\r\n"));
     assert.equal(rawDigestFingerprint(source, Buffer.from(after)), rawDigestFingerprint(source, Buffer.from(before)), "BOM frontmatter updates cannot change the source body version");
     assert.equal(after.slice(after.indexOf("---\r\n", 5) + 5), before.slice(before.indexOf("---\r\n", 5) + 5));
+  });
+  const crlfBody = "# Synthetic source\r\nSpaced repetition strengthens recall.\r\n  Keep spaces.\r\n";
+  // 2.9.2 hashed the unchanged CRLF bytes when no frontmatter existed.
+  const oldCrlfDigest = sha(crlfBody);
+  const oldCrlfFingerprint = `sha256:${Buffer.byteLength(crlfBody)}:${oldCrlfDigest}`;
+  const crlfBatch = async (f: Awaited<ReturnType<typeof fixture>>) => {
+    const paths = [source, inbox];
+    await f.write(source, crlfBody);
+    await f.write(inbox, original);
+    await f.decompose(paths);
+    await f.call({ stage: "plan", writingPlan: [f.item("one", "wiki/shared.md", paths)] }, paths);
+    return paths;
+  };
+  await scenario("crlf-without-frontmatter-finalizes-all-sources", async f => {
+    const paths = await crlfBatch(f);
+    const result = await f.call({ stage: "write", pageId: "one", content: newPage }, paths);
+    assert.equal(result.status, "completed", result.message);
+    assert.deepEqual(result.processedSourcePaths, paths);
+    assert.ok((await f.read(source)).endsWith(crlfBody), "source metadata preserves the original CRLF body bytes");
+    assert.ok((await f.read("wiki/shared.md")).includes(`sha256:${sha(crlfBody.replaceAll("\r\n", "\n"))}`));
+  });
+  for (const mode of ["resume", "interrupted-checkpoint", "edited-body"] as const) {
+    await scenario(`legacy-crlf-source-${mode}`, async f => {
+      const paths = await crlfBatch(f);
+      f.failPath(inbox);
+      const first = await f.call({ stage: "write", pageId: "one", content: newPage }, paths);
+      assert.equal(first.status, "failed", first.message);
+      const finalizedSource = await f.read(source);
+      assert.ok(finalizedSource.startsWith("---\r\n") && finalizedSource.endsWith(crlfBody));
+      const [record] = await readPrivateMaintenanceRecords(f.privateRoot, { vaultId: "p1-vault" });
+      record.p1!.sourceFingerprints[source] = oldCrlfFingerprint;
+      record.sources.find(entry => entry.path === source)!.fingerprint = oldCrlfFingerprint;
+      if (mode === "interrupted-checkpoint") {
+        record.p1!.finalizedSources = [];
+        Object.assign(record.sources.find(entry => entry.path === source)!, { status: "unread", evidencePaths: [] });
+      }
+      const state = new FilePhase3MaintenanceStateStore({ storageRootPath: f.privateRoot, vaultId: "p1-vault" });
+      await state.saveP1Record(record);
+      if (mode === "edited-body") await f.write(source, finalizedSource.replace("Keep spaces.", "Keep spacer."));
+      const writes = [...f.writes];
+      f.failPath(null);
+      await f.restart();
+      const resumed = await f.call({ stage: "resume" }, paths);
+      if (mode === "edited-body") {
+        assert.equal(resumed.status, "failed", resumed.message);
+        assert.match(resumed.message, /来源已变化，停止剩余写入：raw\/source\.md/u);
+        assert.deepEqual(f.writes, writes);
+      } else {
+        assert.equal(resumed.status, "completed", resumed.message);
+        assert.deepEqual(resumed.processedSourcePaths, paths);
+        assert.deepEqual(f.writes, [...writes, inbox], "resume only writes the remaining source");
+        assert.equal(await f.read(source), finalizedSource);
+      }
+    });
+  }
+  await scenario("legacy-crlf-draft-and-source-marker", async f => {
+    await crlfBatch(f);
+    const paths = [source, inbox], page = "wiki/shared.md";
+    const [record] = await readPrivateMaintenanceRecords(f.privateRoot, { vaultId: "p1-vault" });
+    record.p1!.sourceFingerprints[source] = oldCrlfFingerprint;
+    record.sources.find(entry => entry.path === source)!.fingerprint = oldCrlfFingerprint;
+    const marker = (path: string, revision: string) => `[[${path}]]\n<!-- echoink-source: ${JSON.stringify({ path, revision: `sha256:${revision}` })} -->\n`;
+    const draft = `${newPage}## 来源\n\n${marker(source, oldCrlfDigest)}${marker(inbox, record.p1!.sourceFingerprints[inbox].split(":")[2])}`;
+    record.p1!.drafts.one = { content: draft, toolCallId: `${record.recordId}:one` };
+    const state = new FilePhase3MaintenanceStateStore({ storageRootPath: f.privateRoot, vaultId: "p1-vault" });
+    await state.saveP1Record(record);
+    await f.restart();
+    const resumed = await f.call({ stage: "resume" }, paths);
+    assert.equal(resumed.status, "completed", resumed.message);
+    assert.equal(await f.read(page), draft, "a saved 2.9.2 draft can retain its older source marker");
+    const index = new KnowledgeAgentIndex({ vaultPath: f.vault, storageRootPath: path.join(f.privateRoot, "agent-index-fixture") });
+    const hit = (await index.search({ query: "间隔复习", limit: 5 })).hits.find(item => item.vaultRelativePath === page);
+    assert.equal(hit?.rawSources.find(item => item.vaultRelativePath === source)?.status, "available");
+    assert.equal((await index.read({ vaultRelativePath: source, expectedContentRevision: `sha256:${oldCrlfDigest}` })).content, await f.read(source));
+    const receipt = { readOnly: true as const, status: "processed" as const, fingerprint: oldCrlfFingerprint };
+    assert.equal(isMaintenanceSourceProcessed(await f.read(source), { maintenance: receipt }), true);
+    assert.equal(isMaintenanceSourceProcessed(crlfBody.replace("Keep spaces.", "Keep spacer."), { maintenance: receipt }), false);
   });
   await scenario("zero-units-and-state-count", async f => {
     await f.decompose([source], []); f.failPath(source);

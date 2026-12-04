@@ -56,7 +56,7 @@ export function createRunReportForm(options: ReportFormOptions): { content: HTML
       if (disposed) return; succeeded = true; content.hidden = true; submit.hidden = true; fallback.hidden = true;
       status.textContent = `${t("上报成功", "Report submitted")} · ${id}`;
       button(actions, t("复制编号", "Copy ID"), () => {
-        void Promise.resolve().then(() => { const clipboard = doc.defaultView?.navigator.clipboard; if (!clipboard) throw new Error("Clipboard unavailable"); return clipboard.writeText(id); }).then(() => { if (!disposed) status.textContent = `${id} · ${t("已复制", "Copied")}`; }).catch(() => { if (!disposed) status.textContent = `${id} · ${t("复制失败，请手动复制", "Copy failed; please copy manually")}`; });
+        void Promise.resolve().then(() => { const clipboard = content.win.navigator.clipboard; if (!clipboard) throw new Error("Clipboard unavailable"); return clipboard.writeText(id); }).then(() => { if (!disposed) status.textContent = `${id} · ${t("已复制", "Copied")}`; }).catch(() => { if (!disposed) status.textContent = `${id} · ${t("复制失败，请手动复制", "Copy failed; please copy manually")}`; });
       });
     }).catch(error => { if (!disposed) { expired = isRunReportAuthError(error); status.textContent = expired ? expiredText : reportErrorText(error); fallbackOffered = true; } }).finally(() => { busy = false; if (!disposed) update(); });
   }, true);
