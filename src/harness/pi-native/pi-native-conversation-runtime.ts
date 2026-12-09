@@ -4311,8 +4311,12 @@ export class PiNativeConversationRuntime {
         }
       }
       const agentSettledAt = Math.max(accepted.createdAt, this.now());
+      if (execution.abortRequested && maintenance && !execution.interruption) {
+        execution.interruption = { at: agentSettledAt, reason: "user_stopped", stage: taskInterruptionStage(active) };
+      }
       await this.productRuns.update(execution.productRunId, {
         state: "agent_settled",
+        ...(terminalState === "cancelled" && execution.interruption ? { interruption: execution.interruption } : {}),
         ...(maintenanceSummary ? { maintenance: maintenanceSummary } : {}),
         assistantEntryId,
         toolCallIds,
@@ -7395,7 +7399,8 @@ function runIdentity(run: Readonly<PiProductRunRecord>): PiChatUiRunIdentity {
   return {
     productRunId: run.productRunId,
     ...(run.interruption?.reason === "tool_loop_limit" ? { interruptionReason: "tool_loop_limit" as const } : {}),
-    ...(run.interruption?.reason === "watchdog" ? { watchdogStoppedAt: run.interruption.at } : {}),
+    ...(run.interruption?.reason === "watchdog" || run.interruption?.reason === "user_stopped"
+      ? { toolStop: { reason: run.interruption.reason, at: run.interruption.at } } : {}),
     userEntryId: run.userEntryId,
     assistantEntryId: run.assistantEntryId,
     toolCallIds: run.toolCallIds,

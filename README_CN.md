@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://obsidian.md/plugins?id=codex-echoink"><img src="https://img.shields.io/badge/dynamic/json?logo=obsidian&color=7C3AED&label=downloads&query=%24%5B%22codex-echoink%22%5D.downloads&url=https%3A%2F%2Fraw.githubusercontent.com%2Fobsidianmd%2Fobsidian-releases%2Fmaster%2Fcommunity-plugin-stats.json&style=flat-square" alt="Obsidian 社区插件下载量"></a>
-  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.9.7"><img src="https://img.shields.io/badge/version-2.9.7-0EA5E9?style=flat-square" alt="版本 2.9.7"></a>
+  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.9.8"><img src="https://img.shields.io/badge/version-2.9.8-0EA5E9?style=flat-square" alt="版本 2.9.8"></a>
   <img src="https://img.shields.io/badge/platform-Desktop%20%2B%20Mobile%20Beta-16A34A?style=flat-square" alt="桌面端与移动端 Beta">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20base%20%2B%20Commercial%20PRO-475569?style=flat-square" alt="MIT 基础版 + 商业许可 PRO，范围见 LICENSE"></a>
 </p>
@@ -169,7 +169,7 @@
 
 ## 最近更新
 
-**2.9.7**（2026-12-04）手机和平板可用小echo和知识库整理，修复 Obsidian 1.16 移动端兼容问题。完整记录见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/AKin-lvyifang/codex-echoink/releases)。
+**2.9.8**（2026-12-09）改密码后可恢复云同步，修复知识库整理卡住和移动端待办长标题溢出。完整记录见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/AKin-lvyifang/codex-echoink/releases)。
 
 ## 许可
 

@@ -81,6 +81,11 @@ export class IPhoneAccountPages {
         else name.append(settingsMessage(ctx, el(ctx.document, "span", "ip-account-free"), vm.membership.state === "free" ? "免费版" : STATE_NAMES[vm.membership.state]));
         const metadata = vm.membership.state === "free" ? vm.identity.email : this.membershipLine(vm); copy.append(el(ctx.document, "div", "ip-account-sub", metadata));
         settingsRow(ctx, links, "编辑资料", { action: () => this.profile() });
+        const password = settingsRow(ctx, links, "登录密码", {
+          value: vm.identity.passwordSet ? "修改密码" : "设置密码",
+          action: () => runAccountAction(() => this.adapter.actions.openPasswordSettings!())
+        }) as HTMLButtonElement;
+        password.disabled = !this.adapter.actions.openPasswordSettings;
         settingsRow(ctx, links, "设备管理", { literalValue: true, value: `${vm.membership.devices?.length ?? "—"} / ${vm.membership.deviceLimit ?? "—"}`, action: () => this.devices() });
         const signOut = settingsRow(ctx, links, "退出登录", { navigation: false, action: () => {
           if (busy || !this.adapter.actions.signOut) return;

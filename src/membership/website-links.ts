@@ -5,6 +5,7 @@ declare const __ECHOINK_MEMBERSHIP_WEBSITE_URL__: string;
 export const membershipWebsiteUrl = typeof __ECHOINK_MEMBERSHIP_WEBSITE_URL__ === "undefined"
   ? "https://echoink.cn" : __ECHOINK_MEMBERSHIP_WEBSITE_URL__;
 const websitePages = {
+  "plugin.account.password": "/account?tab=security&action=password",
   "plugin.about": "/",
   "plugin.theme": "/theme",
   "plugin.settings.provider": "/plans",

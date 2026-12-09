@@ -181,7 +181,7 @@ async function oldCheckpoint(vault: string) {
     sourceMarkers: () => new Map(), sameUnit: (left, right) => JSON.stringify(left) === JSON.stringify(right),
     save: async record => { if (fault === "save") throw new Error("Synthetic state save failure"); await store.saveP1Record(record); saved = structuredClone(record); },
     read, recoverBeforeRebase: async () => {}, committedPageReceipt: async () => null, sourcePath: file => file, targetPath: async file => file,
-    candidates: async () => [], planMaps: async () => [], now: () => 1, date: () => "2026-11-01",
+    candidates: async () => ({ status: "ready", candidates: [] }), planMaps: async () => [], now: () => 1, date: () => "2026-11-01",
     commit: async (_input, item, content) => {
       if (fault === "io") throw new SourceFrontmatterUnsafeError("Synthetic I/O error with a format-error type must still abort outside patching");
       if (fault === "same-message") throw new Error("Source frontmatter must be an unambiguous YAML mapping.");

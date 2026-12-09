@@ -51,6 +51,8 @@ export const PRO_ACCESS_COPY = {
 
 /** Cloud sync codes. Some share a name with membership codes but have their own sync sentence. */
 export const CLOUD_SYNC_CODES = {
+  KEY_EPOCH_MISMATCH: ["账号密码已修改。请输入新密码重新开启云同步。", "Your account password has changed. Enter the new password to turn cloud sync on again."],
+  AUTH_FAILED: ["账号密码不正确。请重新输入当前密码。", "Incorrect account password. Enter your current password again."],
   AUTH_REQUIRED: ["同步登录状态已失效。请在 设置 → 账号与会员 中重新登录。", "Your sync sign-in has expired. Sign in again under Settings → Account & membership."],
   ACCOUNT_DISABLED: ["账号已停用。请联系支持恢复同步。", "This account is disabled. Contact support to restore sync."],
   DEVICE_REQUIRED: ["本机尚未启用。请在 设置 → 账号与会员 中点击“在此设备启用”，再开启云同步。", "This device is not activated. Select Activate on this device in Settings → Account & membership, then turn on cloud sync."],

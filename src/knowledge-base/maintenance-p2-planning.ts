@@ -36,7 +36,8 @@ export function validateMaintenanceP2Plan(plan: readonly MaintenanceWritingItem[
     if ((new Set(own.map(unit => unit.domain)).size !== 1 && !fields.domain) || (new Set(own.map(unit => unit.type)).size !== 1 && !fields.type)) throw new Error("暂分类不一致时，在knowledge.type/domain明确同知识点的最终分类；原句证据保持。");
     const sources = new Set(own.flatMap(unit => unit.evidence.map(evidence => evidence.sourcePath)));
     if (item.sourcePaths.length !== sources.size || item.sourcePaths.some(source => !sources.has(source))) throw new Error(`清单来源须与知识点原句证据逐一对应：${item.targetPath}`);
-    const recalled = candidates.filter(candidate => fields.unitIds.includes(candidate.unitId)).flatMap(candidate => candidate.candidates);
+    const relevant = candidates.filter(candidate => fields.unitIds.includes(candidate.unitId));
+    const recalled = relevant.flatMap(candidate => candidate.candidates);
     if (item.expectedTarget.kind === "file") {
       if (fields.decision.kind !== "same_point" || fields.decision.candidatePath !== item.targetPath || !recalled.some(candidate => candidate.path === item.targetPath)) throw new Error("已有页仅在候选中确认为同知识点后更新；不能合并两张旧页。");
     } else {
@@ -44,7 +45,10 @@ export function validateMaintenanceP2Plan(plan: readonly MaintenanceWritingItem[
       if (fields.decision.kind === "same_point") throw new Error("same_point必须指向已读过的现有Wiki。");
       const exact = recalled.filter(candidate => candidate.matches.some(match => match === "title" || match === "alias"));
       if (exact.length && fields.decision.kind !== "uncertain") throw new Error("标题或别名已有候选；确认同知识点更新原页，拿不准新建并解释相关关系。");
-      if (fields.decision.kind === "uncertain" && (!fields.related?.length || (fields.decision.candidatePath && !fields.related.some(relation => relation.targetPath === fields.decision.candidatePath)))) throw new Error("不确定新建须声明相关条目及关系说明，程序会补互链。");
+      const uncheckedEmpty = relevant.some(row => row.candidates.length === 0 && row.bodyCoverage && row.bodyCoverage.searched < row.bodyCoverage.total);
+      if (uncheckedEmpty && fields.decision.kind === "new") throw new Error("正文查重未完成且未找到候选；请核对已有资料。仍不确定时用 uncertain 说明依据。");
+      const needsRelated = !uncheckedEmpty || recalled.length > 0 || !!fields.decision.candidatePath;
+      if (fields.decision.kind === "uncertain" && ((needsRelated && !fields.related?.length) || (fields.decision.candidatePath && !fields.related?.some(relation => relation.targetPath === fields.decision.candidatePath)))) throw new Error("不确定新建须声明相关条目及关系说明，程序会补互链。");
     }
     for (const relation of fields.related ?? []) if (!relation || typeof relation.targetPath !== "string" || relation.targetPath === item.targetPath || typeof relation.reason !== "string" || !relation.reason.trim() || /[\r\n[\]<>]/u.test(relation.reason)) throw new Error("相关条目需有效目标与单行关系说明，不能是自链或指令。");
     for (const relation of fields.related ?? []) if (typeof relation.reverseReason !== "string" || !relation.reverseReason.trim() || /[\r\n[\]<>]/u.test(relation.reverseReason)) throw new Error("所有相关条目必须声明reverseReason，须为非空单行关系说明，不能含[]<>。");

@@ -15,7 +15,8 @@ export function maintenanceInspection(state: MaintenanceP1State, view: Maintenan
   let rows: unknown[];
   if (view === "candidates") rows = (state.p2?.candidates ?? []).flatMap(result => {
     const unit = units.find(unit => unit.id === result.unitId)!;
-    return [{ ...unitIdentity(result.unitId), title: unit?.title, type: unit?.type, domain: unit?.domain, batchUnitIds: result.batchUnitIds, candidateCount: result.candidates.length }, ...result.candidates.map(candidate => ({ unitId: result.unitId, path: candidate.path, title: candidate.title, matches: candidate.matches }))];
+    return [{ ...unitIdentity(result.unitId), title: unit?.title, type: unit?.type, domain: unit?.domain, batchUnitIds: result.batchUnitIds, candidateCount: result.candidates.length,
+      ...(result.bodyCoverage ? { bodyCoverage: result.bodyCoverage } : {}) }, ...result.candidates.map(candidate => ({ unitId: result.unitId, path: candidate.path, title: candidate.title, matches: candidate.matches }))];
   });
   else if (view === "units") rows = units.flatMap(unit => [
     { ...unitIdentity(unit.id), type: unit.type, typePendingConfirmation: unit.typePendingConfirmation, domain: unit.domain, title: unit.title, aliases: unit.aliases },

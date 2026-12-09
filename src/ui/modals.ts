@@ -237,7 +237,7 @@ class TextInputModal extends Modal {
           .setButtonText("保存")
           .setCta()
           .onClick(() => {
-            this.finish(this.value.trim());
+            this.finish(this.secret ? this.value : this.value.trim());
             this.close();
           })
       );

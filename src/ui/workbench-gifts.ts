@@ -10,6 +10,9 @@ function giftCopy(gift: GiftNotice, english: boolean): { title: string; desc: st
   if (english && gift.title === "签到补发") return {
     title: "Check-in credit adjustment", desc: "Check-ins before 2.9 have been credited."
   };
+  if (english && gift.title === "连续签到奖励") return {
+    title: "Check-in streak gift", desc: "An extra gift for every 10-day check-in streak."
+  };
   if (english && gift.title === "2.9.5 更新礼物") return {
     title: "2.9.5 update gift", desc: "Thank you for continuing to use EchoInk."
   };

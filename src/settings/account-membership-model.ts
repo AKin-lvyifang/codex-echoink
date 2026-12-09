@@ -76,10 +76,10 @@ export interface AccountMembershipViewModel {
 /** UI intents only; a future adapter supplies the callbacks and refreshed view model. */
 export interface AccountActions {
   readonly signIn?: (input: { email: string; method: "code" | "password"; credential: string }) => Promise<void>;
-  readonly requestCode?: (input: {email:string;purpose:"login"|"password-set"|"password-reset"}) => Promise<void>;
+  readonly requestCode?: (input: {email:string;purpose:"login"|"password-reset"}) => Promise<void>;
   /** avatar: undefined keeps the current image, null restores the initial, File replaces it. */
   readonly saveProfile?: (input: { name: string; avatar?: File | null }) => Promise<void>;
-  readonly setPassword?: (input: { email: string; code: string; next: string }) => Promise<void>;
+  readonly openPasswordSettings?: () => Promise<void>;
   readonly resetPassword?: (input: { email: string; code: string; next: string }) => Promise<void>;
   readonly signOut?: () => Promise<void>;
   readonly redeem?: (code: string) => Promise<void>;

@@ -25,6 +25,7 @@ import { diskApp } from "./workbench-maintenance-chain";
 import type { PiChatSubmitRequest } from "../harness/pi-native/contracts";
 import { maintenanceVisibleCopyIsSafe } from "../knowledge-base/maintenance-user-copy";
 import { privateMaintenanceSourceScope, readPrivateMaintenanceRecords } from "../plugin/pi-knowledge-maintenance-production";
+import { armTurnWatchdog, clearTurnWatchdog, stopTurn, type CodexTurnLifecycleHost } from "../ui/codex-view/turn-lifecycle";
 
 const source = "raw/articles/星系专题.md";
 const other = "raw/articles/第二范围.md";
@@ -697,8 +698,120 @@ export async function runWorkbenchMaintenanceFollowupTests(root: string): Promis
   }
 }
 
-type ScriptBody = { messages: { role: string; content: unknown }[] };
+type ScriptBody = { messages: { role: string; content: unknown; tool_call_id?: string }[] };
 type ScriptTool = (name: string, args: object) => { id: string; type: string; function: { name: string; arguments: string } };
+
+export async function runWorkbenchMaintenanceCandidateTests(root: string): Promise<void> {
+  for (const scenario of ["watchdog", "user_stopped", "deadline"] as const) {
+    const f = await fixture(root, `candidates-${scenario}`);
+    try {
+      const unit = fixtureKnowledgeUnit("candidate", source, await fs.readFile(path.join(f.vault, source), "utf8"), "维护成果");
+      const units = [{ ...unit, points: [...unit.points, "已核对的设计约束。"] }];
+      const wikiBefore = await f.wiki();
+      const scope = { maintenanceScope: { mode: "batch", sourcePaths: [source] } as const };
+      const index = f.knowledgeIndex();
+      const snapshot = index.maintenanceCandidateSnapshot.bind(index);
+      let notifyBlocked!: () => void;
+      const blocked = new Promise<void>(resolve => { notifyBlocked = resolve; });
+      let finishLate!: () => void;
+      let searchBatches = 0;
+      let readAborted = false;
+      let blockedAt = 0;
+      index.maintenanceCandidateSnapshot = async signal => {
+        const prepared = await snapshot(signal);
+        return { ...prepared, searchWiki: async (queries, candidateSignal) => {
+          searchBatches++;
+          if (scenario === "deadline" && searchBatches === 1) return await prepared.searchWiki!(queries, candidateSignal);
+          candidateSignal.addEventListener("abort", () => { readAborted = true; }, { once: true });
+          return await new Promise(resolve => {
+            finishLate = () => resolve(new Map(queries.map(query => [query, [wiki]])));
+            blockedAt = performance.now();
+            notifyBlocked();
+          });
+        } };
+      };
+      let maintainId = "", searchId = "";
+      const pending = f.runScripted("/maintain 合成候选", scope, (body, tool, call) => {
+        if (call === 0) return [tool("note_read", { relativePath: source }), tool("note_read", { relativePath: wiki })];
+        if (call === 1) {
+          const maintain = tool("knowledge_maintain", { stage: "decompose", decompositions: [{ sourcePath: source, summary: "合成候选测试", units }] });
+          const search = tool("knowledge_search", { query: "尚未整理", kinds: ["wiki"] });
+          maintainId = maintain.id;
+          searchId = search.id;
+          return [maintain, search];
+        }
+        if (call !== 2 || scenario !== "deadline") return undefined;
+        const receipt = body.messages.findLast(message => message.role === "tool" && message.tool_call_id === maintainId);
+        assert.match(String(receipt?.content), /正文查重未完成/u);
+        return tool("knowledge_maintain", { stage: "plan", writingPlan: [{
+          id: "known-page", targetPath: wiki, sourcePaths: [source], expectedTarget: { kind: "file", contentRevision: `sha256:${createHash("sha256").update(wikiBefore).digest("hex")}` },
+          knowledge: { unitIds: [unit.id], decision: { kind: "same_point", reason: "已核对的旧页与原始资料对应", candidatePath: wiki } }
+        }] });
+      });
+      await Promise.race([blocked, pending.then(result => { throw new Error(`候选读取尚未开始，运行已结束：${result.error ?? result.terminalState}`); })]);
+
+      const maintenanceRoot = path.join(f.vault, ".obsidian/plugins/echoink/pi-agent-product-v1/knowledge");
+      const record = async () => (await readPrivateMaintenanceRecords(maintenanceRoot)).find(item => item.originConversationId === "followup")!;
+      const before = await record();
+      assert.equal(before.p1?.phase, "decompose");
+      assert.equal(before.p1?.decompositions.length, 1);
+      const stopAt = performance.now();
+      if (scenario !== "deadline") {
+        const runtime = f.runtime();
+        const host = {
+          running: true, activeRunId: "fixture", turnWatchdog: null,
+          activeRunSession: () => ({ id: "followup" }), pauseQueueForSession() {}, applyStatus() {},
+          clearTurnWatchdog: () => clearTurnWatchdog(host),
+          plugin: { isPiProductionRun: () => true, recordTaskInterruption: runtime.recordTaskInterruption.bind(runtime),
+            cancelHarnessRun: () => runtime.abort("followup") }
+        } as unknown as CodexTurnLifecycleHost;
+        if (scenario === "watchdog") armTurnWatchdog(host, 25, "Fixture watchdog");
+        else await stopTurn(host);
+      }
+      const result = await pending;
+      const elapsedMs = Math.round(performance.now() - (scenario === "deadline" ? blockedAt : stopAt));
+      assert.ok(readAborted, "the underlying candidate read observed the stop or deadline");
+      const entries = await f.branchEntries();
+      const toolResults = entries.flatMap(entry => entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : []);
+      finishLate();
+      const projection = await f.runtime().readProjection("followup");
+      const settled = await f.productRuns.read(result.productRunId);
+      assert.equal(settled?.state, "product_run_settled");
+      assert.ok(!projection.diagnostics.some(item => item.message.includes("projection_unsettled")));
+      const card = (id: string) => projection.messages.find(item => item.id.endsWith(`:tool:${id}`))?.status;
+      const maintainStatus = card(maintainId), searchStatus = card(searchId);
+      if (scenario === "deadline") {
+        assert.equal(result.terminalState, "completed", result.error);
+        assert.ok(elapsedMs >= 29_000 && elapsedMs < 33_000, `Unexpected elapsed time: ${elapsedMs} ms`);
+        assert.equal((await record()).p1?.phase, "write");
+        assert.deepEqual((await record()).p1?.p2?.candidates[0].bodyCoverage, { searched: 1, total: 2 });
+        assert.ok(toolResults.some(item => item.toolCallId === searchId && !item.isError), "the queued search runs after a partial candidate result");
+      } else {
+        assert.equal(result.terminalState, "cancelled", result.error);
+        assert.ok(elapsedMs < 2_000, `Stop took ${elapsedMs} ms`);
+        assert.equal(settled.interruption?.reason, scenario);
+        assert.equal(maintainStatus, "interrupted");
+        assert.equal(searchStatus, "interrupted");
+        assert.ok(!toolResults.some(item => item.toolCallId === searchId), "the subsequent search did not run");
+        assert.equal((await record()).p1?.p2, undefined, "late candidate results did not advance the checkpoint");
+        assert.equal(searchBatches, 1);
+        await f.reopen();
+        const restored = await f.runtime().readProjection("followup");
+        assert.equal(restored.messages.find(item => item.id.endsWith(`:tool:${searchId}`))?.status, "interrupted");
+        const resumed = await f.runScripted("/maintain 继续原清单", scope, (_body, tool, call) => call === 0 ? tool("knowledge_maintain", { stage: "resume" }) : undefined);
+        assert.equal(resumed.terminalState, "completed", resumed.error);
+        const after = await record();
+        assert.equal(after.recordId, before.recordId);
+        assert.deepEqual(after.p1?.decompositions, before.p1?.decompositions);
+        assert.equal(after.p1?.phase, "plan");
+      }
+      assert.equal(await f.wiki(), wikiBefore);
+      console.log(JSON.stringify({ kind: "maintenance-candidate-production", scenario, elapsedMs, searchBatches, maintainStatus, searchStatus, runState: settled.state }));
+    } finally {
+      await f.close();
+    }
+  }
+}
 
 function lastToolText(body: ScriptBody): string {
   return String(body.messages.findLast(message => message.role === "tool")?.content ?? "");
@@ -833,7 +946,7 @@ async function fixture(root: string, name: string, emptyRaw = false) {
       manager.appendMessage({ role: "user", content: text, timestamp: Date.now() });
       persistPiActiveLeaf({ sessionRoot: catalog.sessionRootPath, sessionManager: manager });
       bundle = await createPiProductionRuntimeBundle(plugin, localData); observeRawQueries();
-    }, runtime: () => bundle.runtime,
+    }, runtime: () => bundle.runtime, knowledgeIndex: () => bundle.knowledgeAgentIndex,
     maintenanceSnapshot: async () => {
       const snapshot: Record<string, string> = {};
       const visit = async (relative: string): Promise<void> => {
@@ -871,12 +984,12 @@ async function fixture(root: string, name: string, emptyRaw = false) {
       await bundle.runtime.abort("followup");
       const result = await handle.result; runs.push({ text: confirmation, result }); return result;
     },
-    runScripted: async (text: string, extra: Partial<PiChatSubmitRequest>, next: (body: ScriptBody, tool: ScriptTool, call: number) => ReturnType<ScriptTool> | undefined) => {
+    runScripted: async (text: string, extra: Partial<PiChatSubmitRequest>, next: (body: ScriptBody, tool: ScriptTool, call: number) => ReturnType<ScriptTool> | ReturnType<ScriptTool>[] | undefined) => {
       let call = 0;
       const tool: ScriptTool = (name, args) => ({ id: `v9-${++callNumber}`, type: "function", function: { name, arguments: JSON.stringify(args) } });
       scriptedReply = (body) => {
         const requested = next(body, tool, call++);
-        return requested ? { role: "assistant", content: null, tool_calls: [requested] } : { role: "assistant", content: "本轮依据工具真实结果结束。" };
+        return requested ? { role: "assistant", content: null, tool_calls: Array.isArray(requested) ? requested : [requested] } : { role: "assistant", content: "本轮依据工具真实结果结束。" };
       };
       try {
         const handle = await bundle.runtime.submit({ conversationId: "followup", text, submittedAt: Date.now(), permission: "workspace-write",

@@ -10,7 +10,7 @@ import { MaintenanceP1Workflow } from "../knowledge-base/maintenance-p1-workflow
 import { collectMaintenanceCandidates } from "../knowledge-base/maintenance-dedup";
 import { planMaintenanceDomainMaps } from "../knowledge-base/maintenance-domain-map";
 import { KnowledgeMaintenancePreferenceRepository } from "../knowledge-base/knowledge-maintenance-preferences";
-import type { MaintenanceDomainMapEntry, MaintenanceKnowledgeUnit, MaintenanceWikiDocument } from "../knowledge-base/maintenance-p2-contract";
+import type { MaintenanceDomainMapEntry, MaintenanceWikiDocument } from "../knowledge-base/maintenance-p2-contract";
 import { maintenanceVisibleClassification } from "../knowledge-base/maintenance-p2-planning";
 import { maintenancePageTitle } from "../knowledge-base/maintenance-page-metadata";
 import { maintenanceFailureText } from "../knowledge-base/maintenance-user-copy";
@@ -109,7 +109,7 @@ export interface CreateProductionPiKnowledgeMaintenanceOptions {
   readonly knowledgeAgentIndex?: Pick<
     KnowledgeAgentIndex,
     "readReliableKnowledgeForRaw"
-  > & Partial<Pick<KnowledgeAgentIndex, "scanLinkingDocuments" | "refresh" | "search">>;
+  > & Partial<Pick<KnowledgeAgentIndex, "scanLinkingDocuments" | "refresh" | "maintenanceCandidateSnapshot">>;
   readonly automaticLinkingEnabled?: () => boolean;
   readonly processedSources?: () => Readonly<Record<string, { fingerprint?: string }>>;
   readonly now?: () => number;
@@ -142,7 +142,7 @@ implements PiKnowledgeMaintenanceToolPort {
   private readonly p1: MaintenanceP1Workflow;
   private readonly treePlacement: CreateProductionPiKnowledgeMaintenanceOptions["treePlacement"];
   readonly activity: MaintenanceActivityController;
-  private readonly maintenanceIndex: Pick<KnowledgeAgentIndex, "scanLinkingDocuments" | "search" | "refresh">;
+  private readonly maintenanceIndex: Pick<KnowledgeAgentIndex, "scanLinkingDocuments" | "maintenanceCandidateSnapshot" | "refresh">;
 
   private readonly onTerminal?: CreateProductionPiKnowledgeMaintenanceOptions["onTerminal"];
   private readonly vaultRootPath: string;
@@ -155,7 +155,7 @@ implements PiKnowledgeMaintenanceToolPort {
   private readonly knowledgeAgentIndex?: Pick<
     KnowledgeAgentIndex,
     "readReliableKnowledgeForRaw"
-  > & Partial<Pick<KnowledgeAgentIndex, "scanLinkingDocuments" | "refresh" | "search">>;
+  > & Partial<Pick<KnowledgeAgentIndex, "scanLinkingDocuments" | "refresh" | "maintenanceCandidateSnapshot">>;
   private readonly automaticLinkingEnabled: () => boolean;
   private readonly processedSources?: CreateProductionPiKnowledgeMaintenanceOptions["processedSources"];
   private readonly sources: FilePhase3MaintenanceSourceSnapshotPort;
@@ -188,8 +188,8 @@ implements PiKnowledgeMaintenanceToolPort {
     this.domainService = options.domainService;
     this.checkWriteTarget = options.checkWriteTarget;
     this.knowledgeAgentIndex = options.knowledgeAgentIndex;
-    this.maintenanceIndex = options.knowledgeAgentIndex?.scanLinkingDocuments && options.knowledgeAgentIndex?.search && options.knowledgeAgentIndex?.refresh
-      ? options.knowledgeAgentIndex as Pick<KnowledgeAgentIndex, "scanLinkingDocuments" | "search" | "refresh">
+    this.maintenanceIndex = options.knowledgeAgentIndex?.scanLinkingDocuments && options.knowledgeAgentIndex?.maintenanceCandidateSnapshot && options.knowledgeAgentIndex?.refresh
+      ? options.knowledgeAgentIndex as Pick<KnowledgeAgentIndex, "scanLinkingDocuments" | "maintenanceCandidateSnapshot" | "refresh">
       : new KnowledgeAgentIndex({ vaultPath: this.vaultRootPath, storageRootPath: this.privateKnowledgeRootPath });
     this.treePlacement = options.treePlacement;
     this.automaticLinkingEnabled = options.automaticLinkingEnabled ?? (() => true);
@@ -239,7 +239,7 @@ implements PiKnowledgeMaintenanceToolPort {
       sourcePath: relative => { const actual = resolveKnowledgePath(this.vaultRootPath, normalizeVaultRelativePath(relative), false); if (!["raw", "inbox"].includes(knowledgePathRole(this.vaultRootPath, actual) ?? "") || !isKnowledgeMaintenanceSourcePath(actual)) throw new Error("来源不在Raw/Inbox范围"); return actual; },
       targetPath: async relative => { const actual = await this.normalizeCandidateTarget(relative); if (knowledgePathRole(this.vaultRootPath, actual) !== "wiki") throw new Error("P1只写Wiki"); return actual; },
       preparePageContent: (item, content, baseline) => this.prepareP1PageContent(item, content, baseline),
-      candidates: units => this.maintenanceCandidates(units),
+      candidates: (units, signal) => collectMaintenanceCandidates(units, candidateSignal => this.maintenanceIndex.maintenanceCandidateSnapshot(candidateSignal), { signal }),
       planMaps: entries => this.maintenanceMaps(entries),
       validateTreeTargetDirectory: (target, domain) => this.validateTreeTargetDirectory(target, domain),
       placeTree: async (job, input): Promise<MaintenanceTreeAnalysisResult> => {
@@ -317,19 +317,6 @@ implements PiKnowledgeMaintenanceToolPort {
     const documents: MaintenanceWikiDocument[] = [];
     for await (const doc of this.maintenanceIndex.scanLinkingDocuments()) if (knowledgePathRole(this.vaultRootPath, doc.path) === "wiki" && isGeneralKnowledgeWiki(knowledgeWikiProperties(doc.content))) documents.push({ path: doc.path, title: doc.title, aliases: doc.aliases, contentRevision: doc.version, content: doc.content });
     return documents;
-  }
-  private async maintenanceCandidates(units: readonly MaintenanceKnowledgeUnit[]) {
-    // Refresh on each batch, independently of optional background linking.
-    await this.maintenanceIndex.refresh();
-    const documents = (await this.maintenanceWikiDocuments()).filter(doc => !doc.content.includes("<!-- echoink-domain-map:BEGIN"));
-    const byPath = new Map(documents.map(doc => [doc.path, doc]));
-    return collectMaintenanceCandidates(units, {
-      listWiki: async () => documents,
-      searchWiki: async query => {
-        const result = await this.maintenanceIndex.search({ query: query.slice(0, 256), kinds: ["wiki"], limit: 50 });
-        return result.hits.flatMap(hit => { const doc = byPath.get(hit.vaultRelativePath); return doc ? [doc] : []; });
-      }
-    });
   }
   private async maintenanceHistoricalClassifications(): Promise<Map<string, MaintenanceDomainMapEntry>> {
     const historical = new Map<string, MaintenanceDomainMapEntry>();

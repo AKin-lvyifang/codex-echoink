@@ -112,8 +112,10 @@ export class AccountService implements CapabilityAccess {
       },
       signOut: () => this.signOut(),
       saveProfile: (input) => this.saveProfile(input),
-      setPassword: (input) => this.password(input, "password-set"),
-      resetPassword: (input) => this.password(input, "password-reset"),
+      openPasswordSettings: async () => {
+        this.openWebsite(membershipWebsiteLink("plugin.account.password", { baseURL: this.websiteUrl }));
+      },
+      resetPassword: (input) => this.resetPassword(input),
       redeem: async (code) => {
         const operation = this.operation();
         await this.call("/api/redeem", "POST", { code }, operation);
@@ -522,15 +524,14 @@ export class AccountService implements CapabilityAccess {
       this.scheduleExpiry();
     }
   }
-  private async password(
+  private async resetPassword(
     input: { email: string; code: string; next: string },
-    purpose: "password-set" | "password-reset",
   ): Promise<void> {
     const operation = this.operation();
     const result = await this.call(
       "/api/auth/password",
       "POST",
-      { ...input, purpose },
+      { ...input, purpose: "password-reset" },
       operation,
     );
     if (!this.isCurrent(operation)) {

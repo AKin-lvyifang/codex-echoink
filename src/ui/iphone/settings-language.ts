@@ -2,6 +2,9 @@ import type { IPhonePageContext } from "./workbench-contract";
 
 const messages: Record<string, string> = {
   // M11 independent journal, to-do and finance pages.
+  "登录密码": "Login password",
+  "修改密码": "Change password",
+  "设置密码": "Set password",
   "本月结余率": "Monthly savings rate", "收支分布": "Income and expense mix", "收支分布类型": "Mix type", "账户分布": "By account", "单笔金额分布": "Amount distribution", "支出原额": "Gross expense", "每日消费": "Daily spending", "剩余预算": "Remaining budget", "最大一笔": "Largest entry", "最小一笔": "Smallest entry", "平均每笔支出": "Average expense", "分类预算": "Category budgets", "分类预算读数": "Budget display", "百分比": "Percentage", "未设额度": "No limit set",
   "截止时间会保存，此设备不会发送系统提醒。": "The due time is saved. This device does not send system reminders.",
   "AI 分析": "AI analysis",

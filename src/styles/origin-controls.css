@@ -213,5 +213,7 @@ body:not(.is-mobile) [data-echoink-press-scope] .account-login-action[data-echoi
 .echoink-cloud-folder-list.is-mobile-cloud-folders button.echoink-cloud-scope-reset { min-height:32px; }
 .echoink-cloud-folder-empty { padding:22px 18px; color:var(--text-muted); font-size:calc(var(--font-text-size,16px) * .75); text-align:center; }
 .echoink-cloud-folder-empty[hidden] { display:none; }
+.cloud-sync-status, .cloud-sync-description { padding: 8px 12px; font-size: .88em; }
+.echoink-iphone label.cloud-sync-password-field[hidden], .echoink-ipad.pd-settings label.cloud-sync-password-field[hidden] { display: none; }
 .cloud-sync-folder-field { padding:12px; border-bottom:1px solid var(--background-modifier-border); }
 .cloud-sync-folder-heading { color:var(--text-normal); font-size:.88em; font-weight:500; line-height:1.55; }

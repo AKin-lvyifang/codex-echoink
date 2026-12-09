@@ -49,6 +49,7 @@ export interface CloudSyncView {
   /** The PRO device is enabled on this machine (账号与会员 → 在此设备启用). */
   readonly deviceReady: boolean;
   readonly keyReady: boolean;
+  readonly needsPassword: boolean;
   readonly enableRateLimited: boolean;
   readonly status: CloudSyncStatus | null;
   readonly devices: readonly { deviceId: string; name: string; kind: string; lastSeenAt: number }[];
@@ -59,6 +60,8 @@ const STATE_ID = "echoink-cloud-sync-state-v1";
 export class CloudSyncController {
   private engine: CloudSyncEngine | null = null;
   private key: SyncMasterKey | null = null;
+  private needsPasswordFor: string | null = null;
+  private enabling: Promise<void> | null = null;
   private keyAccount = "";
   private devices: CloudSyncView["devices"] = [];
   private readonly listeners = new Set<() => void>();
@@ -79,24 +82,31 @@ export class CloudSyncController {
   private notify(): void { for (const listener of [...this.listeners]) listener(); }
   view(): CloudSyncView {
     const session = this.ports.session();
-    return { enabled: this.ports.settings().enabled, signedIn: !!session, passwordSet: session?.passwordSet ?? false, deviceReady: !!session?.deviceId, keyReady: !!this.key && this.keyAccount === (session?.accountId ?? ""), enableRateLimited: this.enableRateLimited, status: this.engine?.snapshot() ?? null, devices: this.devices };
+    return { enabled: this.ports.settings().enabled, signedIn: !!session, passwordSet: session?.passwordSet ?? false, deviceReady: !!session?.deviceId, needsPassword: !!session && this.needsPasswordFor === session.accountId, keyReady: !!this.key && this.keyAccount === (session?.accountId ?? ""), enableRateLimited: this.enableRateLimited, status: this.engine?.snapshot() ?? null, devices: this.devices };
   }
   private deviceName(): string { return this.ports.settings().deviceName || this.ports.defaultDeviceName; }
 
   /** On plugin load: if enabled and the key is cached for this account, start quietly. */
   async start(): Promise<void> {
     if (this.starting) return this.starting;
+    if (this.enabling || this.engine) return;
     this.starting = (async () => {
       const session = this.ports.session();
       if (!this.ports.settings().enabled || !session?.deviceId) return;
       const cached = await this.loadKey(session.accountId);
-      if (!cached) return;
-      await this.run(session, cached);
+      if (!this.isCurrentSession(session) || !this.ports.settings().enabled) return;
+      if (!cached) { this.needsPasswordFor = session.accountId; this.notify(); return; }
+      await this.run(session, cached.key, cached.epoch);
     })().finally(() => { this.starting = null; });
     return this.starting;
   }
   /** User action: derive the key from the account password, prove it against the cloud, remember it on this device. */
-  async enable(password: string): Promise<void> {
+  enable(password: string): Promise<void> {
+    this.enabling ??= this.enableWithPassword(password).finally(() => { this.enabling = null; });
+    return this.enabling;
+  }
+  private async enableWithPassword(password: string): Promise<void> {
+    await this.starting;
     const session = this.ports.session();
     if (!session) throw new Error("AUTH_REQUIRED");
     if (!session.passwordSet) throw new Error("PASSWORD_REQUIRED");
@@ -107,15 +117,18 @@ export class CloudSyncController {
     }
     this.enableRateLimited = false;
     const key = await deriveMasterKey(password, session.accountId);
+    if (!this.isCurrentSession(session)) throw new Error("AUTH_REQUIRED");
     const previous = this.ports.settings().enabled;
     this.ports.settings().enabled = true;
     let ready = false;
     try {
-      await this.run(session, key, true, async () => {
-        await this.saveKey(session.accountId, key);
+      await this.run(session, key, undefined, client => client.verifyPassword(password), async () => {
+        password = "";
         await this.ports.saveSettings();
         ready = true;
       });
+      if (!this.isCurrentSession(session)) throw new Error("AUTH_REQUIRED");
+      if (this.view().needsPassword && this.engine?.snapshot().lastError === "KEY_EPOCH_MISMATCH") throw new Error("KEY_EPOCH_MISMATCH");
       if (!ready) {
         const status = this.engine?.snapshot();
         if (status?.phase === "rate-limited") {
@@ -123,11 +136,12 @@ export class CloudSyncController {
           this.enableRateLimited = true;
           throw new Error("SYNC_ENABLE_RATE_LIMITED");
         }
-        throw new Error(status?.lastError || "NETWORK");
+        throw new Error(status?.lastError || (status?.phase === "read-only" ? "SYNC_READ_ONLY" : "NETWORK"));
       }
       // Once verified, an upload failure keeps the enabled engine and its persisted retry queue alive.
       this.notify();
     } catch (error) {
+      if (!this.isCurrentSession(session)) throw error;
       this.stopEngine(); this.ports.settings().enabled = previous;
       await this.ports.saveSettings().catch(() => {});
       this.notify(); throw error;
@@ -138,6 +152,7 @@ export class CloudSyncController {
     this.inactiveRetryAt = this.engine?.snapshot().retryAt ?? this.inactiveRetryAt;
     this.enableRateLimited = false;
     this.stopEngine();
+    this.needsPasswordFor = null;
     this.ports.settings().enabled = false;
     await this.ports.saveSettings();
     this.notify();
@@ -145,10 +160,11 @@ export class CloudSyncController {
   /** The account changed or logged out: stop; a new login starts again from the cached key of that account. */
   async accountChanged(): Promise<void> {
     const session = this.ports.session();
-    if (!session || (this.cachedClient && this.cachedClient.identity !== this.clientIdentity(session))) {
-      this.inactiveRetryAt = 0; this.enableRateLimited = false;
+    const clientChanged = !session || (this.cachedClient && this.cachedClient.identity !== this.clientIdentity(session));
+    if (clientChanged) { this.inactiveRetryAt = 0; this.enableRateLimited = false; }
+    if (clientChanged || (this.keyAccount && session?.accountId !== this.keyAccount)) {
+      this.stopEngine(); this.key = null; this.keyAccount = ""; this.needsPasswordFor = null;
     }
-    if (!session || (this.keyAccount && session.accountId !== this.keyAccount)) { this.stopEngine(); this.key = null; this.keyAccount = ""; }
     if (session && this.ports.settings().enabled && !this.engine) await this.start();
     this.notify();
   }
@@ -204,24 +220,20 @@ export class CloudSyncController {
   }
   async refreshDevices(): Promise<void> {
     if (!this.engine && this.starting) await this.starting;
-    if (this.engine) return this.engine.refreshUsage();
+    if (this.engine && this.engine.snapshot().lastError !== "KEY_EPOCH_MISMATCH") return this.engine.refreshUsage();
     const session = this.ports.session(); if (!session) return;
     if (this.inactiveRetryAt > this.now()) return;
     this.deviceRefresh ??= this.refreshInactiveDevices(session).finally(() => { this.deviceRefresh = null; });
     return this.deviceRefresh;
   }
   private async refreshInactiveDevices(session: CloudSyncSession): Promise<void> {
-    const stillCurrent = () => {
-      const current = this.ports.session();
-      return current && this.clientIdentity(current) === this.clientIdentity(session);
-    };
     try {
       const usage = await this.client(session).usage();
-      if (stillCurrent()) { this.devices = usage.devices; this.notify(); }
+      if (this.isCurrentSession(session)) { this.devices = usage.devices; this.notify(); }
     } catch (error) {
       if (isCloudRateLimited(error)) {
         const delay = cloudRetryDelay(error, 1_000);
-        if (stillCurrent()) this.inactiveRetryAt = Math.min(Number.MAX_SAFE_INTEGER, this.now() + delay);
+        if (this.isCurrentSession(session)) this.inactiveRetryAt = Math.min(Number.MAX_SAFE_INTEGER, this.now() + delay);
         this.ports.onError?.(error, delay);
       }
     }
@@ -231,22 +243,39 @@ export class CloudSyncController {
   private clientIdentity(session: CloudSyncSession): string {
     return `${session.accountId}:${session.apiUrl}:${session.deviceId ?? this.ports.deviceId}`;
   }
+  private isCurrentSession(session: CloudSyncSession): boolean {
+    const current = this.ports.session();
+    return !!current && this.clientIdentity(current) === this.clientIdentity(session);
+  }
   private client(session: CloudSyncSession): CloudSyncClientPort {
     const identity = this.clientIdentity(session);
     if (this.cachedClient?.identity === identity) return this.cachedClient.client;
-    const client = this.ports.clientFactory?.(session) ?? new CloudSyncClient({ apiUrl: session.apiUrl, token: () => this.ports.session()?.token ?? null, deviceId: session.deviceId ?? this.ports.deviceId, transport: this.ports.transport });
+    const client = this.ports.clientFactory?.(session) ?? new CloudSyncClient({ apiUrl: session.apiUrl, token: () => this.isCurrentSession(session) ? this.ports.session()?.token ?? null : null, deviceId: session.deviceId ?? this.ports.deviceId, transport: this.ports.transport });
     this.cachedClient = { identity, client }; return client;
   }
-  private async run(session: CloudSyncSession, key: SyncMasterKey, fresh = false, onReady?: () => Promise<void>): Promise<void> {
+  private async run(session: CloudSyncSession, key: SyncMasterKey, cachedEpoch?: number, verifyPassword?: (client: CloudSyncClientPort) => Promise<void>, onReady?: () => Promise<void>): Promise<void> {
     if (this.deviceRefresh) await this.deviceRefresh;
+    if (!this.isCurrentSession(session)) throw new Error("AUTH_REQUIRED");
     this.stopEngine();
-    this.key = key; this.keyAccount = session.accountId;
+    this.key = null;
+    this.keyAccount = session.accountId;
     const stateKey = `${STATE_ID}:${session.accountId}`;
     const state: CloudStatePort = { load: () => this.ports.local.load(stateKey), save: value => this.ports.local.save(stateKey, value) };
-    if (fresh) await this.ports.local.save(stateKey, null);
-    const engine = new CloudSyncEngine({ fs: this.ports.fs, client: this.client(session), key, deviceId: session.deviceId ?? this.ports.deviceId, mirrorDeviceId: this.ports.deviceId, deviceName: this.deviceName(), deviceKind: this.ports.deviceKind,
+    const client = this.client(session);
+    const engine = new CloudSyncEngine({ fs: this.ports.fs, client, key, deviceId: session.deviceId ?? this.ports.deviceId, mirrorDeviceId: this.ports.deviceId, deviceName: this.deviceName(), deviceKind: this.ports.deviceKind,
       scope: () => ({ excludedFolders: this.ports.settings().excludedFolders, includeAttachments: this.ports.settings().includeAttachments }), state, base: this.ports.base, timers: this.ports.timers, now: this.now,
-      ignoredRoots: this.ports.ignoredRoots, caseInsensitivePaths: this.ports.caseInsensitivePaths, onReady,
+      ignoredRoots: this.ports.ignoredRoots, caseInsensitivePaths: this.ports.caseInsensitivePaths, cachedEpoch, verifyPassword: verifyPassword && (() => verifyPassword(client)),
+      onReady: async epoch => {
+        if (this.engine !== engine || !this.isCurrentSession(session)) throw new Error("AUTH_REQUIRED");
+        if (cachedEpoch !== epoch) await this.saveKey(session.accountId, key, epoch);
+        if (this.engine !== engine || !this.isCurrentSession(session)) throw new Error("AUTH_REQUIRED");
+        this.key = key; this.needsPasswordFor = null;
+        await onReady?.();
+      },
+      onPasswordRequired: () => {
+        if (this.engine !== engine) return;
+        this.needsPasswordFor = session.accountId; this.key = null; this.notify();
+      },
       onError: this.ports.onError, history: this.ports.history, onConflict: () => this.notify(), onDevices: devices => { this.devices = devices; },
       onLocalWrite: path => { if (!this.folderNames.includes(path.split("/")[0])) this.foldersDirty = true; this.ports.onLocalWrite?.(path); } });
     this.engine = engine;
@@ -254,20 +283,22 @@ export class CloudSyncController {
     await engine.start(this.inactiveRetryAt);
   }
   private stopEngine(): void { this.engine?.stop(); this.engine = null; this.notify(); }
-  private async loadKey(accountId: string): Promise<SyncMasterKey | null> {
+  private async loadKey(accountId: string): Promise<{ key: SyncMasterKey; epoch?: number } | null> {
     try {
       const id = `${KEY_ID}:${accountId}`;
       const raw = (await this.ports.secret?.get(id)) ?? (this.ports.local.load(id) as string | null);
       if (typeof raw !== "string" || !raw) return null;
-      const key = await importMasterKey(raw);
-      this.key = key; this.keyAccount = accountId;
-      return key;
+      if (!raw.startsWith("{")) return { key: await importMasterKey(raw) };
+      const record = JSON.parse(raw) as { key: string; keyEpoch: number };
+      if (!Number.isSafeInteger(record.keyEpoch) || record.keyEpoch < 0) return null;
+      return { key: await importMasterKey(record.key), epoch: record.keyEpoch };
     } catch { return null; }
   }
-  private async saveKey(accountId: string, key: SyncMasterKey): Promise<void> {
+  private async saveKey(accountId: string, key: SyncMasterKey, keyEpoch: number): Promise<void> {
     const id = `${KEY_ID}:${accountId}`;
-    if (this.ports.secret) { try { await this.ports.secret.set(id, key.raw); return; } catch { /* fall back to local storage */ } }
-    await this.ports.local.save(id, key.raw);
+    const record = JSON.stringify({ key: key.raw, keyEpoch });
+    if (this.ports.secret) { try { await this.ports.secret.set(id, record); return; } catch { /* fall back to local storage */ } }
+    await this.ports.local.save(id, record);
   }
 }
 

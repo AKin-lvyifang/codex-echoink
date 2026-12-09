@@ -29,11 +29,13 @@ export interface MaintenanceKnowledgeSource {
   content: string;
   contentRevision: string;
 }
-export interface MaintenanceWikiDocument {
+export interface MaintenanceWikiIdentity {
   path: string;
   title: string;
   aliases: readonly string[];
   contentRevision: string;
+}
+export interface MaintenanceWikiDocument extends MaintenanceWikiIdentity {
   content: string;
 }
 export interface MaintenanceDedupCandidate {
@@ -48,12 +50,17 @@ export interface MaintenanceUnitCandidates {
   candidates: readonly MaintenanceDedupCandidate[];
   /** Exact title/alias overlaps inside this batch; semantic identity still needs model judgment. */
   batchUnitIds: readonly string[];
+  /** Absent on records saved before coverage was tracked. Counts distinct non-empty point queries. */
+  bodyCoverage?: { searched: number; total: number };
 }
-export interface MaintenanceDedupPort {
-  /** Metadata/title pass is evaluated before point-based body search. */
-  listWiki(): Promise<readonly MaintenanceWikiDocument[]>;
-  searchWiki(query: string): Promise<readonly MaintenanceWikiDocument[]>;
+export interface MaintenanceWikiCandidateSnapshot {
+  documents: readonly MaintenanceWikiIdentity[];
+  /** Each returned key is a completed ranking, with an empty list for a genuine no-hit result. */
+  searchWiki?(this: void, queries: readonly string[], signal: AbortSignal): Promise<ReadonlyMap<string, readonly string[]>>;
 }
+export type MaintenanceCandidateCollection =
+  | { status: "ready"; candidates: readonly MaintenanceUnitCandidates[] }
+  | { status: "metadata_timeout" };
 export type MaintenanceRelationType = "上位" | "下位" | "原因" | "结果" | "对比" | "应用" | "方法";
 export interface MaintenanceRelatedEntry { type?: MaintenanceRelationType; targetPath: string; reason: string; reverseReason?: string }
 export interface MaintenanceSemanticDecision {

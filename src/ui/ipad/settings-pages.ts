@@ -154,7 +154,7 @@ export class IPadSettings {
       this.cloudDispose?.(); this.cloudDispose = renderMobileCloudSync({ language: this.host.settings().settingsLanguage, document: ctx.document, group: cloudGroup, controller: this.host.cloudSync?.() ?? null, settings: () => this.host.settings().cloudSync, save: () => this.host.saveSettings(),
         row: (_label, control) => { cloudGroup.append(control); },
         field: (label, value, change, type) => settingsField(ctx, cloudGroup, label, value, change, type),
-        switchRow: (label, checked, change) => settingsSwitch(ctx, cloudGroup, label, checked, change),
+        switchRow: (label, read, change) => settingsSwitch(ctx, cloudGroup, label, read(), change),
         button: (label, action, variant) => ipadButton(ctx.document, label, action, variant), error: failure => { cloudError.textContent = failure === undefined ? "" : settingsErrorText(failure, SETTINGS_FALLBACK.mobileSettings, this.host.settings().settingsLanguage, text => t(ctx, text)); } });
       cloudGroup.append(cloudError);
       settingsRow(ctx, settingsGroup(ctx, content, t(ctx, "关于")), "EchoInk Agent", this.host.version ?? "", () => ctx.push(this.about()));

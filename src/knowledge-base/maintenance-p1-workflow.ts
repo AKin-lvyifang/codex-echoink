@@ -21,7 +21,7 @@ import { matchesRawDigest, rawDigestSha256, type RawDigestFingerprints } from ".
 import { holdMaintenancePages, releaseMaintenancePages, serializeMaintenancePage } from "./maintenance-page-lock";
 import { groundMaintenanceKnowledgeUnits, prepareMaintenanceNewPage, validateMaintenanceNewPage } from "./maintenance-knowledge-quality";
 import { applyMaintenanceRelatedEntries, maintenancePlanRelations, maintenanceVisibleClassification, validateMaintenanceP2Plan } from "./maintenance-p2-planning";
-import type { MaintenanceDomainMapDraft, MaintenanceDomainMapEntry, MaintenanceKnowledgeSource, MaintenanceKnowledgeUnit, MaintenanceUnitCandidates } from "./maintenance-p2-contract";
+import type { MaintenanceCandidateCollection, MaintenanceDomainMapDraft, MaintenanceDomainMapEntry, MaintenanceKnowledgeSource, MaintenanceKnowledgeUnit } from "./maintenance-p2-contract";
 import { assertMaintenanceShortTitle, assertMaintenanceShortTarget, MAINTENANCE_SHORT_TITLE_POLICY } from "./maintenance-title";
 import { maintenanceReceiptForRecord } from "./maintenance-activity";
 import { maintenanceFailureText } from "./maintenance-user-copy";
@@ -49,7 +49,7 @@ export interface MaintenanceP1Host {
   sourcePath(path: string): string;
   targetPath(path: string): Promise<string>;
   preparePageContent?(item: MaintenanceWritingItem, content: string, baseline?: string): Promise<string>;
-  candidates(units: readonly MaintenanceKnowledgeUnit[]): Promise<readonly MaintenanceUnitCandidates[]>;
+  candidates(units: readonly MaintenanceKnowledgeUnit[], signal?: AbortSignal): Promise<MaintenanceCandidateCollection>;
   validateTreeTargetDirectory?(targetPath: string, domain: string): Promise<void>;
   planMaps(entries: readonly MaintenanceDomainMapEntry[]): Promise<readonly MaintenanceDomainMapDraft[]>;
   placeTree?(job: MaintenanceTreeJob, input: Readonly<PiKnowledgeMaintenanceToolInput>): Promise<MaintenanceTreeAnalysisResult>;
@@ -152,6 +152,9 @@ export class MaintenanceP1Workflow {
     const state = record.p1!;
     if (state.folderBindingsRevision !== input.folderBindingsRevision) throw new Error("维护期间目录配置已变化，原清单保留，停止写入。");
     if (state.phase === "decompose" || state.phase === "plan") {
+      if (state.phase === "decompose" && action.stage === "resume" && this.allSourcesDecomposed(record)) {
+        return await this.advanceDecomposition(input, record);
+      }
       if (action.stage === "resume" || action.stage === "inspect") return this.receipt(record,
         "继续原批拆解或汇总；检查 sourceProgress 后从 nextOffset 续读，写作清单固定前不执行写入。", action.view, action.offset);
       if (state.phase === "decompose") throw new Error("全部来源校验拆完或跳过后才能提交plan。");
@@ -401,17 +404,38 @@ export class MaintenanceP1Workflow {
       await this.finalize(input, record);
       return this.receipt(record, "本批全部跳过，没有写入。");
     }
-    if (active.every(source => state.decompositions.some(d => d.sourcePath === source.path)
-      && state.segmentedSources?.[source.path]?.complete !== false)) {
-      await this.assertSources(record);
-      const candidates = await this.host.candidates(this.units(record));
-      state.p2 = { version: 2, candidates, finalization: [], committedFinalization: {}, templateNotice: await this.host.templateNotice?.() };
+    if (this.allSourcesDecomposed(record)) {
+      let collection: MaintenanceCandidateCollection;
+      let templateNotice: string | undefined;
+      const cancelled = (): PiKnowledgeMaintenanceToolResult => ({ status: "cancelled", recordId: record.recordId,
+        maintenanceStage: "decompose", message: "候选查重已停止，拆解已保存。继续时将从候选查重开始。",
+        processedSourcePaths: [], userReceipt: { ...maintenanceReceiptForRecord(record), text: "候选查重已停止，拆解已保存。" } });
+      try {
+        if (input.signal?.aborted) return cancelled();
+        await this.assertSources(record);
+        collection = await this.host.candidates(this.units(record), input.signal);
+        if (input.signal?.aborted) return cancelled();
+        if (collection.status === "metadata_timeout") return this.receipt(record,
+          "Wiki 标题与别名查重未完成，拆解已保存。结束本轮，继续时用 stage=resume 补查；本轮暂不提交 plan。", "units");
+        templateNotice = await this.host.templateNotice?.();
+      } catch (error) {
+        if (input.signal?.aborted) return cancelled();
+        throw error;
+      }
+      if (input.signal?.aborted) return cancelled();
+      state.p2 = { version: 2, candidates: collection.candidates, finalization: [], committedFinalization: {}, templateNotice };
       state.phase = "plan";
       await this.host.save(record);
       return this.receipt(record, "参与整理的来源已拆完，Wiki候选已保存；先读候选，再stage=plan。");
     }
     return this.receipt(record, "检查点已保存，按sourceProgress继续尚未拆完的来源。",
       state.submittedUnitIds && Object.keys(state.submittedUnitIds).length ? "units" : undefined);
+  }
+
+  private allSourcesDecomposed(record: KnowledgeMaintenanceRecord): boolean {
+    const state = record.p1!;
+    return record.sources.every(source => source.skipReason || state.decompositions.some(d => d.sourcePath === source.path)
+      && state.segmentedSources?.[source.path]?.complete !== false);
   }
 
   private units(record: KnowledgeMaintenanceRecord): MaintenanceKnowledgeUnit[] {
@@ -704,6 +728,8 @@ export class MaintenanceP1Workflow {
     const sourceProgress = maintenanceP1SourceProgress(record);
     const summary = { sourceProgress, recordId: record.recordId, phase: state.phase, sourceCount: record.sources.length, userReceipt, unitCount: state.decompositions.reduce((count,d) => count + d.units.length,0), committedPageCount: Object.keys(state.committedPages).length, pendingPageCount: state.writingPlan.filter(page => !state.committedPages[page.id]).length, pendingFinalizationCount: record.sources.filter(source => !source.skipReason && !state.finalizedSources.includes(source.path)).length, pendingManagedFinalizationCount: managed.length, pendingManagedFinalization: managed.slice(0,3).map(item => ({ kind: item.kind, targetPath: item.targetPath })), inspection };
     const notice = state.p2?.templateNotice ? `\n${state.p2.templateNotice}` : "";
-    return { status: "completed", recordId: record.recordId, maintenanceStage: state.phase, userReceipt, processedSourcePaths: record.sources.filter(s => s.status === "processed").map(s => s.path), ...(!isP1Open(record) ? { maintenanceResult: record.result, producedPaths: Object.values(state.committedPages).map(p => p.path) } : {}), message: `${hasP1PartialSettlement(record) ? "本批部分完成；部分来源属性无法安全回写，请修正属性后重试。" : !isP1Open(record) && record.result.status === "partial" ? "本批仍有未完成项，请查看具体错误。" : message}${notice}\n${JSON.stringify(summary)}${inspection.nextOffset === null ? "" : `\n还有未返回的${inspection.view}，请用stage=inspect,view=${inspection.view},offset=${inspection.nextOffset}读取下一页。`}` };
+    const incomplete = inspection.view === "candidates" && state.p2?.candidates.some(item => item.bodyCoverage && item.bodyCoverage.searched < item.bodyCoverage.total);
+    const coverageNotice = incomplete ? "\n部分要点的正文查重未完成，已保留核对过的候选。查看各条 bodyCoverage；未查全且没有候选时，用 uncertain 说明判断依据。" : "";
+    return { status: "completed", recordId: record.recordId, maintenanceStage: state.phase, userReceipt, processedSourcePaths: record.sources.filter(s => s.status === "processed").map(s => s.path), ...(!isP1Open(record) ? { maintenanceResult: record.result, producedPaths: Object.values(state.committedPages).map(p => p.path) } : {}), message: `${hasP1PartialSettlement(record) ? "本批部分完成；部分来源属性无法安全回写，请修正属性后重试。" : !isP1Open(record) && record.result.status === "partial" ? "本批仍有未完成项，请查看具体错误。" : message}${notice}${coverageNotice}\n${JSON.stringify(summary)}${inspection.nextOffset === null ? "" : `\n还有未返回的${inspection.view}，请用stage=inspect,view=${inspection.view},offset=${inspection.nextOffset}读取下一页。`}` };
   }
 }

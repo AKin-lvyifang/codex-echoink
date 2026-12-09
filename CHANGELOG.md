@@ -1,5 +1,41 @@
 # Changelog
 
+## 2.9.8 - 2026-12-09
+<!-- release-type: fix -->
+### 2.9.8 · 改密码后可恢复云同步
+
+### 中文
+
+类型：修复
+
+#### 更新内容
+
+- 在「账号与会员」里点「设置密码」或「修改密码」，会打开官网会员中心的安全设置。
+- 修改或重置密码后，云同步会暂停，本机文件会保留。请把使用云同步的设备都升级到 2.9.8。同步提示输入密码时，在「账号与会员 → 云同步」输入新密码，点「开启云同步」。如果提示重新登录，先用新密码登录。
+- 修复知识库整理可能卡在检查重复资料的问题，改善中断后继续整理的稳定性。
+- 修复 iPhone 和 iPad 上待办列表的长标题溢出，以及英文界面把连续签到礼物显示成中文的问题。
+
+#### 下载与升级
+
+在 Obsidian 的第三方插件页检查更新。手动升级时，从本页下载同一版本的 `main.js`、`manifest.json` 和 `styles.css`，替换插件目录里的同名文件，保留 `data.json`。需要 Obsidian 1.11.4 或更新版本。
+
+### English
+
+**2.9.8 · Resume cloud sync after changing your password**
+
+Type: Fixes
+
+#### What's new
+
+- Select Set password or Change password in Account and membership to open the security settings on the EchoInk website.
+- Changing or resetting your password pauses cloud sync and keeps your local files. Update every device that uses cloud sync to 2.9.8. When sync asks for your password, open Account and membership → Cloud sync, enter the new password, and select Turn on cloud sync. If prompted to sign in again, use your new password.
+- Fixed a stall while Knowledge Base organization checks for duplicate sources and made it more reliable to resume interrupted work.
+- Fixed long titles overflowing in the to-do list on iPhone and iPad, and fixed the check-in streak gift appearing in Chinese in the English interface.
+
+#### Download and upgrade
+
+Check for updates in Obsidian's Community plugins settings. For a manual update, download `main.js`, `manifest.json`, and `styles.css` from this release, replace the matching files in the plugin folder, and keep `data.json`. Requires Obsidian 1.11.4 or later.
+
 ## 2.9.7 - 2026-12-04
 <!-- release-type: feat -->
 ### 2.9.7 · 手机小echo与资料整理

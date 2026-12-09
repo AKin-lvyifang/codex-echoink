@@ -22997,6 +22997,8 @@ body:not(.is-mobile) [data-echoink-press-scope] .account-login-action[data-echoi
 .echoink-cloud-folder-list.is-mobile-cloud-folders button.echoink-cloud-scope-reset { min-height:32px; }
 .echoink-cloud-folder-empty { padding:22px 18px; color:var(--text-muted); font-size:calc(var(--font-text-size,16px) * .75); text-align:center; }
 .echoink-cloud-folder-empty[hidden] { display:none; }
+.cloud-sync-status, .cloud-sync-description { padding: 8px 12px; font-size: .88em; }
+.echoink-iphone label.cloud-sync-password-field[hidden], .echoink-ipad.pd-settings label.cloud-sync-password-field[hidden] { display: none; }
 .cloud-sync-folder-field { padding:12px; border-bottom:1px solid var(--background-modifier-border); }
 .cloud-sync-folder-heading { color:var(--text-normal); font-size:.88em; font-weight:500; line-height:1.55; }
 /* Typography and control geometry remain stable in both modes. Only color
@@ -24739,9 +24741,12 @@ body:not(.is-mobile) .echoink-paper-guide-modal .echoink-paper-guide-choices {
   font-weight: 600;
 }
 .echoink-desktop-account-settings .echoink-account .echoink-cloud-sync-status { margin-left: auto; color: var(--secondary, var(--text-muted)); font-size: 12px; line-height: 1.5; text-align: right; overflow-wrap: anywhere; }
+.echoink-desktop-account-settings .echoink-account .echoink-cloud-sync-settings .echoink-settings-section-header.is-password-required { flex-wrap: wrap; }
+.echoink-desktop-account-settings .echoink-account .is-password-required .echoink-cloud-sync-status { flex-basis: 100%; margin-left: 0; text-align: left; }
 .echoink-desktop-account-settings .echoink-account .echoink-cloud-sync-device-count { color: var(--secondary, var(--text-faint)); font-size: 11px; font-variant-numeric: tabular-nums; }
 .echoink-desktop-account-settings .echoink-account :is(.echoink-cloud-sync-settings, .echoink-cloud-sync-device-section) .echoink-settings-group { display: block; padding: 0; gap: 0; border: 1px solid var(--line, var(--background-modifier-border)); border-radius: 10px; overflow: hidden; }
 .echoink-desktop-account-settings .echoink-account .echoink-cloud-sync-settings .setting-item { display: flex; align-items: center; gap: 12px; margin: 0; padding: 13px 18px; border: 0; min-width: 0; }
+.echoink-desktop-account-settings .echoink-account .echoink-cloud-sync-settings .echoink-cloud-password-row[hidden] { display: none; }
 .echoink-desktop-account-settings .echoink-account .echoink-cloud-sync-settings .setting-item + .setting-item { border-top: 1px solid var(--line, var(--background-modifier-border)); }
 .echoink-desktop-account-settings .echoink-account .echoink-cloud-sync-settings .setting-item-info { flex: 1; min-width: 0; margin: 0; }
 .echoink-desktop-account-settings .echoink-account .echoink-cloud-sync-settings .setting-item-name { font-size: 13px; font-weight: 500; line-height: 1.5; }
@@ -33590,8 +33595,8 @@ body.theme-dark :is(.echoink-iphone, .echoink-ipad) .em-todo-check-mark { color:
 :is(.echoink-iphone, .echoink-ipad) .em-todo-check-mark .em-todo-icon svg { width: 13px; height: 13px; stroke-width: 3; opacity: 0; }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-check.is-checked .em-todo-check-mark { background: var(--todo-c); }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-check.is-checked .em-todo-check-mark .em-todo-icon svg { opacity: 1; }
-:is(.echoink-iphone, .echoink-ipad) button.em-todo-row-main { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; min-height: 44px; justify-content: center; padding: 4px 0; border: 0; background: transparent; text-align: left; }
-:is(.echoink-iphone, .echoink-ipad) .em-todo-row-title { line-height: 1.4; overflow-wrap: anywhere; }
+:is(.echoink-iphone, .echoink-ipad) button.em-todo-row-main { display: flex; flex: 1; flex-direction: column; align-items: stretch; justify-content: center; gap: 2px; min-width: 0; min-height: 44px; height: auto; padding: 4px 0; border: 0; background: transparent; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+:is(.echoink-iphone, .echoink-ipad) .em-todo-row-title { line-height: 1.4; }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-row.is-done .em-todo-row-title { color: var(--em-todo-muted); text-decoration: line-through; }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-row-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; color: var(--em-todo-secondary); font-size: 12.5px; }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-row-meta > span { display: inline-flex; align-items: center; gap: 3px; }
@@ -33602,7 +33607,7 @@ body.theme-dark :is(.echoink-iphone, .echoink-ipad) .em-todo-check-mark { color:
 :is(.echoink-iphone, .echoink-ipad) .em-todo-time { flex: none; color: var(--em-todo-secondary); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-time.is-late { color: var(--em-todo-danger); }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-subrows { display: flex; flex-direction: column; padding: 0 14px 10px 46px; }
-:is(.echoink-iphone, .echoink-ipad) .em-todo-subrow { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: 14px; }
+:is(.echoink-iphone, .echoink-ipad) .em-todo-subrow { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: 14px; overflow-wrap: anywhere; }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-subrow.is-done span:last-child { color: var(--em-todo-muted); text-decoration: line-through; }
 :is(.echoink-iphone, .echoink-ipad) button.em-todo-done-toggle { display: inline-flex; align-items: center; gap: 3px; min-height: 44px; padding: 0 4px; border: 0; background: transparent; color: var(--em-todo-secondary); font-size: 13px; }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-done-toggle .em-todo-icon svg { width: 15px; height: 15px; transition: transform .2s; }
@@ -35078,8 +35083,8 @@ body.theme-dark :is(.echoink-iphone, .echoink-ipad) .em-todo-check-mark { color:
 :is(.echoink-iphone, .echoink-ipad) .em-todo-check-mark .em-todo-icon svg { width: 13px; height: 13px; stroke-width: 3; opacity: 0; }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-check.is-checked .em-todo-check-mark { background: var(--todo-c); }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-check.is-checked .em-todo-check-mark .em-todo-icon svg { opacity: 1; }
-:is(.echoink-iphone, .echoink-ipad) button.em-todo-row-main { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; min-height: 44px; justify-content: center; padding: 4px 0; border: 0; background: transparent; text-align: left; }
-:is(.echoink-iphone, .echoink-ipad) .em-todo-row-title { line-height: 1.4; overflow-wrap: anywhere; }
+:is(.echoink-iphone, .echoink-ipad) button.em-todo-row-main { display: flex; flex: 1; flex-direction: column; align-items: stretch; justify-content: center; gap: 2px; min-width: 0; min-height: 44px; height: auto; padding: 4px 0; border: 0; background: transparent; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+:is(.echoink-iphone, .echoink-ipad) .em-todo-row-title { line-height: 1.4; }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-row.is-done .em-todo-row-title { color: var(--em-todo-muted); text-decoration: line-through; }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-row-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; color: var(--em-todo-secondary); font-size: 12.5px; }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-row-meta > span { display: inline-flex; align-items: center; gap: 3px; }
@@ -35090,7 +35095,7 @@ body.theme-dark :is(.echoink-iphone, .echoink-ipad) .em-todo-check-mark { color:
 :is(.echoink-iphone, .echoink-ipad) .em-todo-time { flex: none; color: var(--em-todo-secondary); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-time.is-late { color: var(--em-todo-danger); }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-subrows { display: flex; flex-direction: column; padding: 0 14px 10px 46px; }
-:is(.echoink-iphone, .echoink-ipad) .em-todo-subrow { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: 14px; }
+:is(.echoink-iphone, .echoink-ipad) .em-todo-subrow { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: 14px; overflow-wrap: anywhere; }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-subrow.is-done span:last-child { color: var(--em-todo-muted); text-decoration: line-through; }
 :is(.echoink-iphone, .echoink-ipad) button.em-todo-done-toggle { display: inline-flex; align-items: center; gap: 3px; min-height: 44px; padding: 0 4px; border: 0; background: transparent; color: var(--em-todo-secondary); font-size: 13px; }
 :is(.echoink-iphone, .echoink-ipad) .em-todo-done-toggle .em-todo-icon svg { width: 15px; height: 15px; transition: transform .2s; }

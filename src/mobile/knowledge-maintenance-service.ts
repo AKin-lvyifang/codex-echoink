@@ -144,7 +144,7 @@ export class MobileKnowledgeMaintenanceService implements MobileMaintenancePort 
         validateSource: (path, content) => { check(); host.validateSource(job, path, content); },
         sourcePath: path => { if (!host.sourceAllowed(path)) throw new MobileMaintenanceReview(path); return path; },
         targetPath: path => host.target(path),
-        candidates: units => mobileWikiCandidates(host, units, check),
+        candidates: (units, candidateSignal) => mobileWikiCandidates(host, units, check, candidateSignal),
         planMaps: async () => [],
         recoverBeforeRebase: async () => check(),
         committedPageReceipt: (_record, item, draft) => host.receipt(job, draft.toolCallId, item.targetPath,

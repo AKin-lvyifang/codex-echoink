@@ -30,8 +30,13 @@ export interface CloudSyncEngineOptions {
   readonly smallFileLimit?: number;
   readonly onError?: (error: unknown, retryDelayMs?: number) => void;
   readonly onDevices?: (devices: CloudUsage["devices"]) => void;
-  /** Key verified, before the first local scan or upload; persist the startup choice here. */
-  readonly onReady?: () => void | Promise<void>;
+  /** A cached key with a recorded epoch belongs to that epoch for the lifetime of this engine. */
+  readonly cachedEpoch?: number;
+  /** Present only for an explicit enable. A cached key may never bootstrap an empty cloud. */
+  readonly verifyPassword?: () => Promise<void>;
+  readonly onPasswordRequired?: () => void;
+  /** Key verified, before the first local scan or upload. */
+  readonly onReady?: (epoch: number) => void | Promise<void>;
   readonly onLocalWrite?: (path: string) => void;
   /** Conflict records. Without it, conflicts fall back to copies beside the note. */
   readonly history?: CloudHistoryPort;
@@ -121,6 +126,7 @@ export class CloudSyncEngine {
   private livePages: CloudLivePage[] = [];
   private started = false;
   private initialized = false;
+  private keyEpoch: number | undefined;
   private scanRequested = true;
   private replayRequested = false;
   private smallLimit: number;
@@ -193,8 +199,8 @@ export class CloudSyncEngine {
     this.usageRequested = true;
     return this.sync(true);
   }
-  private updateUsage(usage: Pick<CloudUsage, "usedBytes" | "quotaBytes" | "readOnly" | "devices">): void {
-    if (!this.started) return;
+  private updateUsage(usage: Pick<CloudUsage, "keyEpoch" | "usedBytes" | "quotaBytes" | "readOnly" | "devices">): void {
+    this.checkEpoch(usage.keyEpoch);
     this.readOnly = usage.readOnly; this.rememberDeviceNames(usage.devices);
     this.options.onDevices?.(usage.devices);
     this.set({ usedBytes: usage.usedBytes, quotaBytes: usage.quotaBytes });
@@ -202,11 +208,41 @@ export class CloudSyncEngine {
   rememberDeviceNames(devices: readonly { deviceId: string; name: string }[]): void { for (const d of devices) this.names.set(d.deviceId, d.name); }
   private async initialize(): Promise<void> {
     const registration = await this.options.client.register({ deviceId: this.options.deviceId, name: this.options.deviceName, kind: this.options.deviceKind });
-    this.smallLimit = registration.smallFileLimit || this.smallLimit; this.updateUsage(registration);
-    if (registration.keyEpoch !== this.state.keyEpoch) await this.resetState(registration.keyEpoch);
-    await this.ensureKeyCheck(); await this.options.onReady?.(); this.initialized = true;
+    this.updateUsage(registration);
+    this.smallLimit = registration.smallFileLimit || this.smallLimit;
+    const created = await this.ensureKeyCheck();
+    this.activeEpoch();
+    await this.options.onReady?.(registration.keyEpoch);
+    this.activeEpoch();
+    if (registration.keyEpoch !== this.state.keyEpoch || created) await this.resetState(registration.keyEpoch);
+    this.initialized = true;
+  }
+  private requirePassword(): void {
+    if (!this.started) return;
+    this.stop();
+    this.set({ phase: "error", lastError: "KEY_EPOCH_MISMATCH" });
+    this.options.onPasswordRequired?.();
+  }
+  private checkEpoch(epoch: number): void {
+    if (!Number.isSafeInteger(epoch) || epoch < 0) throw new CloudApiError("REQUEST_FAILED", 502);
+    if (!this.started) throw new Error("SYNC_STOPPED");
+    const expected = this.keyEpoch ?? this.options.cachedEpoch;
+    if (expected !== undefined && expected !== epoch) {
+      this.requirePassword();
+      throw new CloudApiError("KEY_EPOCH_MISMATCH", 409);
+    }
+    this.keyEpoch = epoch;
+  }
+  private activeEpoch(): number {
+    if (!this.started || this.keyEpoch === undefined) throw new Error("SYNC_STOPPED");
+    return this.keyEpoch;
   }
   private async resetState(epoch: number): Promise<void> {
+    for (const path of Object.keys(this.state.entries)) {
+      this.activeEpoch();
+      if (isCloudText(path)) await this.options.base.remove(path);
+    }
+    this.activeEpoch();
     this.state = emptyState(epoch); this.dirty.clear(); this.tokenPaths.clear(); this.scanRequested = true; this.replayRequested = false; this.publishBlocked(); await this.saveState();
   }
   private indexPath(path: string): void { this.casePaths.set(path.normalize("NFC").toLowerCase(), path); }
@@ -255,10 +291,12 @@ export class CloudSyncEngine {
           }
         } catch (error) {
           this.again = false;
+          if (error instanceof CloudApiError && error.code === "KEY_EPOCH_MISMATCH") this.requirePassword();
+          if (!this.started) return;
           const rateLimited = isCloudRateLimited(error);
           // Close the gate before persisting pending files. Wakes can arrive while storage is writing.
           if (rateLimited) this.rateLimit(error);
-          await this.saveState();
+          if (this.initialized) await this.saveState();
           if (!rateLimited) this.fail(error);
         }
       } while (this.started && this.rateLimitUntil === null && (this.again || this.usageRequested));
@@ -332,26 +370,55 @@ export class CloudSyncEngine {
       this.retryBackoff = Math.min(this.retryBackoff * 2, 60_000);
     }
   }
-  private async ensureKeyCheck(): Promise<void> {
+  private async findKeyCheck(): Promise<CloudChange | undefined> {
     let cursor = 0;
     for (;;) {
       const page = await this.options.client.changes(cursor);
+      this.checkEpoch(page.keyEpoch);
       const existing = page.changes.find(c => c.path === KEY_CHECK_PATH && !c.deleted);
-      if (existing) { const blob = await this.download(existing); if (!blob || !await verifyKeyCheck(this.options.key, blob)) throw new SyncDecryptError("DECRYPT"); return; }
-      if (!page.more) break; cursor = page.next;
+      if (existing || !page.more) return existing;
+      cursor = page.next;
     }
-    if (!this.readOnly) await this.uploadBlob(KEY_CHECK_PATH, 1, await sealKeyCheck(this.options.key));
+  }
+  private async verifyKeyCheckFile(existing: CloudChange): Promise<void> {
+    const blob = await this.download(existing);
+    if (blob && await verifyKeyCheck(this.options.key, blob)) return;
+    if (!this.options.verifyPassword) this.requirePassword();
+    throw new SyncDecryptError("DECRYPT");
+  }
+  private async ensureKeyCheck(): Promise<boolean> {
+    const existing = await this.findKeyCheck();
+    if (existing) {
+      await this.verifyKeyCheckFile(existing);
+      return false;
+    }
+    if (!this.options.verifyPassword) {
+      this.requirePassword();
+      throw new CloudApiError("KEY_EPOCH_MISMATCH", 409);
+    }
+    if (this.readOnly) throw new CloudApiError("SYNC_READ_ONLY", 403);
+    await this.options.verifyPassword();
+    const result = await this.uploadBlob(KEY_CHECK_PATH, 1, await sealKeyCheck(this.options.key));
+    if (result.status !== "committed") {
+      const concurrent = await this.findKeyCheck();
+      if (!concurrent) throw new CloudApiError("OBJECT_MISSING", 409);
+      await this.verifyKeyCheckFile(concurrent);
+    }
+    return true;
   }
   private async uploadBlob(token: string, rev: number, blob: Uint8Array, meta?: string): Promise<{ status: "committed" | "already" | "stale"; cursor?: number }> {
     const blobHash = await sha256Hex(blob);
     if (blob.length <= this.smallLimit) {
-      const result = await this.options.client.putSmall({ path: token, rev, size: blob.length, sha256: blobHash, content: blob, ...(meta ? { meta } : {}) });
+      const result = await this.options.client.putSmall({ path: token, rev, size: blob.length, sha256: blobHash, content: blob, ...(meta ? { meta } : {}) }, this.activeEpoch());
+      this.activeEpoch();
       if (result.usedBytes !== undefined) this.set({ usedBytes: result.usedBytes }); return { status: result.status, cursor: result.cursor };
     }
-    const [link] = await this.options.client.uploadUrls([{ path: token, rev, size: blob.length, sha256: blobHash }]);
+    const [link] = await this.options.client.uploadUrls([{ path: token, rev, size: blob.length, sha256: blobHash }], this.activeEpoch());
     if (!link || link.status === "stale" || !link.url) return { status: "stale" };
+    this.activeEpoch();
     await this.options.client.putObject(link.url, blob);
-    const result = await this.options.client.commit([{ path: token, rev, size: blob.length, ...(meta ? { meta } : {}) }]);
+    const result = await this.options.client.commit([{ path: token, rev, size: blob.length, ...(meta ? { meta } : {}) }], this.activeEpoch());
+    this.activeEpoch();
     if (result.usedBytes !== undefined) this.set({ usedBytes: result.usedBytes }); return { status: result.results[0]?.status ?? "stale", cursor: result.cursor };
   }
   private async pull(): Promise<void> {
@@ -363,7 +430,7 @@ export class CloudSyncEngine {
       if (usePush) for (const change of pushed!.changes) if (!change.deleted && (change.content !== undefined
         ? await sha256Hex(base64ToBytes(change.content)) !== change.sha256 : !change.url || !change.expiresAt || change.expiresAt <= this.now())) { usePush = false; break; }
       const page = usePush ? { ...pushed!, more: false, next: pushed!.cursor } : await this.options.client.changes(this.state.cursor);
-      if (page.keyEpoch !== this.state.keyEpoch) { await this.resetState(page.keyEpoch); await this.scanLocal(); continue; }
+      this.checkEpoch(page.keyEpoch);
       for (const change of page.changes) {
         if (change.deviceId === this.options.deviceId) await this.observeOwn(change);
         else { await this.applyOrBlock(change); changed = true; }
@@ -373,13 +440,15 @@ export class CloudSyncEngine {
       this.state.cursor = Math.max(this.state.cursor, page.next); await this.saveState();
       if (!page.more && this.livePages.length === 0) break;
     }
-    if (changed) this.updateUsage(await this.options.client.usage());
+    if (changed && this.started) this.updateUsage(await this.options.client.usage());
   }
   /** An independent compensation pass; applied versions are skipped before fetching bodies. */
   private async replay(): Promise<void> {
     let cursor = this.state.replayCursor ?? 0;
     for (;;) {
+      this.activeEpoch();
       const page = await this.options.client.changes(cursor);
+      this.checkEpoch(page.keyEpoch);
       for (const change of page.changes) { if (change.deviceId === this.options.deviceId) await this.observeOwn(change); else await this.applyOrBlock(change, true); }
       if (!page.more) { delete this.state.replayCursor; break; }
       cursor = page.next; this.state.replayCursor = cursor; await this.saveState();
@@ -415,6 +484,7 @@ export class CloudSyncEngine {
     return resolved;
   }
   private async apply(change: CloudChange, replaying = false): Promise<void> {
+    this.activeEpoch();
     if (change.path === KEY_CHECK_PATH) return;
     const knownPath = this.tokenPaths.get(change.path), known = knownPath ? this.state.entries[knownPath] : undefined;
     if (known?.applied && (known.applied[change.deviceId] ?? 0) >= change.rev) return;
@@ -432,6 +502,7 @@ export class CloudSyncEngine {
       // A deletion written before this device's latest upload never saw that upload: keep the file; the upload restores it there.
       const concurrent = known.uploadCursor !== undefined && change.cursor < known.uploadCursor;
       if (bytes === null || (hash === known.sha256 && !concurrent) || knownPath.startsWith(`${SYNC_DEVICES_DIR}/`)) {
+        this.activeEpoch();
         if (bytes !== null) { await this.options.fs.remove(knownPath); this.options.onLocalWrite?.(knownPath); }
         known.sha256 = ""; this.dirty.delete(knownPath); await this.options.base.remove(knownPath);
         if (bytes !== null) await this.removeEmptyParents(knownPath);
@@ -491,6 +562,7 @@ export class CloudSyncEngine {
   }
   /** Recover this writer's revision clock after an interrupted acknowledgement or a fresh state cache. */
   private async observeOwn(change: CloudChange): Promise<void> {
+    this.activeEpoch();
     if (change.path === KEY_CHECK_PATH) return;
     const knownPath = this.tokenPaths.get(change.path), known = knownPath ? this.state.entries[knownPath] : undefined;
     if (known && change.rev <= known.rev && !known.attempt) return;
@@ -580,7 +652,7 @@ export class CloudSyncEngine {
     await this.saveState();
     if (!item.path.startsWith(`${SYNC_DEVICES_DIR}/`)) this.set({ activePath: item.path, activeDirection: "up" });
     const result = item.blob ? await this.uploadBlob(item.entry.token, item.rev, item.blob, item.meta)
-      : await this.options.client.commit([{ path: item.entry.token, rev: item.rev, deleted: true }]).then(value => { if (value.usedBytes !== undefined) this.set({ usedBytes: value.usedBytes }); return { status: value.results[0]?.status ?? "stale", cursor: value.cursor }; });
+      : await this.options.client.commit([{ path: item.entry.token, rev: item.rev, deleted: true }], this.activeEpoch()).then(value => { if (value.usedBytes !== undefined) this.set({ usedBytes: value.usedBytes }); return { status: value.results[0]?.status ?? "stale", cursor: value.cursor }; });
     await this.finish(item, result.status, result.cursor);
     await this.saveState(); this.set({ pending: this.dirty.size });
   }
@@ -590,18 +662,20 @@ export class CloudSyncEngine {
     const first = items.find(item => !item.path.startsWith(`${SYNC_DEVICES_DIR}/`)); if (first) this.set({ activePath: first.path, activeDirection: "up" });
     let reply: Awaited<ReturnType<NonNullable<CloudSyncClientPort["putBatch"]>>>;
     try {
-      reply = await this.options.client.putBatch!(await Promise.all(items.map(async item => ({ path: item.entry.token, rev: item.rev, size: item.blob!.length, sha256: await sha256Hex(item.blob!), content: item.blob!, ...(item.meta ? { meta: item.meta } : {}) }))));
+      reply = await this.options.client.putBatch!(await Promise.all(items.map(async item => ({ path: item.entry.token, rev: item.rev, size: item.blob!.length, sha256: await sha256Hex(item.blob!), content: item.blob!, ...(item.meta ? { meta: item.meta } : {}) }))), this.activeEpoch());
     } catch (error) {
       // An older service without put-batch: remember, and send these one by one.
       if (error instanceof CloudApiError && (error.status === 404 || error.status === 405)) { this.batchUnsupported = true; for (const item of items) await this.uploadOne(item); return; }
       throw error;
     }
+    this.activeEpoch();
     if (reply.usedBytes !== undefined) this.set({ usedBytes: reply.usedBytes });
     const status = new Map<string, "committed" | "already" | "stale">(reply.results.map(r => [`${r.path}@${r.rev}`, r.status]));
     for (const item of items) await this.finish(item, status.get(`${item.entry.token}@${item.rev}`) ?? "stale", reply.cursor);
     await this.saveState(); this.set({ pending: this.dirty.size });
   }
   private async finish(item: Prepared, result: "committed" | "already" | "stale", cursor?: number): Promise<void> {
+    this.activeEpoch();
     const { path, entry, rev, hash, bytes, generation } = item;
     if (item.folder) {
       if (result === "stale") { this.replayRequested = true; this.again = true; entry.rev = rev; delete entry.attempt; return; }
@@ -624,6 +698,7 @@ export class CloudSyncEngine {
   private async resolveConflict(path: string, entry: Entry, change: CloudChange, local: Uint8Array, theirs: Uint8Array, theirsHash: string): Promise<boolean> {
     const remoteAt = (await openMeta(this.options.key, change.meta))?.editedAt ?? this.now();
     const localAt = (await this.options.fs.stat(path))?.mtime || this.now();
+    this.activeEpoch();
     const remoteWins = remoteAt > localAt || (remoteAt === localAt && change.deviceId > this.options.deviceId);
     if (remoteWins) {
       await this.options.history!.add(path, local, { editedAt: localAt, deviceName: this.options.deviceName });
@@ -638,14 +713,20 @@ export class CloudSyncEngine {
     this.set({ conflicts: this.status.conflicts + 1 }); this.options.onConflict?.(path);
     return remoteWins;
   }
+  private acceptLiveEpoch(epoch: number): boolean {
+    if (!this.started) return false;
+    try { this.checkEpoch(epoch); return true; } catch { return false; }
+  }
   private openLive(): void {
     if (!this.started || !this.initialized || this.live || this.rateLimitUntil !== null) return;
-    this.live = this.options.client.live(this.options.deviceId, {
-      onOpen: (cursor, epoch) => { this.liveBackoff = 1_000; this.set({ live: true }); if (this.retryTimer === null && (cursor > this.state.cursor || epoch !== this.state.keyEpoch)) void this.sync(); },
-      onCursor: cursor => { if (this.retryTimer === null && cursor > this.state.cursor) void this.sync(); },
-      onChanges: page => { if (!this.started) return; if (this.livePages.length >= 64) this.livePages = []; this.livePages.push(page); if (this.retryTimer === null) void this.sync(); },
+    const live = this.options.client.live(this.options.deviceId, {
+      onOpen: (cursor, epoch) => { if (!this.acceptLiveEpoch(epoch)) return; this.liveBackoff = 1_000; this.set({ live: true }); if (this.retryTimer === null && cursor > this.state.cursor) void this.sync(); },
+      onCursor: (cursor, epoch) => { if (epoch !== undefined && !this.acceptLiveEpoch(epoch)) return; if (this.retryTimer === null && cursor > this.state.cursor) void this.sync(); },
+      onChanges: page => { if (!this.acceptLiveEpoch(page.keyEpoch)) return; if (this.livePages.length >= 64) this.livePages = []; this.livePages.push(page); if (this.retryTimer === null) void this.sync(); },
       onClose: () => { this.live = null; this.set({ live: false }); if (!this.started || this.rateLimitUntil !== null) return; this.liveTimer = this.timers.setTimeout(() => { this.liveTimer = null; this.wake(); }, this.liveBackoff); this.liveBackoff = Math.min(this.liveBackoff * 2, 60_000); }
     });
+    if (this.started) this.live = live;
+    else live?.close();
   }
   wake(): void { if (!this.started || this.rateLimitUntil !== null) return; void this.sync().then(() => this.openLive()); }
   private async applyFolder(path: string, change: CloudChange): Promise<void> {
@@ -662,6 +743,7 @@ export class CloudSyncEngine {
     for (const part of folder.split("/").filter(Boolean)) {
       current = current ? `${current}/${part}` : part;
       const stat = await this.options.fs.stat(current);
+      this.activeEpoch();
       if (stat?.type === "file") {
         // An empty file holds no content to lose; anything else stays and blocks.
         if (stat.size !== 0) throw new CloudPathBlockedError(current);
@@ -670,7 +752,7 @@ export class CloudSyncEngine {
         this.dirty.delete(current);
         await this.options.base.remove(current);
       }
-      if (stat?.type !== "folder") { await this.options.fs.mkdir(current); if (announce) this.options.onLocalWrite?.(current); }
+      if (stat?.type !== "folder") { this.activeEpoch(); await this.options.fs.mkdir(current); if (announce) this.options.onLocalWrite?.(current); }
       this.indexPath(current);
     }
   }
@@ -679,7 +761,7 @@ export class CloudSyncEngine {
     this.applyingPath = null;
     try { await this.apply(change, replaying); }
     catch (error) {
-      if (error instanceof CloudApiError || error instanceof CloudNetworkError || error instanceof SyncDecryptError || isCloudRateLimited(error)) throw error;
+      if (!this.started || error instanceof CloudApiError || error instanceof CloudNetworkError || error instanceof SyncDecryptError || isCloudRateLimited(error)) throw error;
       this.block(change, error);
       return;
     }
@@ -722,6 +804,7 @@ export class CloudSyncEngine {
     if (!path || !await this.options.fs.exists(path)) return true;
     const listed = await this.options.fs.list(path);
     if (listed.files.length || listed.folders.length) return false;
+    this.activeEpoch();
     await this.options.fs.rmdir(path, false); this.options.onLocalWrite?.(path); return true;
   }
   /**
@@ -742,6 +825,7 @@ export class CloudSyncEngine {
   }
   private async writeBytes(path: string, bytes: Uint8Array): Promise<void> {
     await this.ensureFolderPath(parentOf(path), false);
+    this.activeEpoch();
     await this.options.fs.writeBinary(path, new Uint8Array(bytes).buffer); this.indexPath(path); this.options.onLocalWrite?.(path);
   }
   private async writeConflict(path: string, body: Uint8Array, deviceId: string): Promise<void> {
@@ -764,6 +848,7 @@ export class CloudSyncEngine {
     this.set({ cursor: this.state.cursor }); this.publishBlocked();
   }
   private async saveState(): Promise<void> {
+    if (!this.started) return;
     this.state.pending = [...this.dirty]; await this.options.state.save(JSON.parse(JSON.stringify(this.state))); this.set({ cursor: this.state.cursor });
   }
 }

@@ -13,6 +13,8 @@ import { readKnowledgeLinkingDocument } from "./knowledge-linking";
 import type { KnowledgeLinkingDocument } from "./knowledge-linking-types";
 import type { KnowledgeSearchKind } from "./search/contracts";
 import type { KnowledgeBodySearchPort } from "./vault-body-search";
+import type { MaintenanceWikiCandidateSnapshot, MaintenanceWikiIdentity } from "./maintenance-p2-contract";
+import { yieldSearchTask } from "./search/scheduling";
 
 const { createHash } = getDesktopCrypto();
 
@@ -168,6 +170,7 @@ interface StoredKnowledgeEntry {
   applicability?: KnowledgeApplicability;
   relationSchema?: 2;
   wikiPolicy?: KnowledgeWikiProperties;
+  maintenanceDomainMap?: boolean;
 }
 
 interface StoredKnowledgeAgentIndex {
@@ -246,11 +249,13 @@ export class KnowledgeAgentIndex {
     return await this.refreshInvalidated();
   }
 
-  private async ensureFresh(): Promise<void> {
+  private async ensureFresh(signal?: AbortSignal): Promise<void> {
     if ((this.current?.bindingRevision ?? 0) !== (getKnowledgeFolderBindings(this.vaultPath)?.revision ?? 0)) this.invalidateMaintenance();
     while (!this.current || this.refreshedVersion !== this.invalidationVersion) {
+      signal?.throwIfAborted();
       await this.refreshInvalidated();
     }
+    signal?.throwIfAborted();
   }
 
   private async refreshInvalidated(): Promise<KnowledgeAgentIndexRefreshResult> {
@@ -271,6 +276,42 @@ export class KnowledgeAgentIndex {
     } finally {
       if (this.refreshInFlight === running) this.refreshInFlight = null;
     }
+  }
+
+  /** One metadata/term snapshot for a maintenance batch. No public search cache or navigation reads. */
+  async maintenanceCandidateSnapshot(signal: AbortSignal): Promise<MaintenanceWikiCandidateSnapshot> {
+    signal.throwIfAborted();
+    // The filesystem can change before its Vault event arrives. Refresh only the maintenance index.
+    this.invalidateMaintenance();
+    await this.ensureFresh(signal);
+    const index = this.requireCurrent();
+    const entries: StoredKnowledgeEntry[] = [];
+    const documents: MaintenanceWikiIdentity[] = [];
+    let visited = 0;
+    for (const entry of Object.values(index.entries)) {
+      signal.throwIfAborted();
+      if (++visited % 64 === 0) await yieldSearchTask(signal);
+      const { vaultRelativePath: path, title, aliases = [], contentRevision } = entry;
+      if (entry.kind !== "wiki" || entry.maintenanceDomainMap || !entry.wikiPolicy || !isGeneralKnowledgeWiki(entry.wikiPolicy)
+        || knowledgePathRole(this.vaultPath, path) !== "wiki") continue;
+      entries.push(entry);
+      documents.push({ path, title, aliases, contentRevision });
+    }
+    return { documents, searchWiki: async (queries, searchSignal) => {
+      const rankings = queries.map(query => ({ query, tokens: Object.keys(tokenCounts(query)), hits: [] as Array<{ path: string; score: number }> }));
+      for (const [position, entry] of entries.entries()) {
+        searchSignal.throwIfAborted();
+        if (position > 0 && position % 32 === 0) await yieldSearchTask(searchSignal);
+        const path = entry.vaultRelativePath;
+        if (this.bodySearch && !this.bodySearch.allowsPath(path)) continue;
+        for (const { tokens, hits } of rankings) {
+          const score = tokens.reduce((sum, token) => sum + Math.min(entry.bodyTokens[token] ?? 0, 20), 0);
+          if (score > 0) hits.push({ path, score });
+        }
+      }
+      return new Map(rankings.map(({ query, hits }) => [query,
+        hits.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path)).slice(0, MAX_PAGE_SIZE).map(hit => hit.path)]));
+    } };
   }
 
   async search(
@@ -597,7 +638,7 @@ export class KnowledgeAgentIndex {
         if (scannedCount % 16 === 0) await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
         if (knowledgePathRole(vaultRoot, file.vaultRelativePath) !== kind) continue;
         const oldEntry = previous.entries[file.vaultRelativePath];
-        if (oldEntry?.relationSchema === 2 && (kind !== "wiki" || oldEntry.wikiPolicy !== undefined)
+        if (oldEntry?.relationSchema === 2 && (kind !== "wiki" || oldEntry.wikiPolicy !== undefined && oldEntry.maintenanceDomainMap !== undefined)
           && (kind !== "raw" || !isRawMarkdownPath(file.vaultRelativePath) || oldEntry.originalBodyRevision !== undefined)
           && oldEntry.kind === kind && (previous.bindingRevision ?? 0) === (getKnowledgeFolderBindings(vaultRoot)?.revision ?? 0) && metadataMatches(oldEntry, file.stat)) {
           reused.set(file.vaultRelativePath, oldEntry);
@@ -762,7 +803,7 @@ async function buildCandidateEntry(
     titleTokens: tokenCounts([title, ...aliases].join("\n")),
     bodyTokens: isText ? tokenCounts(text) : {},
     relationSchema: 2,
-    ...(kind === "wiki" ? { wikiPolicy: knowledgeWikiProperties(text) } : {}),
+    ...(kind === "wiki" ? { wikiPolicy: knowledgeWikiProperties(text), maintenanceDomainMap: text.includes("<!-- echoink-domain-map:BEGIN") } : {}),
     links: extractKnowledgeLinks(text),
     applicability: extractKnowledgeApplicability(text),
     rawLinks: kind === "raw"
@@ -1203,6 +1244,7 @@ function normalizeStoredEntry(value: unknown, vaultRoot = ""): StoredKnowledgeEn
         ? record.title.trim()
         : path.posix.basename(relativePath, path.posix.extname(relativePath)),
       ...(record.wikiPolicy && typeof record.wikiPolicy.merged === "boolean" && typeof record.wikiPolicy.specialized === "boolean" ? { wikiPolicy: record.wikiPolicy } : {}),
+      ...(typeof record.maintenanceDomainMap === "boolean" ? { maintenanceDomainMap: record.maintenanceDomainMap } : {}),
       aliases: Array.isArray(record.aliases) ? record.aliases.filter((alias): alias is string => typeof alias === "string") : [],
       contentRevision: revision,
       ...(record.originalBodyRevision === null ? { originalBodyRevision: null } :

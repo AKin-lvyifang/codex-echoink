@@ -5,7 +5,7 @@ import { readMaintenanceFrontmatterProperty } from "../knowledge-base/maintenanc
 import { createMaintenanceSectionSnapshot } from "../knowledge-base/maintenance-section-patch";
 import { isGeneralKnowledgeWiki, isKnowledgeMap, knowledgeWikiProperties } from "../knowledge-base/knowledge-wiki-policy";
 import type { MaintenanceDecomposition, MaintenanceWritingItem } from "../knowledge-base/maintenance-p1-contract";
-import type { MaintenanceKnowledgeUnit, MaintenanceUnitCandidates, MaintenanceWikiDocument } from "../knowledge-base/maintenance-p2-contract";
+import type { MaintenanceKnowledgeUnit, MaintenanceWikiIdentity } from "../knowledge-base/maintenance-p2-contract";
 import { maintenanceRevision, MobileMaintenanceReview, type MobileMaintenanceVault } from "./knowledge-maintenance-vault";
 import type { MobileMaintenanceBatch } from "./knowledge-maintenance-journal";
 
@@ -45,25 +45,29 @@ export async function decomposeMobileSource(model: MobileMaintenanceModel, path:
 }
 
 const nameKey = (value: string): string => value.normalize("NFKC").trim().toLowerCase();
-export async function mobileWikiCandidates(vault: MobileMaintenanceVault, units: readonly MaintenanceKnowledgeUnit[], check: () => void): Promise<MaintenanceUnitCandidates[]> {
-  const names = new Set(units.flatMap(unit => [unit.title, ...unit.aliases]).map(nameKey));
-  const documents: MaintenanceWikiDocument[] = [];
-  for (const file of vault.app.vault.getMarkdownFiles()) {
-    if (!vault.wikiAllowed(file.path)) continue;
-    const cache = vault.app.metadataCache.getFileCache(file);
-    const metadataAliases: unknown = cache?.frontmatter?.aliases;
-    const cachedNames = [file.basename, ...cache?.headings?.filter(heading => heading.level === 1).map(heading => heading.heading) ?? [],
-      ...Array.isArray(metadataAliases) ? metadataAliases.filter((alias): alias is string => typeof alias === "string") : []];
-    if (!cachedNames.some(name => names.has(nameKey(name)))) continue;
-    check();
-    const content = await vault.read(file.path);
-    if (content === null || isKnowledgeMap(file.path, content) || !isGeneralKnowledgeWiki(knowledgeWikiProperties(content))) continue;
-    if (content.length > 24_000 || documents.length >= 12) throw new MobileMaintenanceReview(file.path);
-    const aliasField = readMaintenanceFrontmatterProperty(content, "aliases").value;
-    const aliases = [...new Set([file.basename, ...Array.isArray(aliasField) ? aliasField.filter((alias): alias is string => typeof alias === "string") : []])];
-    documents.push({ path: file.path, title: maintenancePageTitle(content, file.path), aliases, content, contentRevision: maintenanceRevision(content) });
-  }
-  return collectMaintenanceCandidates(units, { listWiki: async () => documents, searchWiki: async () => [] });
+export function mobileWikiCandidates(vault: MobileMaintenanceVault, units: readonly MaintenanceKnowledgeUnit[], check: () => void, signal?: AbortSignal) {
+  return collectMaintenanceCandidates(units, async candidateSignal => {
+    const names = new Set(units.flatMap(unit => [unit.title, ...unit.aliases]).map(nameKey));
+    const documents: MaintenanceWikiIdentity[] = [];
+    for (const file of vault.app.vault.getMarkdownFiles()) {
+      candidateSignal.throwIfAborted();
+      if (!vault.wikiAllowed(file.path)) continue;
+      const cache = vault.app.metadataCache.getFileCache(file);
+      const metadataAliases: unknown = cache?.frontmatter?.aliases;
+      const cachedNames = [file.basename, ...cache?.headings?.filter(heading => heading.level === 1).map(heading => heading.heading) ?? [],
+        ...Array.isArray(metadataAliases) ? metadataAliases.filter((alias): alias is string => typeof alias === "string") : []];
+      if (!cachedNames.some(name => names.has(nameKey(name)))) continue;
+      check();
+      const content = await vault.read(file.path);
+      candidateSignal.throwIfAborted();
+      if (content === null || isKnowledgeMap(file.path, content) || !isGeneralKnowledgeWiki(knowledgeWikiProperties(content))) continue;
+      if (content.length > 24_000 || documents.length >= 12) throw new MobileMaintenanceReview(file.path);
+      const aliasField = readMaintenanceFrontmatterProperty(content, "aliases").value;
+      const aliases = [...new Set([file.basename, ...Array.isArray(aliasField) ? aliasField.filter((alias): alias is string => typeof alias === "string") : []])];
+      documents.push({ path: file.path, title: maintenancePageTitle(content, file.path), aliases, contentRevision: maintenanceRevision(content) });
+    }
+    return { documents }; // Mobile only reads bounded exact-title candidates.
+  }, { signal });
 }
 
 export async function proposeMobileWrites(model: MobileMaintenanceModel, vault: MobileMaintenanceVault, batch: MobileMaintenanceBatch,

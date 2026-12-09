@@ -133,7 +133,7 @@ export class DesktopAccountMembershipController implements DesktopAccountMembers
       if (this.root) this.draw();
       return;
     }
-    if (signature !== this.signature) { this.current = next; this.signature = signature; this.pending = true; Object.assign(this.rendered, next); this.frames.forEach(frame => this.updateFrameState(frame)); }
+    if (signature !== this.signature) { this.current = next; this.signature = signature; this.pending = true; Object.assign(this.rendered, next); }
     if (this.pending && !this.submitting && !this.frames.length && !this.root?.querySelector(".desktop-account-redemption")) this.draw();
   }
   private draw(): void {
@@ -174,16 +174,8 @@ export class DesktopAccountMembershipController implements DesktopAccountMembers
     body.querySelector<HTMLElement>("input:not([disabled]), button:not([disabled])")?.focus({ preventScroll: true });
   }
   private showFrame(frame: Frame): void {
-    this.updateFrameState(frame);
     this.detail?.appendChild(frame.page); if (this.detail) this.detail.hidden = false;
     frame.body.querySelector<HTMLElement>("input:not([disabled]), button:not([disabled])")?.focus({ preventScroll: true });
-  }
-  private updateFrameState(frame: Frame): void {
-    const state = frame.body.querySelector<HTMLElement>("[data-account-password-state]");
-    const action = frame.body.querySelector<HTMLButtonElement>("[data-account-password-action]");
-    const set = this.current.identity?.passwordSet, en = this.options.language === "en";
-    if (state) state.textContent = set ? en ? "Set" : "已设置" : en ? "Not set" : "尚未设置";
-    if (action) action.textContent = set ? en ? "Change password" : "修改密码" : en ? "Set password" : "设置密码";
   }
   private restorePendingFocus(): void {
     const target = this.pendingFocus;

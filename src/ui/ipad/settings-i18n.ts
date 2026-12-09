@@ -1,6 +1,9 @@
 import type { IPadWorkbenchHost } from "./workbench-contract";
 const english: Record<string, string> = {
   // M10 account controls. Account names, emails and user content stay unchanged.
+  "登录密码": "Login password",
+  "修改密码": "Change password",
+  "设置密码": "Set password",
   "早鸟终生买断": "Early lifetime",
   "PRO 月卡": "PRO Monthly",
   "PRO 季卡": "PRO Quarterly",

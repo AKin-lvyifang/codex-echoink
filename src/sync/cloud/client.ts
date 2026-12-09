@@ -8,7 +8,7 @@ export interface CloudUsage { readonly usedBytes: number; readonly quotaBytes: n
 export interface CloudFileRef { readonly path: string; readonly rev: number; readonly size: number; readonly sha256: string; readonly meta?: string }
 export type CloudCommitStatus = "committed" | "already" | "stale";
 export interface CloudLivePage { readonly fromCursor: number; readonly cursor: number; readonly keyEpoch: number; readonly changes: readonly CloudChange[] }
-export interface CloudLiveHandlers { onChanges?(page: CloudLivePage): void; onCursor(cursor: number): void; onOpen(cursor: number, keyEpoch: number): void; onClose(): void }
+export interface CloudLiveHandlers { onChanges?(page: CloudLivePage): void; onCursor(cursor: number, keyEpoch?: number): void; onOpen(cursor: number, keyEpoch: number): void; onClose(): void }
 
 export class CloudApiError extends Error {
   readonly code: string; readonly status: number; readonly extra: Record<string, unknown>;
@@ -40,14 +40,15 @@ function responseRetryAfter(headers: Record<string, string> = {}): number | unde
 
 export interface CloudSyncClientPort {
   register(input: { deviceId: string; name: string; kind: "desktop" | "phone" | "tablet" }): Promise<CloudRegistration>;
+  verifyPassword(password: string): Promise<void>;
   usage(): Promise<CloudUsage>;
   changes(since: number): Promise<{ changes: readonly CloudChange[]; next: number; more: boolean; cursor: number; keyEpoch: number }>;
-  putSmall(file: CloudFileRef & { content: Uint8Array }): Promise<{ status: CloudCommitStatus; cursor: number; usedBytes?: number }>;
+  putSmall(file: CloudFileRef & { content: Uint8Array }, keyEpoch: number): Promise<{ status: CloudCommitStatus; cursor: number; usedBytes?: number }>;
   /** Many small files in one request; services without it answer 404 and the engine falls back to putSmall. */
-  putBatch?(files: readonly (CloudFileRef & { content: Uint8Array })[]): Promise<{ cursor: number; usedBytes?: number; results: readonly { path: string; rev: number; status: CloudCommitStatus }[] }>;
-  uploadUrls(files: readonly CloudFileRef[]): Promise<readonly { path: string; rev: number; status: "upload" | "stale"; url?: string }[]>;
+  putBatch?(files: readonly (CloudFileRef & { content: Uint8Array })[], keyEpoch: number): Promise<{ cursor: number; usedBytes?: number; results: readonly { path: string; rev: number; status: CloudCommitStatus }[] }>;
+  uploadUrls(files: readonly CloudFileRef[], keyEpoch: number): Promise<readonly { path: string; rev: number; status: "upload" | "stale"; url?: string }[]>;
   putObject(url: string, bytes: Uint8Array): Promise<void>;
-  commit(files: readonly ({ path: string; rev: number; size: number; meta?: string } | { path: string; rev: number; deleted: true })[]): Promise<{ cursor: number; usedBytes?: number; results: readonly { path: string; rev: number; status: CloudCommitStatus }[] }>;
+  commit(files: readonly ({ path: string; rev: number; size: number; meta?: string } | { path: string; rev: number; deleted: true })[], keyEpoch: number): Promise<{ cursor: number; usedBytes?: number; results: readonly { path: string; rev: number; status: CloudCommitStatus }[] }>;
   downloadUrls(files: readonly { deviceId: string; path: string; rev: number }[]): Promise<readonly { deviceId: string; path: string; rev: number; status: "inline" | "download" | "missing"; content?: string; url?: string }[]>;
   getObject(url: string): Promise<Uint8Array>;
   reset(): Promise<{ cursor: number; keyEpoch: number }>;
@@ -101,21 +102,25 @@ export class CloudSyncClient implements CloudSyncClientPort {
     return result.body as T;
   }
   register(input: { deviceId: string; name: string; kind: "desktop" | "phone" | "tablet" }): Promise<CloudRegistration> { return this.call("/sync/devices", "POST", input); }
+  async verifyPassword(password: string): Promise<void> {
+    const result = await this.call<{ ok: boolean }>("/api/auth/verify-password", "POST", { password });
+    if (result?.ok !== true) throw new CloudApiError("REQUEST_FAILED", 502);
+  }
   usage(): Promise<CloudUsage> { return this.call("/sync/usage", "GET"); }
   changes(since: number) { return this.call<{ changes: CloudChange[]; next: number; more: boolean; cursor: number; keyEpoch: number }>(`/sync/changes?since=${since}`, "GET"); }
-  putSmall(file: CloudFileRef & { content: Uint8Array }) { return this.call<{ status: CloudCommitStatus; cursor: number; usedBytes?: number }>("/sync/put-small", "POST", { path: file.path, rev: file.rev, size: file.size, sha256: file.sha256, content: bytesToBase64(file.content), ...(file.meta ? { meta: file.meta } : {}) }); }
-  putBatch(files: readonly (CloudFileRef & { content: Uint8Array })[]) {
+  putSmall(file: CloudFileRef & { content: Uint8Array }, keyEpoch: number) { return this.call<{ status: CloudCommitStatus; cursor: number; usedBytes?: number }>("/sync/put-small", "POST", { keyEpoch, path: file.path, rev: file.rev, size: file.size, sha256: file.sha256, content: bytesToBase64(file.content), ...(file.meta ? { meta: file.meta } : {}) }); }
+  putBatch(files: readonly (CloudFileRef & { content: Uint8Array })[], keyEpoch: number) {
     return this.call<{ cursor: number; usedBytes?: number; results: { path: string; rev: number; status: CloudCommitStatus }[] }>("/sync/put-batch", "POST",
-      { files: files.map(file => ({ path: file.path, rev: file.rev, size: file.size, sha256: file.sha256, content: bytesToBase64(file.content), ...(file.meta ? { meta: file.meta } : {}) })) });
+      { keyEpoch, files: files.map(file => ({ path: file.path, rev: file.rev, size: file.size, sha256: file.sha256, content: bytesToBase64(file.content), ...(file.meta ? { meta: file.meta } : {}) })) });
   }
-  async uploadUrls(files: readonly CloudFileRef[]) { return (await this.call<{ files: { path: string; rev: number; status: "upload" | "stale"; url?: string }[] }>("/sync/upload-urls", "POST", { files })).files; }
+  async uploadUrls(files: readonly CloudFileRef[], keyEpoch: number) { return (await this.call<{ files: { path: string; rev: number; status: "upload" | "stale"; url?: string }[] }>("/sync/upload-urls", "POST", { keyEpoch, files })).files; }
   async putObject(url: string, bytes: Uint8Array): Promise<void> {
     let result: Awaited<ReturnType<CloudTransport["putBytes"]>>;
     try { result = await this.options.transport.putBytes(url, bytes); } catch { throw new CloudNetworkError("FILE_TRANSFER"); }
     const { status, headers } = typeof result === "number" ? { status: result, headers: undefined } : result;
     if (status >= 400) throw new CloudApiError("OBJECT_PUT_FAILED", status, { retryAfter: responseRetryAfter(headers) });
   }
-  commit(files: readonly ({ path: string; rev: number; size: number } | { path: string; rev: number; deleted: true })[]) { return this.call<{ cursor: number; usedBytes?: number; results: { path: string; rev: number; status: CloudCommitStatus }[] }>("/sync/commit", "POST", { files: files.map(file => "deleted" in file && file.deleted ? { ...file, size: 0 } : file) }); }
+  commit(files: readonly ({ path: string; rev: number; size: number } | { path: string; rev: number; deleted: true })[], keyEpoch: number) { return this.call<{ cursor: number; usedBytes?: number; results: { path: string; rev: number; status: CloudCommitStatus }[] }>("/sync/commit", "POST", { keyEpoch, files: files.map(file => "deleted" in file && file.deleted ? { ...file, size: 0 } : file) }); }
   async downloadUrls(files: readonly { deviceId: string; path: string; rev: number }[]) { return (await this.call<{ files: { deviceId: string; path: string; rev: number; status: "inline" | "download" | "missing"; content?: string; url?: string }[] }>("/sync/download-urls", "POST", { files })).files; }
   async getObject(url: string): Promise<Uint8Array> {
     let result: Awaited<ReturnType<CloudTransport["getBytes"]>>;
@@ -146,7 +151,7 @@ export class CloudSyncClient implements CloudSyncClientPort {
               && change.cursor === message.fromCursor! + index + 1
               && (change.deleted || (typeof change.content === "string" && change.content.length <= 131072) || (typeof change.url === "string" && /^https?:\/\//u.test(change.url) && typeof change.expiresAt === "number")))) {
             handlers.onChanges({ fromCursor: message.fromCursor!, cursor: message.cursor, keyEpoch: message.keyEpoch!, changes });
-          } else handlers.onCursor(message.cursor);
+          } else handlers.onCursor(message.cursor, Number.isSafeInteger(message.keyEpoch) && message.keyEpoch! >= 0 ? message.keyEpoch : undefined);
         }
       } catch { /* ignore noise */ }
     };

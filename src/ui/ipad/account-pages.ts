@@ -135,6 +135,9 @@ export function createAccountPage(ctx: IPadSettingsContext): MobileShellPage {
       if (vm.identity) {
         const outArea = el(ctx.document, "div", "pd-account-inline-confirm");
         settingsRow(ctx, group, t(ctx, "编辑资料"), "", () => v.child(createProfilePage(ctx, api)));
+        const password = settingsRow(ctx, group, t(ctx, "登录密码"), t(ctx, vm.identity.passwordSet ? "修改密码" : "设置密码"),
+          () => v.run(() => api.actions.openPasswordSettings!())) as HTMLButtonElement;
+        password.disabled = !api.actions.openPasswordSettings;
         settingsRow(ctx, group, t(ctx, "设备管理"), vm.membership.devices ? `${vm.membership.devices.length} / ${vm.membership.deviceLimit ?? "—"}` : "—", () => v.child(createDevicesPage(ctx, api)));
         settingsRow(ctx, group, t(ctx, "退出登录"), "", () => inlineConfirm(ctx, outArea, "退出后这台设备不再使用 PRO 功能，已保存的内容不受影响。", "退出登录", async () => {
           const saved = await v.run(async () => { if (!api.actions.signOut) throw new Error(t(ctx, "账号服务暂不可用。")); await api.actions.signOut(); }, [], { identity: null });

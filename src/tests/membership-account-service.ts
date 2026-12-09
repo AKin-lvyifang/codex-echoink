@@ -162,6 +162,9 @@ export async function runMembershipAccountServiceTests(): Promise<void> {
     assert.equal(shop.calls.length, beforeEarly, "early entry only opens the system browser");
     shop.sales(false); await shop.service.refresh(); assert.equal(shop.service.read().salesOpen, false);
     const beforeOrders = shop.calls.length;
+    await shop.service.actions.openPasswordSettings!();
+    const passwordUrl = new URL(shop.opened.at(-1)!);
+    assert.equal(passwordUrl.pathname + passwordUrl.search, "/account?tab=security&action=password&entry=plugin.account.password");
     await shop.service.actions.openOrders!();
     const orders = new URL(shop.opened.at(-1)!);
     assert.equal(orders.pathname, "/account");
@@ -433,7 +436,7 @@ export async function runMembershipAccountServiceTests(): Promise<void> {
       email: passwordRotation.service.read().identity?.email ?? null,
       authorized: passwordRotation.service.checkCapability("finance.export")
     }));
-    await passwordRotation.service.actions.setPassword!({ email: "A@example.test", code: "123456", next: "synthetic-password-only" });
+    await passwordRotation.service.actions.resetPassword!({ email: "A@example.test", code: "123456", next: "synthetic-password-only" });
     assert.ok(observed.length > 0);
     assert.ok(observed.every(value => value.email === "A@example.test"), "same-account password rotation never emits a fake sign-out that would destroy profile drafts");
     assert.ok(observed.some(value => !value.authorized), "identity continuity does not retain stale authorization");

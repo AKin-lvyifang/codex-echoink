@@ -1,4 +1,7 @@
 import { runWorkbenchNoticeTests } from "./workbench-notices";
+import { mountWorkbenchGifts } from "../ui/workbench-gifts";
+import type { WorkbenchNotices } from "../membership/workbench-notices";
+import type { MobileShellSheet } from "../ui/mobile/shell-types";
 import { installObsidianDom } from "./obsidian-dom";
 import * as assert from "node:assert/strict";
 import { App, Modal, Platform, openTestModals } from "obsidian";
@@ -16,6 +19,33 @@ import type CodexForObsidianPlugin from "../main";
 import { cloudSyncStatusText } from "../ui/mobile/cloud-sync-settings";
 import type { CloudSyncView } from "../sync/cloud/controller";
 
+async function checkInStreakGiftCopyTests(win: Window & typeof globalThis) {
+  const gift = { id: "streak", kind: "gift" as const, title: "连续签到奖励", desc: "每连续签到 10 天，额外送一份。", points: 50, grantsOnClaim: true };
+  for (const [language, title, description] of [
+    ["en", "Check-in streak gift", "An extra gift for every 10-day check-in streak."],
+    ["zh-CN", gift.title, gift.desc],
+  ]) {
+    let opened: MobileShellSheet | undefined;
+    const trigger = win.document.createElement("button"); win.document.body.append(trigger);
+    const notices = {
+      pendingGifts: () => [gift], accountRevision: () => 1, subscribe: () => () => {},
+      giftSequenceCurrent: () => true, giftSequenceActive: () => false,
+      beginGiftSequence: () => 1, endGiftSequence: () => {}, refreshNotices: async () => {},
+      claimGift: async () => ({ granted: true, points: 50, balance: "50", expiresAt: Date.UTC(2027, 0, 1) }),
+    } as unknown as WorkbenchNotices;
+    const mounted = mountWorkbenchGifts(trigger, notices, {
+      language: () => language, visible: () => true,
+      mobileSheet: { openSheet: sheet => { opened = sheet; }, closeSheet: () => true },
+    });
+    trigger.click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.ok(opened, `gift sheet opens in ${language}`);
+    assert.equal(opened.title, title);
+    assert.equal(opened.content.querySelector(".echoink-gift-description")?.textContent, description);
+    mounted.dispose(); trigger.remove();
+  }
+}
+
 async function cloudSyncPresentationTests(win: Window & typeof globalThis) {
   const gib = 1_073_741_824;
   assert.equal(syncUsagePresentation(.8999 * gib, gib).warning, false, "rounding to 90% must not prematurely warn");
@@ -28,23 +58,28 @@ async function cloudSyncPresentationTests(win: Window & typeof globalThis) {
   assert.equal(syncLastSeen(0, false), "Not synced yet");
   assert.equal(syncLastSeen(120_000, false, 300_000), "Last synced 3 min ago");
   const listeners = new Set<() => void>(), accountListeners = new Set<() => void>();
-  let view: CloudSyncView = { enabled: true, signedIn: true, passwordSet: true, deviceReady: true, keyReady: true, enableRateLimited: false,
+  let view: CloudSyncView = { enabled: true, signedIn: true, passwordSet: true, deviceReady: true, keyReady: true, needsPassword: false, enableRateLimited: false,
     status: { phase: "idle", lastError: null, retryAt: null, usedBytes: 1.8 * gib, quotaBytes: 5 * gib, pending: 0, lastSyncAt: Date.now(), cursor: 1, live: true, conflicts: 0, nearQuota: false, activePath: null, activeDirection: null },
     devices: [{ deviceId: "local", name: "My laptop", kind: "desktop", lastSeenAt: Date.now() }, { deviceId: "other", name: "Phone", kind: "phone", lastSeenAt: Date.now() - 180_000 }] };
   let linkedDevices = view.devices.map(d => ({ id: d.deviceId, name: d.name, description: d.deviceId === "other" ? "iPhone" : "macOS", current: d.deviceId === "local" }));
   let failNextSave = false;
+  const recovered: string[] = [];
   let removals = 0, settingsOpened = 0, releaseRemoval: (() => void) | undefined;
   const settings = { cloudSync: { enabled: true, excludedFolders: [], includeAttachments: false, deviceName: "" } };
   const controller = { deviceId: "local", view: () => view, subscribe: (fn: () => void) => { listeners.add(fn); return () => listeners.delete(fn); }, refreshDevices: async () => {}, folderChoices: async () => ["notes", "Inbox"], foldersRevision: 0, folderChildren: async (parent: string) => parent ? parent === "notes" ? ["notes/private"] : [] : ["notes", "Inbox"], allFolders: async () => ["Inbox", "notes", "notes/private"],
     revokeDevice: async () => { removals++; await new Promise<void>(resolve => { releaseRemoval = resolve; }); view = { ...view, devices: view.devices.slice(0, 1) }; linkedDevices = linkedDevices.slice(0, 1); listeners.forEach(fn => fn()); },
-    enable: async () => { throw new Error("rendering must not start sync"); }, disable: async () => {}, scopeChanged() {} };
+    enable: async (password: string) => { recovered.push(password); view = { ...view, needsPassword: false, keyReady: true, status: { ...view.status!, phase: "idle", lastError: null } }; listeners.forEach(fn => fn()); },
+    disable: async () => { throw new Error("recovery must not turn sync off"); }, scopeChanged() {} };
   const plugin = { settings, cloudSync: controller, accountService: { read: () => ({ membership: { devices: linkedDevices, deviceLimit: 3 }, entitlements: { sync: { quotaBytes: 5 * gib, deviceLimit: 3, status: "active" } } }), subscribe: (fn: () => void) => { accountListeners.add(fn); return () => accountListeners.delete(fn); } }, saveSettings: async (force?: boolean) => { assert.equal(force, true, "cloud controls await durable settings writes"); if (failNextSave) { failNextSave = false; throw new Error("injected save failure"); } }, openEchoInkAccountSettings: async () => { settingsOpened++; } } as unknown as CodexForObsidianPlugin;
   const host = win.document.createElement("div"); win.document.body.append(host);
   let closeScope = () => {}; const scopePage = win.document.createElement("div"); win.document.body.append(scopePage);
   const dispose = renderDesktopCloudSync(plugin, host, false, (title, render) => { assert.equal(title, "Sync scope"); closeScope = render(scopePage); });
   const section = host.querySelector(".echoink-cloud-sync-settings")!;
   assert.ok(section.querySelector(".echoink-settings-section-header .echoink-cloud-sync-status"));
-  assert.equal(section.querySelectorAll(".setting-item").length, 3);
+  assert.equal(section.querySelectorAll(".setting-item:not([hidden])").length, 3);
+  const recovery = section.querySelector<HTMLElement>(".echoink-cloud-password-row")!;
+  assert.equal(recovery.hidden, true);
+  assert.deepEqual(recovered, []);
   const scopeRow = section.querySelector<HTMLButtonElement>("button.echoink-cloud-sync-scope-row")!;
   assert.equal(scopeRow.querySelector(".echoink-settings-navigation-value")!.textContent, "Whole vault");
   assert.equal(section.querySelector(".echoink-cloud-folder-choice"), null, "the overview shows one summary row, not the folder list");
@@ -129,6 +164,17 @@ async function cloudSyncPresentationTests(win: Window & typeof globalThis) {
   assert.equal(host.querySelector(".echoink-cloud-sync-device-count")!.textContent, "1 / 3", "bound devices remain visible when synchronization is off");
   assert.match(section.textContent!, /— \/ 5 GB/);
   assert.equal(cloudDot.hidden, true, "sync turned off is not a problem to flag");
+  view = { ...synced, needsPassword: true, keyReady: false, status: { ...synced.status!, phase: "error", lastError: "KEY_EPOCH_MISMATCH" } }; listeners.forEach(fn => fn());
+  assert.equal(section.querySelector(".echoink-cloud-sync-status")!.textContent, "Your account password has changed. Enter the new password to turn cloud sync on again.");
+  assert.equal(cloudSyncStatusText(view, true), "账号密码已修改。请输入新密码重新开启云同步。");
+  assert.equal(recovery.hidden, false);
+  const password = recovery.querySelector<HTMLInputElement>('input[type="password"]')!;
+  password.value = "  synthetic-password  ";
+  password.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  await tick();
+  assert.deepEqual(recovered, ["  synthetic-password  "]);
+  assert.equal(password.value, "");
+  assert.equal(recovery.hidden, true);
   stopHome(); dispose(); host.remove(); home.remove();
   assert.equal(listeners.size, 0); assert.equal(accountListeners.size, 0);
 }
@@ -138,6 +184,7 @@ export async function runAccountMembershipTests(win: Window & typeof globalThis)
   runAccountMembershipPricingTests();
   await runWorkbenchNoticeTests();
   const scheduler = prepareDocument(win);
+  await checkInStreakGiftCopyTests(win);
   await cloudSyncPresentationTests(win);
   const adapter = createUnavailableAccountAdapter();
   const vm = adapter.read();
@@ -180,7 +227,7 @@ export async function runAccountMembershipTests(win: Window & typeof globalThis)
   const parent = win.document.createElement("div"); win.document.body.appendChild(parent);
   let calls = 0;
   let currentVm = vm;
-  const mount = () => mountAccountMembership(parent, { app: new App(), viewModel: currentVm, language: "zh-CN", actions: { signIn: async () => { calls++; }, saveProfile: async () => { calls++; }, setPassword: async () => { calls++; } }, openProviders: () => { calls++; } });
+  const mount = () => mountAccountMembership(parent, { app: new App(), viewModel: currentVm, language: "zh-CN", actions: { signIn: async () => { calls++; }, saveProfile: async () => { calls++; }, openPasswordSettings: async () => { calls++; } }, openProviders: () => { calls++; } });
   const findButton = (root: HTMLElement, text: string) => [...root.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === text)!;
   const accessibleName = (node: Element) => node.getAttribute("aria-label") ?? node.getAttribute("aria-labelledby")?.split(/\s+/u).map(id => win.document.getElementById(id)?.textContent ?? "").join(" ") ?? node.textContent;
   let page = mount(); await scheduler.flush();
@@ -251,12 +298,7 @@ export async function runAccountMembershipTests(win: Window & typeof globalThis)
   choose(new win.File([new Uint8Array(5 * 1024 * 1024 + 1)], "large.png", { type: "image/png" })); assert.equal(created.length, 0);
   choose(image); assert.equal(modal.contentEl.querySelector("img")?.getAttribute("src"), created[0]);
   assert.equal(modal.contentEl.querySelector(".form-error")?.textContent, "");
-  findButton(modal.contentEl, "设置密码").click(); modal = openTestModals.at(-1)!;
-  assert.equal(modal.contentEl.querySelectorAll('input[type="password"]').length, 2, "no current-password requirement");
-  assert.equal(revoked.length, 0, "password transition retains image draft");
-  findButton(modal.contentEl, "返回").click(); modal = openTestModals.at(-1)!;
-  assert.equal(modal.contentEl.querySelector<HTMLInputElement>('input[type="text"]')!.value, "未保存的昵称");
-  assert.equal(modal.contentEl.querySelector("img")?.getAttribute("src"), created[0]);
+  assert.doesNotMatch(modal.contentEl.textContent!, /设置密码|修改密码/);
   choose(new win.File(["jpeg"], "next.jpg", { type: "image/jpeg" })); assert.deepEqual(revoked, [created[0]], "replacement releases previous draft");
   findButton(modal.contentEl, "恢复默认").click(); assert.deepEqual(revoked, created); assert.equal(modal.contentEl.querySelector("img"), null);
   choose(image); modal.close(); assert.deepEqual(revoked, created, "cancel releases image");
@@ -264,7 +306,7 @@ export async function runAccountMembershipTests(win: Window & typeof globalThis)
   assert.equal(modal.contentEl.querySelector<HTMLInputElement>('input[type="text"]')!.value, "林同学");
   choose(image); modal.contentEl.querySelector("img")!.dispatchEvent(new win.Event("error"));
   assert.equal(modal.contentEl.querySelector("img"), null, "unreadable image restores default"); assert.deepEqual(revoked, created);
-  choose(image); findButton(modal.contentEl, "设置密码").click(); page.dispose(); assert.deepEqual(revoked, created, "unmount from password releases retained image");
+  choose(image); page.dispose(); assert.deepEqual(revoked, created, "unmount releases profile image");
   assert.equal(JSON.stringify(vm), snapshot, "form drafts never mutate display model");
   page = mountAccountMembership(parent, { app: new App(), viewModel: { ...currentVm, membership: { ...currentVm.membership, devices: [] } }, language: "zh-CN", openProviders() {} });
   findButton(parent, "设备管理 · 0 / —").click(); assert.ok(openTestModals.at(-1)!.contentEl.textContent?.includes("暂无已激活设备")); page.dispose();

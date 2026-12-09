@@ -17,7 +17,7 @@ vm.runInNewContext(build.outputFiles[0].text, { module, exports: module.exports,
   require(id) { assert.equal(id, "obsidian"); return { setIcon: (node, icon) => { node.dataset.icon = icon; }, Notice: class { constructor(value) { notices.push(value); } } }; } });
 module.exports.installObsidianDom(dom.window);
 const tick = async () => { for (let index = 0; index < 5; index++) await new Promise(resolve => setTimeout(resolve, 0)); };
-const root = dom.window.document.querySelector("main"), right = dom.window.document.querySelector("aside textarea"), listeners = new Set(), stack = [], calls = { code: [], login: [], redeem: [], profile: [], removed: [], logout: 0, purchase: 0, orders: 0, verify: 0, activate: 0 };
+const root = dom.window.document.querySelector("main"), right = dom.window.document.querySelector("aside textarea"), listeners = new Set(), stack = [], calls = { code: [], login: [], redeem: [], profile: [], removed: [], logout: 0, purchase: 0, password: 0, orders: 0, verify: 0, activate: 0 };
 let codeFailure = false, loginFailure = false, profileFailure = false, deviceFailure = false, redeemFailure = false, signInDeferred;
 let state = {
   identity: null,
@@ -43,6 +43,7 @@ const api = {
     signOut: async () => { calls.logout++; state.identity = null; state.membership = { ...state.membership, state: "anonymous", planId: null, planName: null, devices: null, expiresAt: null }; emit(); },
     verify: async () => { calls.verify++; emit(); },
     activateDevice: async () => { calls.activate++; state.membership.state = "active"; emit(); },
+    openPasswordSettings: async () => { calls.password++; },
     openOrders: async () => { calls.orders++; },
     selectPlan: async () => { calls.purchase++; throw new Error("purchase must remain unavailable"); }
   }
@@ -118,6 +119,11 @@ try {
   redeemFailure = true; await click("兑换"); assert.match(account.content.textContent, /\[redacted\]/); assert.equal(redemption.value, "synthetic-code"); redeemFailure = false;
   await click("兑换"); assert.match(account.content.textContent, /PRO 季卡/); assert.equal(account.content.querySelector('[data-plan-id="quarter"] .pd-account-current-plan').textContent, "使用中"); assert.equal(account.content.querySelector('[data-plan-id="year"] .pd-account-current-plan'), null); assert.equal(redemption.value, ""); assert.equal(current(), account, "redemption remains in place");
   assert.equal(findButton("退出登录").querySelector('[data-icon="chevron-right"]'), null, "Sign out is an action, not navigation"); assert.ok(findButton("编辑资料").querySelector('[data-icon="chevron-right"]'));
+  assert.equal(findButton("登录密码修改密码").previousElementSibling.textContent.trim(), "编辑资料");
+  state.identity.passwordSet = false; emit(); await tick();
+  await click("登录密码设置密码");
+  state.identity.passwordSet = true; emit(); await tick();
+  await click("登录密码修改密码"); assert.equal(calls.password, 2);
   await click("编辑资料"); fill("名字", "discarded fixture name"); const savesBeforeCancel = calls.profile.length, originalName = state.identity.name; await click("取消"); assert.equal(current(), account); assert.equal(calls.profile.length, savesBeforeCancel); assert.equal(state.identity.name, originalName);
   await click("编辑资料"); const profile = current(); fill("名字", "新的名字"); profileFailure = true; await click("保存"); assert.equal(profile.content.querySelector('[aria-label="名字"]').value, "新的名字"); assert.match(profile.content.textContent, /资料保存失败/); profileFailure = false;
   await click("保存"); assert.equal(current(), account); assert.equal(state.identity.name, "新的名字"); assert.equal(Object.hasOwn(calls.profile.at(-1), "avatar"), false, "name edit preserves avatar");

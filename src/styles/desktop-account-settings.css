@@ -794,9 +794,12 @@
   font-weight: 600;
 }
 .echoink-desktop-account-settings .echoink-account .echoink-cloud-sync-status { margin-left: auto; color: var(--secondary, var(--text-muted)); font-size: 12px; line-height: 1.5; text-align: right; overflow-wrap: anywhere; }
+.echoink-desktop-account-settings .echoink-account .echoink-cloud-sync-settings .echoink-settings-section-header.is-password-required { flex-wrap: wrap; }
+.echoink-desktop-account-settings .echoink-account .is-password-required .echoink-cloud-sync-status { flex-basis: 100%; margin-left: 0; text-align: left; }
 .echoink-desktop-account-settings .echoink-account .echoink-cloud-sync-device-count { color: var(--secondary, var(--text-faint)); font-size: 11px; font-variant-numeric: tabular-nums; }
 .echoink-desktop-account-settings .echoink-account :is(.echoink-cloud-sync-settings, .echoink-cloud-sync-device-section) .echoink-settings-group { display: block; padding: 0; gap: 0; border: 1px solid var(--line, var(--background-modifier-border)); border-radius: 10px; overflow: hidden; }
 .echoink-desktop-account-settings .echoink-account .echoink-cloud-sync-settings .setting-item { display: flex; align-items: center; gap: 12px; margin: 0; padding: 13px 18px; border: 0; min-width: 0; }
+.echoink-desktop-account-settings .echoink-account .echoink-cloud-sync-settings .echoink-cloud-password-row[hidden] { display: none; }
 .echoink-desktop-account-settings .echoink-account .echoink-cloud-sync-settings .setting-item + .setting-item { border-top: 1px solid var(--line, var(--background-modifier-border)); }
 .echoink-desktop-account-settings .echoink-account .echoink-cloud-sync-settings .setting-item-info { flex: 1; min-width: 0; margin: 0; }
 .echoink-desktop-account-settings .echoink-account .echoink-cloud-sync-settings .setting-item-name { font-size: 13px; font-weight: 500; line-height: 1.5; }

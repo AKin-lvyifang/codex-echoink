@@ -126,7 +126,7 @@ export function mountAccountMembership(parent: HTMLElement, options: PageOptions
   let heatFrame: number | null = null;
   const view = page.ownerDocument.defaultView;
   const number = (n: number | null | undefined) => n == null ? "—" : n.toLocaleString(zh ? "zh-CN" : "en-US");
-  const wireCode=(send:HTMLButtonElement,address:()=>string,purpose:"login"|"password-set"|"password-reset",parent:HTMLElement)=>{
+  const wireCode=(send:HTMLButtonElement,address:()=>string,purpose:"login"|"password-reset",parent:HTMLElement)=>{
     const feedback=el(parent,"div","activation-feedback");feedbackState(feedback,"status","");
     send.onclick=async()=>{if(send.disabled||!actions.requestCode)return;send.disabled=true;feedbackState(feedback,"loading","");try{await actions.requestCode({email:address().trim(),purpose});feedbackState(feedback,"success",t("验证码已发送，请查收邮箱。","Code sent. Check your email."));const timer=window.setTimeout(()=>{codeTimers.delete(timer);if((desktop||send.isConnected)&&!disposed)send.disabled=false;},60000);if(desktop)codeTimers.add(timer);}catch(error){feedbackState(feedback,"error",failText(error,["验证码未能发送。","The code could not be sent."],["请检查邮箱地址后重试。","Check the email address and try again."]));send.disabled=false;}};
   };
@@ -189,29 +189,28 @@ export function mountAccountMembership(parent: HTMLElement, options: PageOptions
       if (succeeded) await returned?.();
     };
   };
-  const password = (reset: boolean, draft?: ProfileDraft, emailValue = vm.identity?.email ?? "") => show(
-    reset ? t("重置密码", "Reset password") : vm.identity?.passwordSet ? t("修改密码", "Change password") : t("设置密码", "Set password"),
+  const resetPassword = (emailValue: string) => show(t("重置密码", "Reset password"),
     (body, modal) => {
       const form = el(body, "form");
-      copy(form, t("通过邮箱验证身份后设置密码。", "Verify your email before setting a password."));
-      const email = field(form, t("账号邮箱", "Account email"), "email", emailValue); email.required = true; email.readOnly = !reset && !!vm.identity;
+      copy(form, t("通过邮箱验证身份后重置密码。这个密码也用于云同步。", "Verify your email to reset your password. This password also encrypts your cloud sync files."));
+      const email = field(form, t("账号邮箱", "Account email"), "email", emailValue); email.required = true;
       const code = field(form, t("身份验证码", "Verification code"), "text", "", true); code.inputMode = "numeric"; code.required = true;
       const inputAction = code.parentElement!;
-      const send = button(inputAction, t("获取验证码", "Send code"), "secondary", () => {}); send.disabled = !vm.serviceAvailable || !actions.requestCode; wireCode(send,()=>email.value,reset?"password-reset":"password-set",form);
+      const send = button(inputAction, t("获取验证码", "Send code"), "secondary", () => {}); send.disabled = !vm.serviceAvailable || !actions.requestCode; wireCode(send,()=>email.value,"password-reset",form);
       const next = field(form, t("新密码", "New password"), "password"); next.minLength = 10; next.maxLength = 128; next.placeholder = t("10–128 个字符", "10–128 characters"); next.required = true; next.autocomplete = "new-password";
       const confirm = field(form, t("确认新密码", "Confirm password"), "password"); confirm.maxLength = 128; confirm.required = true; confirm.autocomplete = "new-password";
       const validate = () => confirm.setCustomValidity(confirm.value !== next.value ? t("两次输入的密码不一致", "Passwords do not match") : "");
       next.oninput = confirm.oninput = validate;
-      button(form, t("返回", "Back"), "quiet", () => reset ? login(email.value) : profile(draft));
-      const callback = reset ? actions.resetPassword && (() => actions.resetPassword!({ email: email.value.trim(), code: code.value, next: next.value })) : actions.setPassword && (() => actions.setPassword!({ email: email.value.trim(), code: code.value, next: next.value }));
+      button(form, t("返回", "Back"), "quiet", () => login(email.value));
+      const callback = actions.resetPassword && (() => actions.resetPassword!({ email: email.value.trim(), code: code.value, next: next.value }));
       submit(form, t("确认", "Confirm"), callback, modal);
-    }, !!draft
+    }
   );
-  const profile = (draft?: ProfileDraft) => {
+  const profile = () => {
     if (!vm.identity) return;
     show(t("编辑个人资料", "Edit profile"), (body, modal) => {
       const form = el(body, "form");
-      const selected: ProfileDraft = draft ?? { name: vm.identity!.name, imageUrl: vm.identity!.avatar === "initial" ? null : vm.identity!.avatar.url, ownedUrl: null };
+      const selected: ProfileDraft = { name: vm.identity!.name, imageUrl: vm.identity!.avatar === "initial" ? null : vm.identity!.avatar.url, ownedUrl: null };
       profileDraft = selected;
       const fs = el(form, "fieldset", "avatar-field"); el(fs, "legend", "", t("头像", "Avatar"));
       const editor = el(fs, "div", "avatar-editor"); const preview = el(editor, "div", "avatar-draft-preview");
@@ -244,13 +243,9 @@ export function mountAccountMembership(parent: HTMLElement, options: PageOptions
       const name = field(form, t("昵称", "Nickname"), "text", selected.name); name.required = true; name.maxLength = 80;
       name.oninput = () => { selected.name = name.value; paint(); };
       if (desktop && vm.identity!.joinedAt) copy(form, `${t("注册时间", "Joined")}：${vm.identity!.joinedAt}`);
-      const row = el(form, "div", "password-setting"); const label = el(row, "div");
-      el(label, "strong", "", t("登录密码", "Login password")); const passwordState = el(label, "p", "", vm.identity!.passwordSet ? t("已设置", "Set") : t("尚未设置", "Not set"));
-      const passwordAction = button(row, vm.identity!.passwordSet ? t("修改密码", "Change password") : t("设置密码", "Set password"), "secondary", () => password(false, selected));
-      if (desktop) { passwordState.dataset.accountPasswordState = ""; passwordAction.dataset.accountPasswordAction = ""; }
       paint();
       submit(form, t("保存资料", "Save profile"), actions.saveProfile && (() => actions.saveProfile!({ name: name.value.trim(), avatar: selected.avatar })), modal);
-    }, !!draft);
+    });
   };
   const login = (emailValue = "") => show(t("登录 / 注册", "Sign in / register"), (body, modal) => {
     const methods = el(body, "div", "segments login-methods");
@@ -269,7 +264,7 @@ export function mountAccountMembership(parent: HTMLElement, options: PageOptions
       code.value = ""; secret.value = ""; modes.forEach((node, index) => node.setAttribute("aria-pressed", String(index === (method === "code" ? 0 : 1))));
     };
     change("code");
-    button(form, t("忘记密码", "Forgot password"), "quiet", () => password(true, undefined, email.value));
+    button(form, t("忘记密码", "Forgot password"), "quiet", () => resetPassword(email.value));
     submit(form, t("登录", "Sign in"), actions.signIn && (() => actions.signIn!({ email: email.value.trim(), method, credential: method === "code" ? code.value : secret.value })), modal, options.onSignInReturned);
   });
   const devices = () => show(t("设备管理", "Devices"), (body, modal) => {
@@ -660,6 +655,12 @@ export function mountAccountMembership(parent: HTMLElement, options: PageOptions
   }
   const memberFooter = el(desktop ? profileSection : panel, "div", "membership-footer");
   if (vm.identity) {
+    const label = vm.identity.passwordSet ? t("修改密码", "Change password") : t("设置密码", "Set password");
+    const openPassword = () => { void actions.openPasswordSettings?.().catch(error => new Notice(failText(error, SETTINGS_SCENE.actionIncomplete, NEXT.retryLater))); };
+    const passwordEntry = desktop
+      ? createSettingsNavigationRow(memberFooter, { title: t("登录密码", "Login password"), value: label, onActivate: openPassword })
+      : button(memberFooter, label, "quiet", openPassword);
+    passwordEntry.disabled = !actions.openPasswordSettings;
     if (desktop) createSettingsNavigationRow(memberFooter, { title: t("设备管理", "Devices"), value: vm.membership.devices == null ? undefined : `${vm.membership.devices.length} / ${number(vm.membership.deviceLimit)}`, onActivate: devices }).addClass("desktop-account-device-navigation");
     if (desktop) memberFooter.classList.add("desktop-account-entries");
     else { const devicesButton = button(memberFooter, "", "quiet", devices); icon(devicesButton, "layers");

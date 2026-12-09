@@ -235,13 +235,9 @@ async function sourceFocus() {
   f.detail().querySelector<HTMLButtonElement>(".settings-back")!.click();
   assert.equal(document.activeElement, edit, "clean Back preserves the original account entry and restores focus");
   edit.blur(); edit.click();
-  const detail = f.detail(), profilePage = detail.firstElementChild;
+  const detail = f.detail();
   const name = detail.querySelector<HTMLInputElement>('input[type="text"]')!; fill(name, "保留的资料草稿");
-  const password = button(detail, "设置密码"); password.blur(); password.click();
-  f.detail().querySelector<HTMLButtonElement>(".settings-back")!.click();
-  assert.equal(detail.firstElementChild, profilePage); assert.equal(name.value, "保留的资料草稿");
-  assert.equal(document.activeElement, password, "nested Back restores its actual mouse trigger without relying on browser click focus");
-  password.click(); button(f.detail(), "返回").click(); assert.equal(document.activeElement, password, "in-form return also restores the password action");
+  assert.doesNotMatch(detail.textContent!, /修改密码|设置密码/);
   f.set({ ...f.vm, statistics: { ...f.vm.statistics, totalTurns: 12 } });
   detail.querySelector<HTMLButtonElement>(".settings-back")!.click(); button(detail, "放弃修改").click(); await tick();
   const replacement = button(f.host, "编辑资料"); assert.notEqual(replacement, edit, "updated account overview is redrawn");
@@ -290,7 +286,8 @@ async function structure() {
     assert.equal(!!g.host.querySelector('.desktop-account-header [data-plugin-edition="pro"]'), ["active", "lifetime", "offline-valid"].includes(state), state);
     const signedIn = !["anonymous", "unavailable"].includes(state), header = g.host.querySelector<HTMLElement>(".desktop-account-header")!;
     if (signedIn) {
-      assert.equal(header.querySelectorAll(".desktop-account-entries > button").length, 2, `${state}: devices and orders share one group`);
+      const entries = [...header.querySelectorAll(".desktop-account-entries .echoink-settings-navigation-title")].map(node => node.textContent);
+      assert.deepEqual(entries, ["登录密码", "设备管理", "我的订单"], state);
       const alert = header.querySelector<HTMLElement>(".desktop-account-authorization.is-alert"), normal = ["free", "active", "lifetime", "offline-valid"].includes(state);
       assert.equal(!!alert, !normal, `${state}: only abnormal states show the single notice`);
       if (alert) {
@@ -315,7 +312,11 @@ async function structure() {
 
 async function forms() {
   let fail = true, savedName = "", saveGate: ReturnType<typeof deferred> | null = null, f!: ReturnType<typeof fixture>;
-  f = fixture(initial(), { saveProfile: async input => { savedName = input.name; if (saveGate) await saveGate.promise; if (fail) throw new Error("资料保存失败"); }, setPassword: async () => { f.set({ ...f.vm, identity: { ...f.vm.identity!, passwordSet: true } }); }, requestCode: async () => {} });
+  f = fixture(initial(), { saveProfile: async input => { savedName = input.name; if (saveGate) await saveGate.promise; if (fail) throw new Error("资料保存失败"); }, openPasswordSettings: async () => { f.set({ ...f.vm, identity: { ...f.vm.identity!, passwordSet: true } }); }, requestCode: async () => {} });
+  const firstEntry = f.host.querySelector<HTMLButtonElement>(".desktop-account-entries button")!;
+  assert.match(firstEntry.textContent!, /登录密码.*设置密码/);
+  firstEntry.click(); await tick();
+  assert.match(f.host.querySelector(".desktop-account-entries button")!.textContent!, /登录密码.*修改密码/);
   button(f.host, "编辑资料").click(); assert.equal(openTestModals.length, 0);
   let detail = f.detail(); const name = detail.querySelector<HTMLInputElement>('input[type="text"]')!; fill(name, "未保存昵称");
   assert.match(detail.textContent!, /注册时间：2026-10-01/);
@@ -324,17 +325,7 @@ async function forms() {
   try {
     const picker = detail.querySelector<HTMLInputElement>('input[type="file"]')!;
     Object.defineProperty(picker, "files", { configurable: true, value: [new window.File(["image"], "avatar.png", { type: "image/png" })] }); picker.dispatchEvent(new Event("change"));
-    const profilePage = detail.firstElementChild;
-    button(detail, "设置密码").click(); detail = f.detail();
-    fill(detail.querySelector<HTMLInputElement>('input[inputmode="numeric"]')!, "123456");
-    detail.querySelectorAll<HTMLInputElement>('input[type="password"]').forEach(input => fill(input, "fixture-password"));
-    button(detail, "确认").click(); await tick();
-    assert.equal(detail.querySelectorAll("form").length, 1, "password save returns to the retained profile form");
-    // Reopen profile is unnecessary: the previous page is retained by the frame stack.
-    assert.equal(detail.firstElementChild, profilePage);
     assert.equal(name.value, "未保存昵称"); assert.equal(detail.querySelector("img")?.getAttribute("src"), "blob:account-draft"); assert.deepEqual(revoked, []);
-    assert.match(detail.querySelector(".password-setting")!.textContent!, /已设置/);
-    assert(button(detail, "修改密码"));
     f.controller.suspend(); const nextHost = document.body.createDiv(); f.controller.mount(nextHost);
     assert.equal(nextHost.querySelector('input[type="text"]'), name); assert.equal(name.value, "未保存昵称");
     f.controller.suspend(); f.controller.mount(f.host); nextHost.remove();
@@ -354,7 +345,8 @@ async function forms() {
   } finally { f.dispose(); window.URL.createObjectURL = originalCreate; window.URL.revokeObjectURL = originalRevoke; }
 
   const authCalls: unknown[] = [], codeGate = deferred();
-  const a = fixture({ ...initial("anonymous"), identity: null }, { requestCode: async input => { authCalls.push(input); await codeGate.promise; }, signIn: async input => { authCalls.push(input); throw new Error("登录失败"); }, resetPassword: async input => { authCalls.push(input); throw new Error("重置失败"); } });
+  let rejectReset = true;
+  const a = fixture({ ...initial("anonymous"), identity: null }, { requestCode: async input => { authCalls.push(input); await codeGate.promise; }, signIn: async input => { authCalls.push(input); throw new Error("登录失败"); }, resetPassword: async input => { authCalls.push(input); if (rejectReset) throw new Error("重置失败"); } });
   button(a.host, "登录 / 注册").click(); detail = a.detail();
   fill(detail.querySelector<HTMLInputElement>('input[type="email"]')!, "login@example.invalid");
   const send = button(detail, "获取验证码"); send.click(); send.click(); assert.equal(authCalls.length, 1); codeGate.resolve(); await tick();
@@ -363,8 +355,15 @@ async function forms() {
   button(detail, "密码登录").click(); const secret = detail.querySelector<HTMLInputElement>('input[type="password"]')!; fill(secret, "fixture-login-password"); button(detail, "登录").click(); await tick();
   assert.equal(secret.value, "fixture-login-password", "failed desktop password action retains draft");
   button(detail, "忘记密码").click(); detail = a.detail(); assert.equal(openTestModals.length, 0); assert.equal(detail.querySelectorAll('input[type="password"]').length, 2);
-  fill(detail.querySelector<HTMLInputElement>('input[inputmode="numeric"]')!, "123456"); detail.querySelectorAll<HTMLInputElement>('input[type="password"]').forEach(input => fill(input, "fixture-new-password")); button(detail, "确认").click(); await tick();
-  assert.match(detail.textContent!, /重置失败/); assert.equal(detail.querySelector<HTMLInputElement>('input[type="password"]')!.value, "fixture-new-password");
+  assert.match(detail.textContent!, /这个密码也用于云同步/u);
+  button(detail, "获取验证码").click(); await tick();
+  assert.deepEqual(authCalls.at(-1), { email: "login@example.invalid", purpose: "password-reset" });
+  fill(detail.querySelector<HTMLInputElement>('input[inputmode="numeric"]')!, "123456"); detail.querySelectorAll<HTMLInputElement>('input[type="password"]').forEach(input => fill(input, " fixture-new-password ")); button(detail, "确认").click(); await tick();
+  assert.match(detail.textContent!, /重置失败/); assert.equal(detail.querySelector<HTMLInputElement>('input[type="password"]')!.value, " fixture-new-password ");
+  rejectReset = false;
+  button(detail, "确认").click(); await tick();
+  assert.deepEqual(authCalls.at(-1), { email: "login@example.invalid", code: "123456", next: " fixture-new-password " });
+  assert.equal(a.host.querySelector<HTMLElement>(".desktop-account-detail")!.hidden, true);
   a.dispose(); assert.equal(secret.value, "");
 }
 

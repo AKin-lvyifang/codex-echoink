@@ -236,6 +236,7 @@ export const orchestrators = ["scripts/run-tests.mjs"];
 // Modes are additional invocations, not additional file classifications.
 export const modes = [
   { file: "scripts/workbench-reliability-tests.mjs", args: ["--midrun-compaction"], group: "local" },
+  { file: "scripts/workbench-reliability-tests.mjs", args: ["--maintenance-candidates"], group: "local" },
   { file: "scripts/smart-judgment-tests.mjs", args: ["--knowledge-pick"], group: "local" },
   { file: "scripts/pi-brace-expansion-tests.mjs", args: ["--production"], group: "local", reason: "Validate the current production build graph." },
   { file: "scripts/finance-ui-tests.mjs", args: ["--preview"], group: "integration", reason: "Requires private docs/internal/prototypes/work/2026-10-06-finance-bill-plans/preview.js." },

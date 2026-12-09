@@ -1,6 +1,6 @@
 import { cloudBlockedText, cloudFailureText, CLOUD_FAILURE_TEXT } from "../sync/cloud/messages";
 import assert from "node:assert/strict";
-import { CloudSyncClient, CloudApiError, CloudNetworkError, cloudRetryDelay, type CloudChange, type CloudCommitStatus, type CloudFileRef, type CloudLiveHandlers, type CloudSyncClientPort } from "../sync/cloud/client";
+import { CloudSyncClient, CloudApiError, CloudNetworkError, cloudRetryDelay, type CloudChange, type CloudCommitStatus, type CloudLiveHandlers, type CloudSyncClientPort } from "../sync/cloud/client";
 import { PBKDF2_ITERATIONS, deriveMasterKey, decryptEntry, encryptEntry, sha256Hex, type SyncMasterKey } from "../sync/cloud/crypto";
 import { CloudSyncEngine, type CloudBasePort, type CloudBlockedPath, type CloudFs, type CloudStatePort } from "../sync/cloud/engine";
 import { conflictCopyPath, threeWayMerge } from "../sync/cloud/merge";
@@ -15,6 +15,10 @@ export class FakeCloud {
   cursor = 0; keyEpoch = 0; used = 0; quota = 1024 * 1024 * 1024; offline = false; readOnly = false; smallLimit = 65_536;
   /** Serve put-batch like the current service; false mimics an older service (404). */
   batch = true;
+  password: string | undefined;
+  private checkEpoch(epoch: number) {
+    if (epoch !== this.keyEpoch) throw new CloudApiError("KEY_EPOCH_MISMATCH", 409, { keyEpoch: this.keyEpoch });
+  }
   readonly files = new Map<string, { deviceId: string; path: string; rev: number; size: number; sha256: string; deleted: boolean; cursor: number; bytes: Uint8Array | null; meta?: string }>();
   readonly objects = new Map<string, Uint8Array>();
   readonly live = new Map<string, CloudLiveHandlers>();
@@ -22,6 +26,7 @@ export class FakeCloud {
   calls: string[] = [];
   private deviceList() { return [...this.devices].map(([deviceId, name]) => ({ deviceId, name, kind: "desktop", lastSeenAt: 0 })); }
   private key(deviceId: string, path: string) { return `${deviceId}\0${path}`; }
+  private objectUrl(deviceId: string, path: string, rev: number) { return `obj://${this.keyEpoch}/${deviceId}/${path}@${rev}`; }
   private guard(name: string) { this.calls.push(name); if (this.offline) throw new CloudNetworkError(); }
   private commitOne(deviceId: string, file: { path: string; rev: number; size: number; sha256: string; deleted?: boolean; meta?: string }, bytes: Uint8Array | null): CloudCommitStatus {
     const existing = this.files.get(this.key(deviceId, file.path));
@@ -38,21 +43,22 @@ export class FakeCloud {
     const cloud = this;
     return {
       register: async input => { cloud.guard("register"); cloud.devices.set(deviceId, input.name); return { deviceId, userId: "u", cursor: cloud.cursor, usedBytes: cloud.used, quotaBytes: cloud.quota, readOnly: cloud.readOnly, status: "active", graceUntil: null, keyEpoch: cloud.keyEpoch, smallFileLimit: cloud.smallLimit, devices: cloud.deviceList() }; },
+      verifyPassword: async password => { cloud.guard("verifyPassword"); if (cloud.password !== undefined && password !== cloud.password) throw new CloudApiError("AUTH_FAILED", 401); },
       usage: async () => { cloud.guard("usage"); return { usedBytes: cloud.used, quotaBytes: cloud.quota, cursor: cloud.cursor, status: "active", readOnly: cloud.readOnly, graceUntil: null, keyEpoch: cloud.keyEpoch, devices: cloud.deviceList() }; },
       changes: async since => { cloud.guard("changes"); const all = [...cloud.files.values()].filter(f => f.cursor > since).sort((a, b) => a.cursor - b.cursor); const page = all.slice(0, 3);
         return { changes: page.map(f => ({ deviceId: f.deviceId, path: f.path, rev: f.rev, size: f.size, sha256: f.sha256, deleted: f.deleted, cursor: f.cursor, ...(f.meta ? { meta: f.meta } : {}) } satisfies CloudChange)), next: page.length ? page[page.length - 1].cursor : since, more: all.length > 3, cursor: cloud.cursor, keyEpoch: cloud.keyEpoch }; },
-      putSmall: async file => { cloud.guard("putSmall"); if (cloud.readOnly) throw new CloudApiError("SYNC_READ_ONLY", 403); if (file.content.length > cloud.smallLimit) throw new CloudApiError("SIZE_MISMATCH", 400); return { status: cloud.commitOne(deviceId, file, file.content), cursor: cloud.cursor, usedBytes: cloud.used }; },
-      putBatch: async files => { cloud.guard("putBatch"); if (!cloud.batch) throw new CloudApiError("NOT_FOUND", 404); if (cloud.readOnly) throw new CloudApiError("SYNC_READ_ONLY", 403);
+      putSmall: async (file, epoch) => { cloud.guard("putSmall"); cloud.checkEpoch(epoch); if (cloud.readOnly) throw new CloudApiError("SYNC_READ_ONLY", 403); if (file.content.length > cloud.smallLimit) throw new CloudApiError("SIZE_MISMATCH", 400); return { status: cloud.commitOne(deviceId, file, file.content), cursor: cloud.cursor, usedBytes: cloud.used }; },
+      putBatch: async (files, epoch) => { cloud.guard("putBatch"); cloud.checkEpoch(epoch); if (!cloud.batch) throw new CloudApiError("NOT_FOUND", 404); if (cloud.readOnly) throw new CloudApiError("SYNC_READ_ONLY", 403);
         const results = files.map(file => ({ path: file.path, rev: file.rev, status: cloud.commitOne(deviceId, file, file.content) })); return { cursor: cloud.cursor, usedBytes: cloud.used, results }; },
-      uploadUrls: async (files: readonly CloudFileRef[]) => { cloud.guard("uploadUrls"); if (cloud.readOnly) throw new CloudApiError("SYNC_READ_ONLY", 403); let projected = cloud.used;
-        return files.map(f => { const existing = cloud.files.get(cloud.key(deviceId, f.path)); if (existing && existing.rev >= f.rev) return { path: f.path, rev: f.rev, status: "stale" as const }; projected += f.size - (existing?.size ?? 0); if (projected > cloud.quota) throw new CloudApiError("QUOTA_EXCEEDED", 413, { usedBytes: cloud.used, quotaBytes: cloud.quota }); return { path: f.path, rev: f.rev, status: "upload" as const, url: `obj://${deviceId}/${f.path}@${f.rev}` }; }); },
+      uploadUrls: async (files, epoch) => { cloud.guard("uploadUrls"); cloud.checkEpoch(epoch); if (cloud.readOnly) throw new CloudApiError("SYNC_READ_ONLY", 403); let projected = cloud.used;
+        return files.map(f => { const existing = cloud.files.get(cloud.key(deviceId, f.path)); if (existing && existing.rev >= f.rev) return { path: f.path, rev: f.rev, status: "stale" as const }; projected += f.size - (existing?.size ?? 0); if (projected > cloud.quota) throw new CloudApiError("QUOTA_EXCEEDED", 413, { usedBytes: cloud.used, quotaBytes: cloud.quota }); return { path: f.path, rev: f.rev, status: "upload" as const, url: cloud.objectUrl(deviceId, f.path, f.rev) }; }); },
       putObject: async (url, bytes) => { cloud.guard("putObject"); cloud.objects.set(url, bytes); },
-      commit: async files => { cloud.guard("commit"); if (cloud.readOnly) throw new CloudApiError("SYNC_READ_ONLY", 403);
+      commit: async (files, epoch) => { cloud.guard("commit"); cloud.checkEpoch(epoch); if (cloud.readOnly) throw new CloudApiError("SYNC_READ_ONLY", 403);
         const results = await Promise.all(files.map(async f => { if ("deleted" in f) return { path: f.path, rev: f.rev, status: cloud.commitOne(deviceId, { path: f.path, rev: f.rev, size: 0, sha256: "", deleted: true }, null) };
-          const bytes = cloud.objects.get(`obj://${deviceId}/${f.path}@${f.rev}`); if (!bytes) throw new CloudApiError("OBJECT_MISSING", 409); return { path: f.path, rev: f.rev, status: cloud.commitOne(deviceId, { path: f.path, rev: f.rev, size: bytes.length, sha256: await sha256Hex(bytes), ...("meta" in f && f.meta ? { meta: f.meta } : {}) }, bytes) }; }));
+          const bytes = cloud.objects.get(cloud.objectUrl(deviceId, f.path, f.rev)); if (!bytes) throw new CloudApiError("OBJECT_MISSING", 409); return { path: f.path, rev: f.rev, status: cloud.commitOne(deviceId, { path: f.path, rev: f.rev, size: bytes.length, sha256: await sha256Hex(bytes), ...("meta" in f && f.meta ? { meta: f.meta } : {}) }, bytes) }; }));
         return { cursor: cloud.cursor, usedBytes: cloud.used, results }; },
       downloadUrls: async files => { cloud.guard("downloadUrls"); return files.map(f => { const row = cloud.files.get(cloud.key(f.deviceId, f.path)); if (!row || row.deleted || row.rev !== f.rev || !row.bytes) return { ...f, status: "missing" as const };
-        if (row.size <= cloud.smallLimit) { let s = ""; for (const b of row.bytes) s += String.fromCharCode(b); return { ...f, status: "inline" as const, content: btoa(s) }; } return { ...f, status: "download" as const, url: `obj://${f.deviceId}/${f.path}@${f.rev}` }; }); },
+        if (row.size <= cloud.smallLimit) { let s = ""; for (const b of row.bytes) s += String.fromCharCode(b); return { ...f, status: "inline" as const, content: btoa(s) }; } return { ...f, status: "download" as const, url: cloud.objectUrl(f.deviceId, f.path, f.rev) }; }); },
       getObject: async url => { cloud.guard("getObject"); const bytes = cloud.objects.get(url); if (!bytes) throw new CloudApiError("OBJECT_GET_FAILED", 404); return bytes; },
       reset: async () => { cloud.guard("reset"); cloud.files.clear(); cloud.objects.clear(); cloud.used = 0; cloud.keyEpoch += 1; cloud.cursor += 1; return { cursor: cloud.cursor, keyEpoch: cloud.keyEpoch }; },
       revokeDevice: async () => { cloud.guard("revoke"); },
@@ -105,18 +111,19 @@ export async function runSyncCloudTests(): Promise<void> {
   assert.equal(cloudBlockedText(failedWrites, false), '"a" could not be written to this device. It will be retried on the next sync. 1 more file could not be written.');
 
   {
-    const sent: string[] = [], pages: unknown[] = [], cursors: number[] = [];
+    const sent: string[] = [], pages: unknown[] = [], cursors: number[] = [], epochs: (number | undefined)[] = [];
     const socket = { send: (s: string) => { sent.push(s); }, close() {}, onopen: null, onmessage: null, onclose: null, onerror: null } as unknown as WebSocket;
     const client = new CloudSyncClient({ requestsPerMinute: 60_000_000, apiUrl: "https://fixture.invalid", token: () => "synthetic-token", deviceId: "mac-a", transport: {
       websocket: () => socket, json: async () => { throw new Error("no HTTP for parser test"); }, putBytes: async () => 200, getBytes: async () => ({ status: 200, bytes: new Uint8Array() })
     } });
-    client.live("mac-a", { onChanges: p => { pages.push(p); }, onCursor: c => { cursors.push(c); }, onOpen() {}, onClose() {} });
+    client.live("mac-a", { onChanges: p => { pages.push(p); }, onCursor: (c, epoch) => { cursors.push(c); epochs.push(epoch); }, onOpen() {}, onClose() {} });
     socket.onopen!({} as Event); assert.equal(JSON.parse(sent[0]!).pushChanges, true);
     const emit = (data: unknown) => socket.onmessage!({ data: JSON.stringify(data) } as MessageEvent);
     emit({ type: "cursor", cursor: 1 }); assert.deepEqual(cursors, [1], "old server falls back to HTTP cursor");
     const page = { type: "cursor", cursor: 2, fromCursor: 1, keyEpoch: 0, changes: [{ deviceId: "phone-b", path: "opaque", rev: 1, size: 0, sha256: "", deleted: true, cursor: 2 }] };
     emit(page); assert.equal(pages.length, 1);
-    emit({ ...page, cursor: 3 }); assert.deepEqual(cursors, [1, 3], "incomplete batches must catch up from the manifest");
+    emit({ ...page, cursor: 3, keyEpoch: 1 }); assert.deepEqual(cursors, [1, 3], "incomplete batches must catch up from the manifest");
+    assert.deepEqual(epochs, [undefined, 1], "the epoch is still available on a cursor-only notification");
     console.log("PASS optional live changes and old-server/incomplete-frame fallback");
   }
 
@@ -138,17 +145,33 @@ export async function runSyncCloudTests(): Promise<void> {
     ok("429 retry delay prefers valid body seconds, then case-insensitive header, then local backoff");
   }
   {
-    const calls: { url: string; method: string; body: any }[] = [];
+    const calls: { url: string; method: string; body: any; headers?: Record<string, string> }[] = [];
+    let mismatch = false;
     const client = new CloudSyncClient({ requestsPerMinute: 60_000_000, apiUrl: "https://fixture.invalid", token: () => "synthetic-token", deviceId: "mac-a", transport: {
-      json: async (url, method, body) => { calls.push({ url, method, body }); return { status: 200, body: {}, headers: {} }; },
+      json: async (url, method, body, headers) => {
+        calls.push({ url, method, body, headers });
+        if (mismatch) return { status: 409, body: { error: "KEY_EPOCH_MISMATCH", keyEpoch: 8 }, headers: {} };
+        return { status: 200, body: { ok: true, files: [] }, headers: {} };
+      },
       putBytes: async () => 200, getBytes: async () => ({ status: 200, bytes: new Uint8Array() })
     } });
-    await client.commit([{ path: "test", rev: 2, deleted: true }]);
+    await client.commit([{ path: "test", rev: 2, deleted: true }], 7);
+    assert.equal(calls[0].body.keyEpoch, 7);
     assert.deepEqual(calls[0].body.files, [{ path: "test", rev: 2, deleted: true, size: 0 }]);
     await client.revokeDevice("other/device");
     assert.equal(calls[1].url, "https://fixture.invalid/api/devices/other%2Fdevice");
     assert.equal(calls[1].method, "DELETE");
-    ok("client: tombstone size is normalized and device removal uses membership API");
+    await client.verifyPassword("  fixture-password  ");
+    assert.equal(calls[2].url, "https://fixture.invalid/api/auth/verify-password");
+    assert.equal(calls[2].method, "POST");
+    assert.equal(calls[2].headers?.Authorization, "Bearer synthetic-token");
+    assert.deepEqual(calls[2].body, { password: "  fixture-password  " });
+    const file = { path: "opaque", rev: 1, size: 1, sha256: "fixture-hash", content: Uint8Array.of(42) };
+    await client.putSmall(file, 7); await client.putBatch([file], 7); await client.uploadUrls([{ path: file.path, rev: file.rev, size: file.size, sha256: file.sha256 }], 7);
+    assert.deepEqual(calls.slice(3).map(call => [new URL(call.url).pathname, call.body.keyEpoch]), [["/sync/put-small", 7], ["/sync/put-batch", 7], ["/sync/upload-urls", 7]]);
+    mismatch = true;
+    await assert.rejects(client.putSmall(file, 7), error => error instanceof CloudApiError && error.code === "KEY_EPOCH_MISMATCH" && error.status === 409 && error.extra.keyEpoch === 8);
+    ok("client: write request epochs, tombstones, mismatch response, password verification and device removal");
   }
   {
     const devices = [{ deviceId: "mac-a", name: "Mac", kind: "desktop", lastSeenAt: 0 }, { deviceId: "phone-b", name: "Phone", kind: "phone", lastSeenAt: 0 }];
@@ -169,7 +192,7 @@ export async function runSyncCloudTests(): Promise<void> {
   const scope = { excludedFolders: [], includeAttachments: false };
   const device = (cloud: FakeCloud, id: string, name: string, k: SyncMasterKey = key, folders = scope) => {
     const fs = new DeviceVault(), state = memoryState(), base = memoryBase();
-    const engine = new CloudSyncEngine({ fs, client: cloud.client(id), key: k, deviceId: id, deviceName: name, deviceKind: "desktop", scope: () => folders, state, base, timers, debounceMs: 0, now: () => 1_700_000_000_000 });
+    const engine = new CloudSyncEngine({ fs, verifyPassword: async () => {}, client: cloud.client(id), key: k, deviceId: id, deviceName: name, deviceKind: "desktop", scope: () => folders, state, base, timers, debounceMs: 0, now: () => 1_700_000_000_000 });
     return { fs, state, base, engine, write: (path: string, text: string) => fs.files.set(path, text), read: (path: string) => fs.files.get(path) };
   };
   // Hash rows like the real service would once a blob is stored, so the engine's hash check passes.
@@ -221,7 +244,7 @@ export async function runSyncCloudTests(): Promise<void> {
     assert.ok(seen.includes("A up 笔记/日记.md") && seen.includes("B down 笔记/日记.md"), `the transferred note is reported: ${seen.join(", ")}`);
     assert.equal(a.engine.snapshot().activePath, null, "idle clears the active note"); offA(); offB();
     {
-      const view = (phase: "idle" | "syncing" | "offline", activePath: string | null = null) => ({ enabled: true, signedIn: true, passwordSet: true, deviceReady: true, keyReady: true, devices: [],
+      const view = (phase: "idle" | "syncing" | "offline", activePath: string | null = null) => ({ enabled: true, signedIn: true, passwordSet: true, deviceReady: true, keyReady: true, needsPassword: false, devices: [],
         status: { ...a.engine.snapshot(), phase, activePath, activeDirection: activePath ? "up" as const : null, pending: phase === "offline" ? 2 : 0 } });
       const ports = (pending = false) => ({ tracks: () => true, pending: () => pending });
       assert.equal(vaultSyncIndicator(view("syncing", "笔记/日记.md"), true)?.text, "正在同步 · 日记.md");
@@ -346,11 +369,12 @@ export async function runSyncCloudTests(): Promise<void> {
     // Delete propagates when the other side has not edited it.
     a.fs.files.delete("笔记/长文.md"); a.engine.noteVaultChange("笔记/长文.md", "delete"); await a.engine.flush(); await settle(cloud); await b.engine.flush();
     assert.equal(b.read("笔记/长文.md"), undefined, "a deletion travels");
-    // Password reset elsewhere: the next pass sees the key epoch change and re-uploads from local files.
+    // A queued hot edit uses the original epoch even if reset wins the race.
     await cloud.client("mac-a").reset(); await settle(cloud);
     a.write("笔记/新.md", "重传"); a.engine.noteVaultChange("笔记/新.md", "create"); await a.engine.flush(); await settle(cloud);
-    assert.equal((a.state.value as { keyEpoch: number }).keyEpoch, 1);
-    assert.ok([...cloud.files.values()].some(f => !f.deleted), "the device re-uploaded after the reset");
+    assert.equal((a.state.value as { keyEpoch: number }).keyEpoch, 0);
+    assert.equal(a.engine.snapshot().lastError, "KEY_EPOCH_MISMATCH");
+    assert.equal(cloud.files.size, 0);
     a.engine.stop(); b.engine.stop();
     ok("large files, attachment opt-out, deletions and key-epoch reset");
   }
@@ -393,5 +417,193 @@ export async function runSyncCloudTests(): Promise<void> {
     next.dispose(); other.dispose();
     assert.deepEqual(normalizeCloudSyncSettings(undefined).excludedFolders, []);
     ok("controller: on with the password (cached after), off, wrong password refused, default folders");
+  }
+  {
+    const cloud = new FakeCloud();
+    const oldPassword = "synthetic-old-password", newPassword = "  synthetic-new-password  ";
+    cloud.password = oldPassword;
+    const makeDevice = (id: string) => {
+      const fs = new DeviceVault(), local = new Map<string, unknown>(), base = memoryBase();
+      const settings = normalizeCloudSyncSettings({ excludedFolders: ["私密"], includeAttachments: false });
+      const make = () => new CloudSyncController({
+        fs, local: { load: id => local.get(id) ?? null, save: (id, value) => { local.set(id, value); } }, base, timers,
+        deviceId: id, deviceKind: "desktop", defaultDeviceName: id, settings: () => settings, saveSettings: async () => {},
+        session: () => ({ apiUrl: "https://fixture.invalid", token: "synthetic-token", accountId: "epoch-account", passwordSet: true, deviceId: id }),
+        transport: { json: async () => { throw new Error("use fake client"); }, putBytes: async () => 500, getBytes: async () => ({ status: 500, bytes: new Uint8Array() }) },
+        clientFactory: () => cloud.client(id)
+      });
+      return { fs, local, base, make };
+    };
+    const first = makeDevice("first"), second = makeDevice("second");
+    const keyId = "echoink-cloud-sync-key-v1:epoch-account", stateId = "echoink-cloud-sync-state-v1:epoch-account";
+    await first.fs.write("日记/a.md", "原来的笔记");
+    await first.fs.write("私密/b.md", "只留本地");
+    await first.fs.write("日记/c.png", "附件");
+    const original = first.make();
+    await original.enable(oldPassword);
+    original.dispose();
+    const oldRecord = JSON.parse(first.local.get(keyId) as string) as { key: string; keyEpoch: number };
+    const oldState = structuredClone(first.local.get(stateId));
+    const oldBases = [...first.base.map];
+    assert.equal(oldRecord.keyEpoch, 0);
+
+    // The old string format is only upgraded after decrypting the existing marker.
+    first.local.set(keyId, oldRecord.key);
+    let restarted = first.make();
+    cloud.calls = []; await restarted.start();
+    assert.equal(restarted.view().keyReady, true);
+    assert.deepEqual(JSON.parse(first.local.get(keyId) as string), oldRecord);
+    assert.ok(!cloud.calls.includes("verifyPassword"));
+    restarted.dispose();
+
+    cloud.password = newPassword;
+    await cloud.client("service").reset();
+    await first.fs.write("日记/a.md", "改密后仍在本机编辑");
+    for (const cached of [JSON.stringify(oldRecord), oldRecord.key]) {
+      first.local.set(keyId, cached);
+      restarted = first.make(); cloud.calls = [];
+      await restarted.start();
+      assert.equal(restarted.view().needsPassword, true);
+      assert.equal(restarted.view().keyReady, false);
+      assert.deepEqual(cloud.calls, cached === oldRecord.key ? ["register", "changes"] : ["register"]);
+      assert.equal(cloud.files.size, 0);
+      restarted.dispose();
+    }
+
+    restarted = first.make(); await restarted.start();
+    for (const password of [oldPassword, "another-wrong-password", newPassword.trim()]) {
+      await assert.rejects(restarted.enable(password), /AUTH_FAILED/u);
+      assert.equal(restarted.view().needsPassword, true);
+      assert.equal(first.local.get(keyId), oldRecord.key);
+      assert.deepEqual(first.local.get(stateId), oldState);
+      assert.deepEqual([...first.base.map], oldBases);
+      assert.equal(cloud.files.size, 0);
+    }
+    cloud.readOnly = true;
+    cloud.calls = [];
+    await assert.rejects(restarted.enable(newPassword), /SYNC_READ_ONLY/u);
+    assert.ok(!cloud.calls.includes("verifyPassword"));
+    assert.equal(restarted.view().keyReady, false);
+    assert.deepEqual(first.local.get(stateId), oldState);
+    assert.equal(cloud.files.size, 0);
+    cloud.readOnly = false;
+
+    await restarted.enable(newPassword);
+    assert.equal(restarted.view().needsPassword, false);
+    assert.equal(restarted.view().keyReady, true);
+    assert.equal(JSON.parse(first.local.get(keyId) as string).keyEpoch, 1);
+    assert.equal((first.local.get(stateId) as { keyEpoch: number }).keyEpoch, 1);
+    assert.equal(first.fs.files.get("私密/b.md"), "只留本地");
+    assert.equal(first.fs.files.get("日记/c.png"), "附件");
+    assert.equal(cloud.files.size, 2, "only the key marker and the selected note reach the cloud");
+
+    const receiver = second.make();
+    cloud.calls = [];
+    await receiver.enable(newPassword);
+    assert.ok(!cloud.calls.includes("verifyPassword"), "the second device can verify against the existing marker");
+    assert.equal(second.fs.files.get("日记/a.md"), "改密后仍在本机编辑");
+    restarted.dispose(); receiver.dispose();
+    restarted = first.make(); await restarted.start();
+    assert.equal(restarted.view().keyReady, true);
+    assert.equal(restarted.view().status?.phase, "idle");
+    restarted.dispose();
+    ok("restart: stale cache, legacy upgrade, empty cloud password verification, read-only, scope, and a second device");
+  }
+  {
+    for (const source of ["changes", "live-hello", "live-cursor", "live-changes", "usage", "pull-usage"] as const) {
+      const cloud = new FakeCloud(), a = device(cloud, "mac-a", "Mac");
+      a.write("kept.md", "on disk");
+      const client = cloud.client("mac-b"), fs = new DeviceVault(), state = memoryState();
+      const b = new CloudSyncEngine({ fs, client, key, cachedEpoch: 0, deviceId: "mac-b", deviceName: "Mac B", deviceKind: "desktop", scope: () => scope, state, base: memoryBase(), timers });
+      await a.engine.start(); await b.start();
+      const live = cloud.live.get("mac-b")!;
+      if (source === "pull-usage") {
+        // The changes response still described the old generation. By the usage refresh, the password had changed.
+        const usage = client.usage;
+        client.usage = async () => { await cloud.client("service").reset(); return usage(); };
+        a.write("new-remote.md", "received before the reset was observed");
+        a.engine.noteVaultChange("new-remote.md", "create");
+        await a.engine.flush();
+        await b.flush();
+      } else {
+        await cloud.client("service").reset();
+        b.noteVaultChange("kept.md", "modify");
+        if (source === "changes") {
+            // Receive an old first page and then the new epoch. No queued upload is needed to detect the switch.
+          const changes = client.changes;
+          let pages = 0;
+          client.changes = async since => ++pages === 1
+            ? { changes: [], next: since + 1, more: true, cursor: since + 1, keyEpoch: 0 }
+            : changes(since);
+          // Restart to exercise the paginated key-check lookup.
+          b.stop();
+          const paged = new CloudSyncEngine({ fs, client, key, deviceId: "mac-b", deviceName: "Mac B", deviceKind: "desktop", scope: () => scope, state, base: memoryBase(), timers });
+          client.register = async (...args) => ({ ...(await cloud.client("mac-b").register(...args)), keyEpoch: 0 });
+          await paged.start();
+          assert.equal(pages, 2);
+          assert.equal(paged.snapshot().lastError, "KEY_EPOCH_MISMATCH");
+          paged.stop();
+        }
+        if (source === "live-hello") live.onOpen(cloud.cursor, cloud.keyEpoch);
+        if (source === "live-cursor") live.onCursor(cloud.cursor, cloud.keyEpoch);
+        if (source === "live-changes") live.onChanges!({ fromCursor: cloud.cursor - 1, cursor: cloud.cursor, keyEpoch: cloud.keyEpoch, changes: [] });
+        if (source === "usage") await b.refreshUsage();
+      }
+      if (source !== "changes") assert.equal(b.snapshot().lastError, "KEY_EPOCH_MISMATCH", source);
+      const callsAfterStop = cloud.calls.length;
+      b.wake(); await b.flush();
+      assert.equal(cloud.calls.length, callsAfterStop, source);
+      assert.equal(cloud.live.has("mac-b"), false, source);
+      assert.equal(fs.files.get("kept.md"), "on disk", source);
+      assert.equal(cloud.files.size, 0, source);
+      a.engine.stop(); b.stop();
+    }
+    ok("epoch detection: paged changes, live reconnect, live notifications, and both usage refresh paths");
+  }
+  {
+    for (const endpoint of ["putBatch", "uploadUrls", "commit"] as const) {
+      const cloud = new FakeCloud(), fs = new DeviceVault(), state = memoryState();
+      cloud.smallLimit = 400;
+      const client = cloud.client("old-device");
+      const newScope = { ...scope, includeAttachments: true };
+      const engine = new CloudSyncEngine({ fs, client, key, verifyPassword: () => client.verifyPassword("old"), deviceId: "old-device", deviceName: "Mac", deviceKind: "desktop", scope: () => newScope, state, base: memoryBase(), timers });
+      await engine.start();
+      const switchBeforeWrite = <T, R>(write: (files: T, epoch: number) => Promise<R>) => async (files: T, epoch: number) => {
+        await cloud.client("service").reset();
+        assert.equal(epoch, 0, endpoint);
+        return write(files, epoch);
+      };
+      if (endpoint === "putBatch") {
+        client.putBatch = switchBeforeWrite(client.putBatch!);
+        await fs.write("a.md", "a"); await fs.write("b.md", "b");
+      } else {
+        if (endpoint === "uploadUrls") client.uploadUrls = switchBeforeWrite(client.uploadUrls);
+        else client.commit = switchBeforeWrite(client.commit);
+        const content = new Uint8Array(2_000).fill(42);
+        await fs.writeBinary("attachment.png", content.buffer);
+      }
+      engine.scopeChanged();
+      await engine.flush();
+      assert.equal(engine.snapshot().lastError, "KEY_EPOCH_MISMATCH", endpoint);
+      assert.equal(cloud.files.size, 0);
+      assert.equal(cloud.objects.size, 0);
+      assert.equal((state.value as { keyEpoch: number }).keyEpoch, 0);
+      assert.equal(fs.files.size, endpoint === "putBatch" ? 2 : 1);
+      engine.stop();
+      const nextClient = cloud.client("old-device");
+      const restart = (cached: boolean) => new CloudSyncEngine({ fs, client: nextClient, key: cached ? key : wrongKey,
+        ...(cached ? { cachedEpoch: 0 } : { verifyPassword: () => nextClient.verifyPassword("别的密码") }),
+        deviceId: "old-device", deviceName: "Mac", deviceKind: "desktop", scope: () => newScope, state, base: memoryBase(), timers });
+      const stale = restart(true);
+      await stale.start(); assert.equal(stale.snapshot().lastError, "KEY_EPOCH_MISMATCH"); stale.stop();
+      const recovered = restart(false);
+      await recovered.start();
+      assert.equal(recovered.snapshot().phase, "idle");
+      const stored = [...cloud.files.values()].filter(row => row.meta);
+      const paths = await Promise.all(stored.map(async row => (await decryptEntry(wrongKey, row.bytes!)).path));
+      assert.deepEqual(paths.sort(), endpoint === "putBatch" ? ["a.md", "b.md"] : ["attachment.png"]);
+      recovered.stop();
+    }
+    ok("in-flight batches, attachment links and commits keep the original epoch, then resume after restart");
   }
 }

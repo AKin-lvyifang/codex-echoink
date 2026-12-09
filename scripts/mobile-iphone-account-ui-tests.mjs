@@ -27,7 +27,7 @@ let model = { identity: null, statistics: stats, membership: { state: "anonymous
   products: [{ id: "early", prices: { CNY: 2990, USD: 999 }, days: null, available: false, availability: "unavailable", currencies: ["CNY"] }, { id: "month", prices: { CNY: 1234, USD: 299 }, days: 31, available: true, availability: "available", currencies: ["CNY"] }, { id: "quarter", prices: { CNY: 2987, USD: 699 }, days: 93, available: true, availability: "available", currencies: ["CNY"] }, { id: "year", prices: { CNY: 4000, USD: 1999 }, days: 366, available: true, availability: "available", currencies: ["CNY"] }],
   earlyOffer: { enabled: true, limit: null, sold: 5, remaining: null, major: null, endsAt: "2026-12-31" } };
 const listeners = new Set(), emit = () => { for (const listener of listeners) listener(); };
-const calls = { code: [], signIn: [], redeem: [], saveProfile: [], removeDevice: [], signOut: 0, purchase: 0, orders: 0 };
+const calls = { code: [], signIn: [], redeem: [], saveProfile: [], removeDevice: [], signOut: 0, purchase: 0, password: 0, orders: 0 };
 let failCode = true, failLogin = true, failRedeem = true, failProfile = true, failDevice = true, pendingRedeem, pendingProfile, pendingLogin, deferRedeem = false, deferProfile = false, deferLogin = false;
 let loginReturns = 0;
 const adapter = {
@@ -39,6 +39,7 @@ const adapter = {
     async saveProfile(input) { calls.saveProfile.push(clone(input)); if (deferProfile) return new Promise(resolve => { pendingProfile = resolve; }); if (failProfile) throw new Error("资料保存失败"); model.identity = { ...model.identity, name: input.name }; emit(); },
     async removeDevice(id) { calls.removeDevice.push(id); if (failDevice) throw new Error("设备移除失败"); model.membership.devices = model.membership.devices.filter(device => device.id !== id); emit(); },
     async signOut() { calls.signOut++; model.identity = null; model.membership = { ...model.membership, state: "anonymous", planId: null, planName: null, expiresAt: null }; emit(); },
+    async openPasswordSettings() { calls.password++; },
     async openOrders() { calls.orders++; },
     async selectPlan() { calls.purchase++; throw new Error("Purchases must never be sent"); }, async verify() {}, async activateDevice() {}
   }
@@ -109,6 +110,11 @@ try {
   await click("邮箱验证码"); assert.equal(body().querySelector('[aria-label="邮箱验证码"]').value, "123456"); assert.equal(body().querySelectorAll(".ip-account-segment-slider").length, 1); now += 61_000; await new Promise(resolve => setTimeout(resolve, 280)); assert.equal(buttons("获取验证码")[0].disabled, false, "Countdown is based on its expiry, not timer ticks");
   failLogin = false; await click("登录"); assert.equal(loginReturns, 1); assert.equal(shell.activePageId, "iphone-settings-account"); assert.match(body().textContent, /免费版/); assert.equal(document.querySelector('[aria-label="密码"]'), null); assert.equal(document.querySelector('[aria-label="邮箱验证码"]'), null);
   assert.equal(buttons("退出登录")[0].querySelector('[data-icon="chevron-right"]'), null, "Sign out is an action, not navigation"); assert.ok(buttons("编辑资料")[0].querySelector('[data-icon="chevron-right"]'));
+  assert.equal(buttons("登录密码修改密码")[0].previousElementSibling.textContent.trim(), "编辑资料");
+  model.identity.passwordSet = false; emit(); await tick();
+  await click("登录密码设置密码");
+  model.identity.passwordSet = true; emit(); await tick();
+  await click("登录密码修改密码"); assert.equal(calls.password, 2);
   await click("编辑资料"); input("名字", "discarded fixture name"); const savesBeforeCancel = calls.saveProfile.length, originalName = model.identity.name; await click("取消"); assert.equal(shell.activePageId, "iphone-settings-account"); assert.equal(calls.saveProfile.length, savesBeforeCancel); assert.equal(model.identity.name, originalName);
   await click("编辑资料"); const nameInput = input("名字", "保留的姓名草稿"); await click("保存"); assert.equal(nameInput.value, "保留的姓名草稿"); assert.match(body().textContent, /资料保存失败/); model.statistics.totalTurns = 5; emit(); assert.equal(body().querySelector('[aria-label="名字"]'), nameInput); assert.equal(nameInput.value, "保留的姓名草稿"); failProfile = false; await click("保存"); assert.equal(shell.activePageId, "iphone-settings-account"); assert.match(body().textContent, /保留的姓名草稿/); assert.deepEqual(calls.saveProfile.at(-1), { name: "保留的姓名草稿" }, "Saving the name leaves the avatar untouched");
   await click("设备管理2 / 3"); assert.equal(buttons("移除").length, 1, "The current device has no remove action"); await click("移除"); assert.equal(calls.removeDevice.length, 0); await clickConfirm("移除"); assert.equal(calls.removeDevice.length, 1); assert.match(body().textContent, /设备移除失败/); assert.match(body().textContent, /另一台电脑/); failDevice = false; await clickConfirm("移除"); assert.equal(body().querySelectorAll(".ip-account-device").length, 1); await shell.back(); await tick();

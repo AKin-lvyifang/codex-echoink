@@ -214,7 +214,7 @@ export type PiChatUiRunState =
 /** Optional ProductRun identities let a durable rebuild retain UI turn groups. */
 export interface PiChatUiRunIdentity {
   readonly interruptionReason?: "tool_loop_limit";
-  readonly watchdogStoppedAt?: number;
+  readonly toolStop?: { reason: "watchdog" | "user_stopped"; at: number };
   readonly toolCallTextFailure?: string;
   readonly productRunId: string;
   readonly userEntryId: string;
@@ -298,7 +298,7 @@ interface BranchProjectionContext {
   readonly toolRuns: Map<string, string>;
   readonly privacySafeToolRuns: ReadonlySet<string>;
   readonly maintenanceRunIds: ReadonlySet<string>;
-  readonly watchdogStops: ReadonlyMap<string, number>;
+  readonly toolStops: ReadonlyMap<string, NonNullable<PiChatUiRunIdentity["toolStop"]>>;
   currentRunId?: string;
 }
 
@@ -391,9 +391,9 @@ export class PiChatUiProjector {
       toolRuns,
       privacySafeToolRuns,
       maintenanceRunIds,
-      watchdogStops: new Map((input.runIdentities ?? []).flatMap(run =>
-        run.watchdogStoppedAt !== undefined && (runState !== "running" || run.productRunId !== input.productRunId)
-          ? [[run.productRunId, run.watchdogStoppedAt] as const] : [])),
+      toolStops: new Map((input.runIdentities ?? []).flatMap(run =>
+        run.toolStop && (runState !== "running" || run.productRunId !== input.productRunId)
+          ? [[run.productRunId, run.toolStop] as const] : [])),
       currentRunId: input.productRunId
     };
     // Reasoning summaries persist the actual tool events; assistant timestamps include model waiting.
@@ -971,14 +971,18 @@ export class PiChatUiProjector {
           completedAt: observedAt
         });
       }
+      let followsMaintenance = false;
       for (const toolCall of toolCallsFromContent(message.content)) {
         if (
           toolCall.toolName === PI_TASK_UPDATE_TOOL_ID
           || toolCall.toolName === PI_USER_QUESTION_TOOL_ID
         ) continue;
         const toolRunId = context.toolRuns.get(toolCall.toolCallId) ?? runId;
-        const watchdogStoppedAt = toolRunId ? context.watchdogStops.get(toolRunId) : undefined;
-        const stoppedRead = watchdogStoppedAt !== undefined && isObsidianCliRead(toolCall.toolName, toolCall.args);
+        const stop = toolRunId ? context.toolStops.get(toolRunId) : undefined;
+        // Pi skips calls after an aborted sequential maintain. An actual tool result supersedes this card.
+        const skippedSearch = followsMaintenance && toolCall.toolName === "knowledge_search";
+        const stoppedRead = stop && (skippedSearch || stop.reason === "watchdog" && isObsidianCliRead(toolCall.toolName, toolCall.args));
+        followsMaintenance ||= toolCall.toolName === "knowledge_maintain";
         // Old ProductRuns may lack tool IDs; Session calls still carry their real entry/run owner.
         if (toolRunId) context.toolRuns.set(toolCall.toolCallId, toolRunId);
         upsertMessage(messages, toolMessage({
@@ -989,7 +993,7 @@ export class PiChatUiProjector {
           privacySafe: context.privacySafeToolRuns.has(toolCall.toolCallId),
           maintenanceContext: !!toolRunId && context.maintenanceRunIds.has(toolRunId),
           status: stoppedRead ? "interrupted" : initialPiToolCallStatus(toolCall.toolName),
-          ...(stoppedRead ? { completedAt: watchdogStoppedAt, resultText: "工具调用在结果提交前中断" } : {}),
+          ...(stoppedRead ? { completedAt: stop.at, resultText: "工具调用在结果提交前中断" } : {}),
           runId: toolRunId,
           createdAt: this.toolExecutionTimes.get(this.toolTimeKey(context.piSessionId, toolCall.toolCallId))?.startedAt ?? observedAt,
           vaultPath: context.vaultPath

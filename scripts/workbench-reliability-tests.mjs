@@ -14,6 +14,8 @@ const chain = process.argv.includes("--production-chain");
 await esbuild.build({
   stdin: { contents: process.argv.includes("--midrun-compaction")
     ? `import { runPiMidrunCompactionTests } from "./src/tests/pi-midrun-compaction"; await runPiMidrunCompactionTests(${JSON.stringify(fixtureRoot)});`
+    : process.argv.includes("--maintenance-candidates")
+    ? `import { runWorkbenchMaintenanceCandidateTests } from "./src/tests/workbench-maintenance-followup"; await runWorkbenchMaintenanceCandidateTests(${JSON.stringify(fixtureRoot)});`
     : process.argv.includes("--followup-scope")
     ? `import { runWorkbenchMaintenanceFollowupTests } from "./src/tests/workbench-maintenance-followup"; await runWorkbenchMaintenanceFollowupTests(${JSON.stringify(fixtureRoot)});`
     : process.argv.includes("--all")

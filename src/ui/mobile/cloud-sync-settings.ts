@@ -6,12 +6,18 @@ import { mountCloudSyncFolders } from "../cloud-sync-folders";
 import { createOriginCheck, disposeOriginControls } from "./origin-controls";
 import { shellElement as el } from "./shell-controls";
 
+export function cloudSyncPasswordChangeDescription(zh: boolean): string {
+  return zh ? "修改或重置密码后，在设备上输入新密码，云同步会重新上传已选范围内的文件。"
+    : "After changing or resetting your password, enter the new password on your device to upload the files in your selected sync scope again.";
+}
+
 /** One status line the user reads at a glance; details stay in the service's own words. */
 export function cloudSyncStatusText(view: CloudSyncView, zh = true, now = Date.now()): string {
  const t = (cn: string,en: string) => zh ? cn : en;
  if (!view.signedIn) return t("请先在账号与会员登录，再开启同步。", "Sign in under Account & membership, then turn on sync.");
  if (!view.deviceReady) return cloudFailureText("DEVICE_REQUIRED", zh);
  if (view.enableRateLimited) return cloudFailureText("SYNC_ENABLE_RATE_LIMITED", zh);
+ if (view.needsPassword) return cloudFailureText("KEY_EPOCH_MISMATCH", zh);
  if (!view.enabled) return view.passwordSet ? t("未开启", "Off") : cloudFailureText("PASSWORD_REQUIRED", zh);
  const status=view.status;
  if (!status) return view.keyReady ? t("准备中…", "Getting ready…") : t("请重新输入同步密码。", "Enter your sync password again.");
@@ -41,7 +47,7 @@ export function renderMobileCloudSync(input: {
   readonly save: () => Promise<void>;
   readonly row: (label: string, control: HTMLElement) => void;
   readonly field: (label: string, value: string, change: (value: string) => void, type?: string) => HTMLInputElement;
-  readonly switchRow: (label: string, checked: boolean, change: (checked: boolean) => Promise<void> | void) => HTMLInputElement;
+  readonly switchRow: (label: string, checked: () => boolean, change: (checked: boolean) => Promise<void> | void) => HTMLInputElement;
   readonly button: (label: string, action: () => void, variant?: string) => HTMLButtonElement;
   readonly error: (failure?: unknown) => void;
 }): () => void {
@@ -50,23 +56,39 @@ export function renderMobileCloudSync(input: {
   const t = (cn: string,en: string) => zh ? cn : en;
   const report = (failure?: unknown) => input.error(failure ? new Error(cloudFailureText(failure, zh)) : undefined);
   const status = el(document, "div", "emc-muted cloud-sync-status");
+  status.setAttribute("role", "status");
   group.append(status);
   if (!controller) { status.textContent = t("这台设备暂不支持云同步，请使用支持的设备。", "Cloud sync is unavailable on this device. Use a supported device."); return () => {}; }
-  let password = "";
-  const passwordField = input.field("账号密码", "", value => { password = value; }, "password");
+  const passwordField = input.field(t("账号密码", "Account password"), "", () => {}, "password");
+  const fieldRow = passwordField.parentElement!;
+  fieldRow.classList.add("cloud-sync-password-field");
   passwordField.autocomplete = "current-password";
-  const enableSwitch = input.switchRow("开启云同步", controller.view().enabled, async checked => {
+  let enabling = false;
+  const syncIsOn = () => { const view = controller.view(); return view.enabled && !view.needsPassword; };
+  const enableSwitch = input.switchRow(t("开启云同步", "Turn on cloud sync"), syncIsOn, async checked => {
+    if (enabling) return;
+    enabling = true; enableSwitch.disabled = true;
     try {
-      if (checked) { if (!password) throw new Error(cloudFailureText("PASSWORD_REQUIRED",zh)); await controller.enable(password); password = ""; passwordField.value = ""; }
-      else await controller.disable();
+      if (checked) {
+        if (!passwordField.value) { passwordField.focus(); return; }
+        await controller.enable(passwordField.value);
+        passwordField.value = "";
+      } else await controller.disable();
       report();
-    } catch (failure) { report(controller.view().enableRateLimited ? undefined : failure); render(); }
+    } catch (failure) { report(controller.view().enableRateLimited ? undefined : failure); }
+    finally { enabling = false; render(); }
   });
+  passwordField.addEventListener("keydown", event => {
+    if (event.key !== "Enter" || event.isComposing || enableSwitch.checked || enableSwitch.disabled) return;
+    event.preventDefault();
+    enableSwitch.click();
+  });
+  group.append(el(document, "div", "emc-muted cloud-sync-description", cloudSyncPasswordChangeDescription(zh)));
   const folders = el(document, "div", "cloud-sync-folder-field");
   folders.append(el(document, "div", "cloud-sync-folder-heading", t("同步范围", "Sync scope"))); group.append(folders);
   const stopFolders = mountCloudSyncFolders({ parent: folders, controller, settings: input.settings, save: input.save, mobile: true, zh,
     createCheck: (parent, labelledBy) => createOriginCheck(parent, { attr: { "aria-labelledby": labelledBy } }), disposeChecks: disposeOriginControls, error: report });
-  const attachmentSwitch = input.switchRow("连附件一起同步", input.settings().includeAttachments, async checked => {
+  const attachmentSwitch = input.switchRow(t("连附件一起同步", "Include attachments"), () => input.settings().includeAttachments, async checked => {
     const before = input.settings().includeAttachments; input.settings().includeAttachments = checked;
     try { await input.save(); controller.scopeChanged(); } catch (error) { input.settings().includeAttachments = before; attachmentSwitch.checked = before; report(error); }
   });
@@ -75,9 +97,13 @@ export function renderMobileCloudSync(input: {
   let deviceSignature = "";
   const render = () => {
     const view = controller.view();
-    status.textContent = cloudSyncStatusText(view, zh);
-    enableSwitch.checked = view.enabled; enableSwitch.disabled = !view.signedIn || (!view.enabled && (!view.passwordSet || !view.deviceReady));
-    passwordField.parentElement!.hidden = view.enabled || !view.signedIn || !view.passwordSet || !view.deviceReady;
+    const statusText = cloudSyncStatusText(view, zh);
+    if (status.textContent !== statusText) status.textContent = statusText;
+    const on = view.enabled && !view.needsPassword;
+    enableSwitch.checked = on;
+    enableSwitch.setAttribute("aria-checked", String(on));
+    enableSwitch.disabled = enabling || !view.signedIn || (!on && (!view.passwordSet || !view.deviceReady));
+    fieldRow.hidden = on || !view.signedIn || !view.passwordSet || !view.deviceReady;
     const nextDevices = JSON.stringify([view.devices, [...removing], controller.deviceId]);
     if (nextDevices === deviceSignature) return;
     deviceSignature = nextDevices;

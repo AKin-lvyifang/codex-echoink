@@ -2,7 +2,7 @@ import { cloudFailureText } from "../sync/cloud/messages";
 import { Notice, setIcon } from "obsidian";
 import type CodexForObsidianPlugin from "../main";
 import { textInputModal } from "../ui/modals";
-import { cloudSyncStatusText } from "../ui/mobile/cloud-sync-settings";
+import { cloudSyncPasswordChangeDescription, cloudSyncStatusText } from "../ui/mobile/cloud-sync-settings";
 import { cloudSyncScopeSummary, mountCloudSyncFolders } from "../ui/cloud-sync-folders";
 import { OriginSetting } from "./origin-setting";
 import { createOriginButton, createOriginCheck, disposeOriginControls } from "./origin-controls";
@@ -23,25 +23,45 @@ export function renderDesktopCloudSync(plugin: CodexForObsidianPlugin, parent: H
   if (!controller) { status.setText(zh ? "这台设备暂不支持云同步。" : "Cloud sync is not available on this device."); return () => { section.remove(); }; }
   const message = (error: unknown) => new Notice(cloudFailureText(error, zh));
   const settings = () => plugin.settings.cloudSync;
-  let toggleControl: { setValue(value: boolean): unknown; setDisabled(value: boolean): unknown } | null = null;
-  applySettingsRow(new OriginSetting(group).setName(zh ? "开启云同步" : "Cloud sync").setDesc(zh ? "用账号密码加密，EchoInk 看不到内容；忘记密码后重置，云端会用你设备上的数据重新上传。" : "Encrypted with your account password; EchoInk cannot read it. After a password reset the cloud is rebuilt from your devices.")
+  let recoveryInput: HTMLInputElement;
+  let enabling = false;
+  let toggleControl: { toggleEl: HTMLButtonElement; setValue(value: boolean): unknown; setDisabled(value: boolean): unknown } | null = null;
+  applySettingsRow(new OriginSetting(group).setName(zh ? "开启云同步" : "Cloud sync").setDesc(zh ? `用账号密码加密，EchoInk 看不到内容。${cloudSyncPasswordChangeDescription(zh)}` : `Encrypted with your account password. EchoInk cannot read your files. ${cloudSyncPasswordChangeDescription(zh)}`)
     .addOriginToggle(toggle => {
       toggle.toggleEl.setAttribute("aria-label", zh ? "开启云同步" : "Turn on cloud sync");
       toggleControl = toggle;
       toggle.setValue(controller.view().enabled).onChange(async value => {
+        if (enabling) return;
+        enabling = true; toggle.setDisabled(true);
         try {
           if (value) {
-            const password = await textInputModal(plugin.app, zh ? "开启云同步" : "Turn on cloud sync", zh ? "账号密码" : "Account password", "", { secret: true });
-            if (!password) { toggle.setValue(false); return; }
+            const password = controller.view().needsPassword ? recoveryInput.value : await textInputModal(plugin.app, zh ? "开启云同步" : "Turn on cloud sync", zh ? "账号密码" : "Account password", "", { secret: true });
+            if (!password) {
+              if (controller.view().needsPassword) recoveryInput.focus();
+              return;
+            }
             await controller.enable(password);
+            recoveryInput.value = "";
           } else await controller.disable();
         } catch (error) {
           const view = controller.view();
-          toggle.setValue(view.enabled);
+          toggle.setValue(view.enabled && !view.needsPassword);
           if (!view.enableRateLimited) message(error);
-        }
+        } finally { enabling = false; render(); }
       });
     }));
+  const recovery = applySettingsRow(new OriginSetting(group).setName(zh ? "账号密码" : "Account password").addOriginText(text => {
+    recoveryInput = text.inputEl;
+    recoveryInput.type = "password";
+    recoveryInput.autocomplete = "current-password";
+    recoveryInput.setAttribute("aria-label", zh ? "账号密码" : "Account password");
+    recoveryInput.addEventListener("keydown", event => {
+      if (event.key !== "Enter" || event.isComposing) return;
+      event.preventDefault();
+      toggleControl?.toggleEl.click();
+    });
+  }));
+  recovery.settingEl.addClass("echoink-cloud-password-row");
   // 主页面只留一行摘要；树形选择要浏览和搜索，按审美层第 8 节进二级页。
   const scopeTitle = zh ? "同步范围" : "Sync scope";
   const mountScope = (body: HTMLElement) => mountCloudSyncFolders({ parent: body, controller, settings, save: () => plugin.saveSettings(true), zh,
@@ -83,7 +103,11 @@ export function renderDesktopCloudSync(plugin: CodexForObsidianPlugin, parent: H
     const unavailable = ent?.sync.status === "none";
     const rateLimited = view.enableRateLimited || view.status?.phase === "rate-limited";
     status.setText(view.signedIn && unavailable && !rateLimited ? zh ? "未开通：云同步随 PRO / Max 订阅" : "Cloud sync is included with PRO / Max subscriptions" : cloudSyncStatusText(view, zh));
-    toggleControl?.setValue(view.enabled); toggleControl?.setDisabled(!view.signedIn || (!view.enabled && (!view.passwordSet || !view.deviceReady || unavailable)));
+    const recoverable = view.needsPassword && view.signedIn && view.deviceReady && view.passwordSet && !unavailable;
+    recovery.settingEl.hidden = !recoverable;
+    header.classList.toggle("is-password-required", recoverable);
+    toggleControl?.setValue(view.enabled && !view.needsPassword);
+    toggleControl?.setDisabled(enabling || !view.signedIn || ((!view.enabled || view.needsPassword) && (!view.passwordSet || !view.deviceReady || unavailable)));
     const data = syncUsagePresentation(view.status?.usedBytes ?? 0, view.status?.quotaBytes ?? ent?.sync.quotaBytes ?? 0);
     usage.setDesc(view.status ? data.label : data.available ? `— / ${data.label.split(" / ")[1]}` : "—");
     meter.hidden = !view.status || !data.available;

@@ -46,7 +46,7 @@ export async function runWholeVaultTests(): Promise<void> {
   const active: CloudSyncEngine[] = [], failures: string[] = [];
   let passed = 0;
   const device = (cloud: FakeCloud, id: string, selected = scope(), client = cloud.client(id), fs = new DeviceVault(), state = memoryState(), base = memoryBase(), overrides: Partial<CloudSyncEngineOptions> = {}) => {
-    const options = { fs, client, key, deviceId: id, deviceName: id, deviceKind: "desktop" as const, scope: () => selected as CloudSyncScope,
+    const options = { verifyPassword: async () => {}, fs, client, key, deviceId: id, deviceName: id, deviceKind: "desktop" as const, scope: () => selected as CloudSyncScope,
       state, base, timers, debounceMs: 400, ignoredRoots: ["config"], caseInsensitivePaths: true, ...overrides };
     const engine = new CloudSyncEngine(options); active.push(engine);
     return { engine, fs, state, base, scope: selected, client };
@@ -268,7 +268,7 @@ export async function runWholeVaultTests(): Promise<void> {
   });
   await test("mid-batch failure survives wake and process restart", async () => {
     const cloud = new FakeCloud(), client = cloud.client("a"); let remaining = 2, armed = false; const put = client.putSmall;
-    client.putSmall = async file => { if (armed && --remaining === 0) throw new CloudNetworkError(); return put(file); };
+    client.putSmall = async (file, epoch) => { if (armed && --remaining === 0) throw new CloudNetworkError(); return put(file, epoch); };
     const a = device(cloud, "a", scope(), client); await a.engine.start(); armed = true;
     for (const n of ["a", "b", "c"]) { a.fs.files.set(`notes/${n}.md`, n); a.engine.noteVaultChange(`notes/${n}.md`, "create"); }
     await a.engine.flush(); assert.ok(a.engine.snapshot().pending > 0); a.engine.stop();
@@ -276,6 +276,8 @@ export async function runWholeVaultTests(): Promise<void> {
   });
   await test("startup HTTP 429 blocks device usage and wakes until one automatic retry", async () => {
     const cloud = new FakeCloud(), client = cloud.client("a"), clock = syncTestClock(), fs = new DeviceVault();
+    const seed = device(cloud, "a");
+    await seed.engine.start(); seed.engine.stop(); cloud.calls.length = 0;
     const logged: unknown[][] = [];
     const register = client.register; let registrations = 0;
     client.register = async input => {
@@ -341,12 +343,12 @@ export async function runWholeVaultTests(): Promise<void> {
     const phases: string[] = [];
     a.engine.subscribe(() => phases.push(a.engine.snapshot().phase));
     let uploads = 0;
-    client.putSmall = async file => {
+    client.putSmall = async (file, epoch) => {
       if (++uploads === 1) {
         savingFailure = new Promise<void>(resolve => { releasesSave = resolve; });
         throw new CloudApiError("RATE_LIMITED", 429, { retryAfter: 3 });
       }
-      return put(file);
+      return put(file, epoch);
     };
     a.fs.files.set("notes/x.md", "x"); a.engine.noteVaultChange("notes/x.md", "create");
     const failed = a.engine.flush();
@@ -386,13 +388,13 @@ export async function runWholeVaultTests(): Promise<void> {
   await test("upload receipts cannot skip a concurrent remote write", async () => {
     const cloud = new FakeCloud(), a = device(cloud, "a"), b = device(cloud, "b"); await a.engine.start(); await b.engine.start(); cloud.live.clear(); a.engine.stop();
     const client = cloud.client("a"), put = client.putSmall; let injected = false;
-    client.putSmall = async file => { if (!injected) { injected = true; b.fs.files.set("notes/from-b.md", "B"); b.engine.noteVaultChange("notes/from-b.md", "create"); await b.engine.flush(); await cloud.settle(); } return put(file); };
+    client.putSmall = async (file, epoch) => { if (!injected) { injected = true; b.fs.files.set("notes/from-b.md", "B"); b.engine.noteVaultChange("notes/from-b.md", "create"); await b.engine.flush(); await cloud.settle(); } return put(file, epoch); };
     const a2 = device(cloud, "a", scope(), client); a2.fs.files.set("notes/from-a.md", "A"); await a2.engine.start(); await cloud.settle(); await a2.engine.flush(); assert.equal(a2.fs.files.get("notes/from-b.md"), "B");
   });
   await test("uploads read and encrypt one file at a time", async () => {
     const cloud = new FakeCloud(), client = cloud.client("a"), a = device(cloud, "a", scope(), client); await a.engine.start();
     let reads = 0, uploads = 0; const read = a.fs.readBinary.bind(a.fs), put = client.putSmall; a.fs.readBinary = async p => { reads++; return read(p); };
-    client.putSmall = async file => { uploads++; assert.ok(reads <= uploads, "whole batch was buffered before the first upload"); return put(file); };
+    client.putSmall = async (file, epoch) => { uploads++; assert.ok(reads <= uploads, "whole batch was buffered before the first upload"); return put(file, epoch); };
     for (const n of ["a", "b", "c"]) { a.fs.files.set(`notes/${n}.md`, n); a.engine.noteVaultChange(`notes/${n}.md`, "create"); }
     await a.engine.flush(); assert.equal(uploads, 3);
   });
@@ -406,7 +408,7 @@ export async function runWholeVaultTests(): Promise<void> {
   });
   await test("acknowledgement lost, then local edit: retry cannot accept older content", async () => {
     const cloud = new FakeCloud(), client = cloud.client("a"), a = device(cloud, "a", scope(), client); await a.engine.start();
-    const put = client.putSmall; let fail = true; client.putSmall = async file => { const result = await put(file); if (fail) { fail = false; throw new CloudNetworkError(); } return result; };
+    const put = client.putSmall; let fail = true; client.putSmall = async (file, epoch) => { const result = await put(file, epoch); if (fail) { fail = false; throw new CloudNetworkError(); } return result; };
     a.fs.files.set("notes/x.md", "before"); a.engine.noteVaultChange("notes/x.md", "create"); await a.engine.flush();
     a.fs.files.set("notes/x.md", "after"); a.engine.noteVaultChange("notes/x.md", "modify"); a.engine.wake(); await a.engine.flush();
     const row = [...cloud.files.values()].find(x => x.path !== "meta/keycheck")!;
@@ -424,7 +426,7 @@ export async function runWholeVaultTests(): Promise<void> {
   });
   await test("downloaded-file deletion survives restart and commits stay below 200 items", async () => {
     const { cloud, a, b } = await pair(); b.engine.stop(); b.fs.files.delete("notes/x.md");
-    const client = cloud.client("b"), commit = client.commit; client.commit = async files => { assert.ok(files.length <= 200); return commit(files); };
+    const client = cloud.client("b"), commit = client.commit; client.commit = async (files, epoch) => { assert.ok(files.length <= 200); return commit(files, epoch); };
     const restarted = device(cloud, "b", scope(), client, b.fs, b.state, b.base); await restarted.engine.start(); await a.engine.flush(); assert.equal(a.fs.files.get("notes/x.md"), undefined);
   });
   await test("live edits arrive both ways within five seconds after initial sync", async () => {
@@ -440,7 +442,7 @@ export async function runWholeVaultTests(): Promise<void> {
   await test("controller persists enabled state and verified key before first batch, then resumes", async () => {
     const cloud = new FakeCloud(), client = cloud.client("a"), fs = new DeviceVault(), base = memoryBase(), local = new Map<string, unknown>();
     const settings = normalizeCloudSyncSettings(undefined); let saves = 0, failed = false; const put = client.putSmall;
-    client.putSmall = async file => { if (file.path !== "meta/keycheck" && !failed) { assert.equal(settings.enabled, true); assert.ok(saves > 0); assert.ok([...local.keys()].some(key => key.startsWith("echoink-cloud-sync-key-v1:"))); failed = true; throw new CloudNetworkError(); } return put(file); };
+    client.putSmall = async (file, epoch) => { if (file.path !== "meta/keycheck" && !failed) { assert.equal(settings.enabled, true); assert.ok(saves > 0); assert.ok([...local.keys()].some(key => key.startsWith("echoink-cloud-sync-key-v1:"))); failed = true; throw new CloudNetworkError(); } return put(file, epoch); };
     const make = () => new CloudSyncController({ fs, base, timers, deviceId: "a", deviceKind: "desktop", defaultDeviceName: "fixture", settings: () => settings,
       session: () => ({ apiUrl: "https://fixture.invalid", token: "synthetic", accountId: "controller-fixture", deviceId: "a", passwordSet: true }),
       saveSettings: async () => { saves++; }, local: { load: key => local.get(key) ?? null, save: (key, value) => { local.set(key, value); } },

@@ -102,7 +102,7 @@ export class IPhoneSettingsPages {
     const stopCloud = renderMobileCloudSync({ language: ctx.host.settings().settingsLanguage, document: ctx.document, group: cloudGroup, controller: ctx.host.cloudSync?.() ?? null, settings: () => ctx.host.settings().cloudSync, save: () => ctx.host.saveSettings(),
       row: (_label, control) => { cloudGroup.append(control); },
       field: (label, value, change, type) => settingsField(ctx, cloudGroup, label, value, change, type),
-      switchRow: (label, checked, change) => settingsSwitch(ctx, cloudGroup, label, () => label === "开启云同步" ? ctx.host.cloudSync?.()?.view().enabled ?? checked : ctx.host.settings().cloudSync.includeAttachments, async value => { await change(value); }),
+      switchRow: (label, read, change) => settingsSwitch(ctx, cloudGroup, label, read, async value => { await change(value); }),
       button: (label, action, variant) => settingsButton(ctx, label, action, variant), error: cloudError.show });
     this.disposers.push(stopCloud);
     settingsRow(ctx, settingsGroup(ctx, body, "关于"), "EchoInk Agent", { value: ctx.host.version ?? "版本未知", action: () => this.about() });

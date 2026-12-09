@@ -22,6 +22,11 @@ const environment = (typeof window !== "undefined" ? window : typeof self !== "u
   clearTimeout: typeof clearTimeout;
 };
 
+export function scheduleSearchTimeout(callback: () => void, milliseconds: number): () => void {
+  const timer = environment.setTimeout(callback, milliseconds);
+  return () => environment.clearTimeout(timer);
+}
+
 function abortError(): Error {
   return Object.assign(new Error("Knowledge search aborted"), { name: "AbortError" });
 }
