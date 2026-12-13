@@ -13,9 +13,11 @@ import type { MessageListRenderedRow } from "./message-list";
 export function renderExpertConversationDecorations(root: HTMLElement, agent: AgentDefinition | undefined, conversationId: string,
   messages: readonly ChatMessage[], openPreview: (path: string) => Promise<void>, renderedRows?: readonly MessageListRenderedRow[]): void {
   for (const event of Array.from(root.querySelectorAll(".echoink-expert-event"))) event.remove();
-  const nodes = Array.from(root.querySelectorAll<HTMLElement>("[data-message-id]"));
+  let nodes: HTMLElement[] | undefined;
+  const nodeForMessage = (id: string) => (nodes ??= Array.from(root.querySelectorAll<HTMLElement>("[data-message-id]")))
+    .find(node => node.dataset.messageId === id);
   const rowForMessage = (id: string) => renderedRows?.find(row => row.messageIds.includes(id))?.element
-    ?? nodes.find(node => node.dataset.messageId === id)?.closest<HTMLElement>(".codex-virtual-row");
+    ?? nodeForMessage(id)?.closest<HTMLElement>(".codex-virtual-row");
   const insertedBefore = new Map<HTMLElement, HTMLElement>();
   if (isExpertAgent(agent)) for (const event of agent.expert.events.filter(event => event.conversationId === conversationId).sort((a, b) => a.at - b.at)) {
     const following = messages.find(message => message.createdAt >= event.at);
@@ -34,11 +36,11 @@ export function renderExpertConversationDecorations(root: HTMLElement, agent: Ag
     }
   }
   for (const message of messages) {
-    const node = nodes.find(node => node.dataset.messageId === message.id);
-    if (!node || node.querySelector(".echoink-workspace-preview-action")) continue;
     if (message.role !== "tool" && message.itemType !== "toolCall" && message.processKind !== "tool") continue;
     const artifact = message.workspaceArtifact;
     if (message.status !== "completed" || artifact?.source !== "echoink-workspace" || !artifact.previewPath) continue;
+    const node = nodeForMessage(message.id);
+    if (!node || node.querySelector(".echoink-workspace-preview-action")) continue;
     let path: string;
     try {
       path = workspacePath(artifact.previewPath);

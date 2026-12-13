@@ -3,6 +3,7 @@ import { galleryOptions } from "./model";
  * attributes are added: no image is moved/replaced and src/width/height stay intact. */
 const gallerySelector = '.callout[data-callout="gallery"]';
 const pluginBoundary = '[class^="echoink-"],[class*=" echoink-"],.codex-container';
+const editingClasses = new Set(["markdown-source-view", "cm-callout", "cm-embed-block"]);
 const chromeSelector = '.embed-actions,.edit-block-button,.image-resize-corner,.image-resize-handle';
 const owned = ['data-ei-gallery-wrapper', 'data-ei-gallery-item', 'data-ei-gallery-chrome', 'data-ei-gallery-buffer', 'data-ei-gallery-grid'];
 function set(node: Element, name: string, value: string): void {
@@ -18,10 +19,11 @@ function clearItems(group: HTMLElement): void {
   for (const node of Array.from(group.querySelectorAll(owned.map(name => `[${name}]`).join(',')))) for (const name of owned) node.removeAttribute(name);
 }
 export function clearGalleryMarkup(root: HTMLElement): void {
-  for (const group of groupsIn(root)) {
-    clearItems(group); group.style.removeProperty("--ei-gallery-height");
-    for (const name of ['data-ei-gallery-count', 'data-ei-gallery-invalid', 'data-ei-gallery-view', 'data-ei-gallery-checked', 'data-ei-gallery-state', 'data-ei-gallery-layout', 'data-ei-gallery-label', 'data-ei-gallery-error', 'data-ei-gallery-hidden']) group.removeAttribute(name);
-  }
+  for (const group of groupsIn(root)) clearGroup(group);
+}
+function clearGroup(group: HTMLElement): void {
+  clearItems(group); group.style.removeProperty("--ei-gallery-height");
+  for (const name of ['data-ei-gallery-count', 'data-ei-gallery-invalid', 'data-ei-gallery-view', 'data-ei-gallery-checked', 'data-ei-gallery-state', 'data-ei-gallery-layout', 'data-ei-gallery-label', 'data-ei-gallery-error', 'data-ei-gallery-hidden']) group.removeAttribute(name);
 }
 export function validateGalleryMarkup(root: HTMLElement, editing?: boolean): void {
   for (const group of groupsIn(root)) {
@@ -83,22 +85,53 @@ export function validateGalleryMarkup(root: HTMLElement, editing?: boolean): voi
 /** Scoped, coalesced hydration observer. Own data attributes are not observed,
  * so validation cannot trigger a loop or interfere with CodeMirror's image DOM. */
 export function observeGalleryMarkup(root: HTMLElement, enabled: () => boolean): () => void {
-  const Observer = root.ownerDocument.defaultView?.MutationObserver;
+  const win = root.ownerDocument.defaultView;
+  if (!enabled()) return () => {};
+  const groups = new Set<HTMLElement>();
+  const affectedSelector = `${gallerySelector},[data-ei-gallery-checked]`;
   let disposed = false, queued = false;
-  const refresh = () => { if (!disposed) { if (enabled()) validateGalleryMarkup(root); else clearGalleryMarkup(root); } };
-  refresh();
-  if (!Observer) return () => { disposed = true; clearGalleryMarkup(root); };
-  const observer = new Observer(records => {
-    const relevant = records.some(record => {
-      const target = record.target.nodeType === 1 ? record.target as Element : record.target.parentElement;
-      if (target?.closest(pluginBoundary)) return false;
-      if (target?.closest(gallerySelector)) return true;
-      return Array.from(record.addedNodes).some(node => node.nodeType === 1 && ((node as Element).matches(gallerySelector) || (node as Element).querySelector(gallerySelector)));
-    });
-    if (!relevant || queued) return;
+  const collect = (node: HTMLElement) => {
+    if (node.matches(affectedSelector)) groups.add(node);
+    node.querySelectorAll<HTMLElement>(affectedSelector).forEach(group => groups.add(group));
+  };
+  const context = (classes: readonly string[]) => [
+    classes.some(name => name.startsWith("echoink-") || name === "codex-container"),
+    classes.some(name => editingClasses.has(name))
+  ].join(":");
+  validateGalleryMarkup(root);
+  if (!win) return () => clearGalleryMarkup(root);
+  const observer = new win.MutationObserver(records => {
+    for (const record of records) {
+      const target = record.target.nodeType === 1 ? record.target as HTMLElement : record.target.parentElement;
+      if (!target) continue;
+      const owner = target.closest<HTMLElement>(affectedSelector);
+      if (owner) groups.add(owner);
+      if (record.attributeName === "class" && context((record.oldValue ?? "").split(/\s+/u)) !== context(Array.from(target.classList))) collect(target);
+      record.addedNodes.forEach(node => {
+        if (node.nodeType === 1 && !(node as Element).closest(pluginBoundary)) collect(node as HTMLElement);
+      });
+      record.removedNodes.forEach(node => { if (node.nodeType === 1) collect(node as HTMLElement); });
+    }
+    if (!groups.size || queued) return;
     queued = true;
-    queueMicrotask(() => { queued = false; refresh(); });
+    win.queueMicrotask(() => {
+      queued = false;
+      if (disposed) return;
+      for (const group of groups) {
+        if (enabled() && root.contains(group) && group.matches(gallerySelector) && !group.closest(pluginBoundary)) validateGalleryMarkup(group);
+        else if (group.hasAttribute("data-ei-gallery-checked")) clearGroup(group);
+      }
+      groups.clear();
+    });
   });
-  observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'src', 'data-callout', 'data-callout-metadata'] });
-  return () => { disposed = true; observer.disconnect(); clearGalleryMarkup(root); };
+  observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeOldValue: true,
+    attributeFilter: ['class', 'src', 'data-callout', 'data-callout-metadata'] });
+  return () => {
+    disposed = true;
+    observer.disconnect();
+    for (const group of groups) if (group.hasAttribute("data-ei-gallery-checked")) clearGroup(group);
+    groups.clear();
+    root.querySelectorAll<HTMLElement>("[data-ei-gallery-checked]").forEach(clearGroup);
+    if (root.hasAttribute("data-ei-gallery-checked")) clearGroup(root);
+  };
 }

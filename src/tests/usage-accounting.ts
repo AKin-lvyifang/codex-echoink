@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createAssistantMessageEventStream, type AssistantMessage, type Context } from "@earendil-works/pi-ai";
-import { countTextTokens, countTextTokensAsync, estimateTokenValue, estimateUsageInputTokens, estimateUsageInputTokensAsync, estimateUsageOutputTokens, USAGE_TOKEN_STANDARD } from "../harness/usage/token-estimator";
+import { countTextTokens, countTextTokensAsync, disposeUsageTokenWorker, estimateTokenValue, estimateUsageInputTokens, estimateUsageInputTokensAsync, estimateUsageOutputTokens, USAGE_TOKEN_STANDARD } from "../harness/usage/token-estimator";
 import { observeUsageStream, type UsageRequestEvent } from "../harness/usage/usage-stream";
 import { UsageStore } from "../harness/usage/usage-store";
 import { buildPiContextLedger, buildPiContextLedgerAsync, calculatePiEffectiveInputBudget, parsePiContextLedger } from "../harness/pi-native/pi-context-budget";
@@ -79,6 +79,13 @@ async function testNativeAttachmentLedger() {
   assert.deepEqual(parsePiContextLedger(native), native, "persisted native attachment estimate remains a valid ledger");
   assert.deepEqual(await buildPiContextLedgerAsync({ ...input, additionalInputTokens: 2_400 }), native,
     "async counting preserves every category, budget, attachment and diagnostic");
+  let checked = false;
+  assert.deepEqual(await buildPiContextLedgerAsync({ ...input, additionalInputTokens: 2_400 }, tokens => {
+    checked = true;
+    assert.equal(tokens, estimateUsageInputTokens(context) + 2_400, "inline admission reuses the same counted context plus native attachment tokens");
+  }), native);
+  assert.equal(checked, true);
+  await assert.rejects(buildPiContextLedgerAsync(input, () => { throw new Error("fixture admission rejected"); }), /fixture admission rejected/u);
   assert.equal(await estimateUsageInputTokensAsync(context), estimateUsageInputTokens(context));
   for (const text of ["<|endoftext|> literal", "中文与 English 🧑🏽‍💻", "中文1234 abc\n".repeat(5_000)]) {
     assert.equal(await countTextTokensAsync(text), countTextTokens(text));
@@ -136,6 +143,54 @@ async function testStreams(toolContext: Context) {
   assert.equal(await observed.result(), final, "statistics failure does not fail successful inference");
 }
 
+async function testUnavailableAccounting() {
+  const usageErrors: string[] = [];
+  const unexpected = () => { assert.fail("unavailable accounting must not write a request"); };
+  const wrap = (requestId: string, extra: Partial<Parameters<typeof observeUsageStream>[1]> = {}) => {
+    const upstream = createAssistantMessageEventStream();
+    const stream = observeUsageStream(upstream, { context, provider: "fixture", model: "fixture", source: "background",
+      recordUsage: unexpected, requestId, onRecordError: () => { usageErrors.push(requestId); }, ...extra });
+    return { upstream, stream };
+  };
+  const early = wrap("input", { additionalInputTokens: Promise.reject(new Error("count failed early")) });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const final = assistant("已完成。");
+  early.upstream.push({ type: "done", reason: "stop", message: final });
+  assert.equal(await early.stream.result(), final);
+  const custom = wrap("output", { estimateOutputTokens: () => { throw new Error("transport count failed"); } });
+  custom.upstream.push({ type: "done", reason: "stop", message: final });
+  assert.equal(await custom.stream.result(), final);
+  assert.deepEqual(usageErrors, ["input", "output"]);
+
+  const reason = "aborted";
+  const abortMessage = { ...assistant(""), stopReason: reason } as const;
+  const errorMessage = { ...assistant(""), stopReason: "error", errorMessage: "upstream_message" } as const;
+  const delta = { type: "text_delta", contentIndex: 0, delta: "已完成。", partial: final } as const;
+  const terminals = [
+    { type: "done", reason: "stop", message: final },
+    { type: "error", reason, error: abortMessage },
+    { type: "error", reason: "error", error: errorMessage }
+  ] as const;
+  const streams = terminals.map((_, index) => wrap(`unloaded-${index}`));
+  const interrupted = wrap("interrupted");
+  disposeUsageTokenWorker();
+  for (const [index, terminal] of terminals.entries()) {
+    const { upstream, stream } = streams[index];
+    upstream.push(delta);
+    upstream.push(terminal);
+    const events = [];
+    for await (const event of stream) events.push(event);
+    assert.deepEqual(events, [delta, terminal], "worker disposal preserves upstream events unchanged");
+    assert.equal(await stream.result(), terminal.type === "done" ? terminal.message : terminal.error);
+  }
+  interrupted.upstream.push(delta);
+  interrupted.upstream.end();
+  const incomplete = await interrupted.stream.result();
+  assert.equal(incomplete.errorMessage, "provider_stream_interrupted");
+  assert.equal(incomplete.content, final.content, "a transport that closes early retains visible partial content");
+  assert.ok(usageErrors.includes("interrupted"));
+}
+
 async function testStore() {
   const root = await mkdtemp(join(tmpdir(), "echoink-usage-test-"));
   const file = join(root, "usage.json");
@@ -178,4 +233,5 @@ const toolContext = testEstimator();
 await testNativeAttachmentLedger();
 await testStreams(toolContext);
 await testStore();
+await testUnavailableAccounting();
 console.log("Usage accounting tests passed: local tokenizer, metadata exclusion, tool rounds, aborts, deduplication, persistence, daily totals and streaks.");

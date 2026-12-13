@@ -1,4 +1,5 @@
 import { CAUSE } from "../core/error-copy";
+import { parseModelJson } from "../core/model-json";
 import type { PersonalMemoryKind } from "../harness/memory/personal-memory-contracts";
 
 const CORRECTION_TIMEOUT_MS = 45_000;
@@ -66,13 +67,9 @@ export class PersonalMemoryCorrectionService {
 export function parsePersonalMemoryCorrectionPreview(
   raw: string
 ): Readonly<PersonalMemoryCorrectionPreview> {
-  const text = raw.trim();
-  if (!text || text.startsWith("```")) {
-    throw new Error("personal_memory_correction_output_invalid");
-  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = parseModelJson(raw);
   } catch {
     throw new Error("personal_memory_correction_output_invalid");
   }

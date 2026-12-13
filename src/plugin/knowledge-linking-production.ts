@@ -51,7 +51,7 @@ export function createProductionKnowledgeLinkingHost(plugin: CodexForObsidianPlu
     const agentId = await originAgent(origin, effect === "write");
     if (effect === "write" && plugin.settings.defaultPermission === "read-only") throw new Error("agent_capability_read_only:knowledge");
     if (agentId === null) return; // Current explicit local user confirmation, not an automatic fallback.
-    const context = createPiAgentCapabilityContext(plugin, agentId, await plugin.buildRuntimeEchoInkResourceCatalog(), { permission: plugin.settings.defaultPermission, mode: "agent", memoryMode: "no_memory" });
+    const context = createPiAgentCapabilityContext(plugin, agentId, [], { permission: plugin.settings.defaultPermission, mode: "agent", memoryMode: "no_memory" });
     requireAgentCapability(checkAgentCapability(context, "knowledge", effect));
     if (relativePath) requireAgentCapability(checkAgentTool(context, effect === "write" ? "note_update" : "note_read", { relativePath }));
   };

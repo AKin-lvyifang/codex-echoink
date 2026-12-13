@@ -1,4 +1,5 @@
 import { installMobileDomHost } from "./mobile-dom-test-host.mjs";
+import { runActivityPerf } from "./activity-perf.mjs";
 import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import { transform } from 'esbuild';
@@ -38,13 +39,14 @@ const { EchoInkHomeView } = await production('src/home/home-view.ts', {
   './native-journal': { readNativeJournalSettings: () => ({ available: true, folder: 'Daily', format: 'YYYY-MM-DD' }) },
   './photo-calendar': photoCalendar
 });
-const activityCore = await production('src/home/home-activity-core.ts');
+const activityCore = await production('src/home/home-activity-core.ts', { './home-note-visibility': visibility });
 const { HomeActivityService } = await production('src/home/home-activity-service.ts', { './home-activity-core': activityCore, '../platform/desktop-filesystem': { getDesktopFsPromises: () => ({}) } });
 const { ForegroundView } = await production('src/ui/foreground-view.ts');
 const filters = await production('src/english-diary/expression-search.ts');
 const { EnglishExpressionBrowser } = await production('src/english-diary/expression-view.ts', { './expression-search': filters });
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 try {
+  const activityScale = await runActivityPerf();
   let files = Array.from({ length: 1000 }, (_, i) => ({ path: `notes/${i}.md`, basename: `note-${i}`, stat: { mtime: i + 1 } }));
   let body = 'a'.repeat(32768), reads = 0;
   const app = { vault: { getMarkdownFiles: () => files, cachedRead: async () => { reads++; return body; } }, metadataCache: { getFileCache: () => ({}) } };
@@ -109,7 +111,8 @@ try {
   element.getClientRects = () => visible ? [{}] : [];
   const workspaceEvents = new Map();
   const changes = [];
-  const gate = new ForegroundView({ containerEl: element, app: { workspace: { on: (name, fn) => { workspaceEvents.set(name, fn); return {}; } } }, registerEvent() {}, register() {} }, value => changes.push(value));
+  const workspace = { on(name, fn) { workspaceEvents.set(name, fn); return { name }; }, offref(ref) { workspaceEvents.delete(ref.name); } };
+  const gate = new ForegroundView({ containerEl: element, app: { workspace }, register() {} }, value => changes.push(value));
   assert(gate.isActive());
   focused = false; dom.window.dispatchEvent(new dom.window.Event('blur'));
   focused = true; dom.window.dispatchEvent(new dom.window.Event('focus'));
@@ -124,7 +127,7 @@ try {
   workspaceEvents.get('layout-change')();
   focused = false; dom.window.dispatchEvent(new dom.window.Event('blur'));
   assert(gate.isActive(), 'popout follows its owning document');
-  gate.dispose(); second.window.close();
+  gate.dispose(); assert.equal(workspaceEvents.size, 0); second.window.close();
 
   let active = false, builds = 0;
   const home = Object.assign(Object.create(EchoInkHomeView.prototype), {
@@ -163,5 +166,5 @@ try {
   const refreshing = expression.refresh(); active = false; expression.setActive(false); resolveList([]); await refreshing;
   assert.equal(expression.allEntries.length, 1, 'hidden late result is discarded');
   assert.equal(expression.refreshPending, true);
-  console.log(JSON.stringify({ search: { files: 1000, retainedCharacters: retained, afterClose: 0 }, calendar: { events: 10000, snapshots, cells: 42 }, hiddenHomeBuilds: 0, resumeHomeBuilds: builds, expressionReadsPerRefresh: lists, result: 'PASS' }));
+  console.log(JSON.stringify({ search: { files: 1000, retainedCharacters: retained, afterClose: 0 }, calendar: { events: 10000, snapshots, cells: 42 }, activityScale, hiddenHomeBuilds: 0, resumeHomeBuilds: builds, expressionReadsPerRefresh: lists, result: 'PASS' }));
 } finally { dom.window.close(); }

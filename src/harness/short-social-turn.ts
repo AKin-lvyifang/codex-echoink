@@ -1,4 +1,4 @@
-import { countTextTokens } from "./usage/token-estimator";
+import { countPromptTokensAsync, countTextTokens } from "./usage/token-estimator";
 
 const normalize = (text: string) => text.trim().replace(/[\s，。！？,.!?~～]+/gu, "").toLowerCase();
 const greeting = "你好|您好|嗨|哈喽|在吗|在么|喂|hello|hi|hey";
@@ -33,5 +33,10 @@ export const SHORT_SOCIAL_OUTPUT_TOKENS = 64;
 export function shortSocialOutputLimit(prompt: string | undefined, material: readonly unknown[]): number | undefined {
   // Leave room for the gateway identity and provider message framing.
   const estimate = countTextTokens(prompt ?? "") + countTextTokens(JSON.stringify(material));
+  return estimate <= 335 ? SHORT_SOCIAL_OUTPUT_TOKENS : undefined;
+}
+
+export async function shortSocialOutputLimitAsync(prompt: string | undefined, material: readonly unknown[], signal?: AbortSignal): Promise<number | undefined> {
+  const estimate = await countPromptTokensAsync({ systemPrompt: prompt ?? "", userPrompt: JSON.stringify(material) }, signal);
   return estimate <= 335 ? SHORT_SOCIAL_OUTPUT_TOKENS : undefined;
 }

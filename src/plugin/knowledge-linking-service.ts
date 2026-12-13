@@ -47,6 +47,10 @@ export class KnowledgeLinkingService {
   ) {
     this.ready = this.restore();
   }
+  usesOrigin(id: string): boolean {
+    return (this.task?.originConversationId === id && running(this.task))
+      || this.automaticQueue.some(queued => queued.originConversationId === id);
+  }
   snapshot(): KnowledgeLinkingTask | null { return this.task ? structuredClone(this.task) : null; }
   async readTask(id: string): Promise<KnowledgeLinkingTask | null> { return this.task?.id === id ? this.snapshot() : this.automaticQueue.some(item => item.id === id) ? this.queuedTask(this.automaticQueue.find(item => item.id === id)!) : await this.store.loadTask?.(id) ?? null; }
   subscribe(listener: (task: KnowledgeLinkingTask | null) => void): () => void {

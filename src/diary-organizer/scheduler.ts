@@ -24,6 +24,8 @@ export class DiaryOrganizerScheduler {
   private schedule(delay: number): void {
     this.timer = window.setTimeout(() => {
       this.timer = null;
+      if (!this.started) return;
+      if (!this.engine.enabled) { this.schedule(this.options.intervalMs ?? 30 * 60 * 1000); return; }
       void this.engine.runOnce().catch(error => this.options.onError?.(error)).finally(() => {
         if (this.started) this.schedule(this.options.intervalMs ?? 30 * 60 * 1000);
       });

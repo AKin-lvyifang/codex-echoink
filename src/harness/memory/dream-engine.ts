@@ -8,7 +8,7 @@ import { lexicalTokens, normalizeMatchText } from "./search-index-core";
 import { memoryAssociationGraph } from "./memory-association";
 import { memoryLifecycle, type MemoryActivityState } from "./memory-relevance";
 import { prepareMemoryCatalog, memoryDirectoryAllows } from "./memory-catalog";
-import { countTextTokensAsync, countTextTokens } from "../usage/token-estimator";
+import { countPromptTokensAsync, countTextTokensAsync } from "../usage/token-estimator";
 import { normalizeDreamUserProfileItems, userProfileMemoryEligible } from "./dream-profile-core";
 /**
  * dream-engine.ts — one Dream invocation drains its initial work snapshot.
@@ -256,7 +256,7 @@ export class DreamEngine {
   }
 
   async dispose(): Promise<void> {
-    this.controller.abort();
+    this.controller.abort(new Error("dream_cancelled"));
     await this.activeRun?.catch(() => undefined);
   }
 
@@ -275,7 +275,7 @@ export class DreamEngine {
         await new DreamReconciler({ quotes: this.deps.originalQuotes,
           repository: { inspect: () => this.deps.repository.inspect(), applyDreamCorrections: input => this.deps.repository.applyDreamCorrections!(input) },
           state: this.deps.dreamStateStore, inbox: this.deps.experienceInboxStore, llm: this.deps.llm,
-          request: (llm, input) => this.callModel(llm, input), runId: this.runId, now: () => this.now(), signal: this.controller.signal,
+          request: (llm, input, promptTokens) => this.callModel(llm, input, promptTokens), runId: this.runId, now: () => this.now(), signal: this.controller.signal,
           secondaryRecords: () => this.deps.secondaryStore.loadAll(),
           tokenBudget: this.config.tokenBudget }).run();
         this.deps.dreamStateStore.invalidate();
@@ -290,7 +290,7 @@ export class DreamEngine {
       factsRetired: 0, decayed: 0, autoDisabled: 0, userUpdated: false, providerUnavailable: false, committed: false, error: null });
     try {
       if (reconciliationError) {
-        this.runSummary = { ...this.runSummary, stopReason: this.controller.signal.aborted ? "cancelled" : "failed" };
+        this.runSummary = { ...this.runSummary, stopReason: this.controller.signal.aborted || reconciliationError === "dream_cancelled" ? "cancelled" : "failed" };
         return this.finish({ ...result, error: reconciliationError });
       }
       const previous = await this.deps.dreamStateStore.read();
@@ -350,6 +350,10 @@ export class DreamEngine {
         ...(this.runSummary.stopReason === "cancelled" ? { error: "dream_cancelled" } : {}) });
       else result = this.finish({ ...result, failedMemoryIds: [] });
       return result;
+    } catch (error) {
+      if (!this.controller.signal.aborted && errorMessage(error) !== "token_worker_disposed") throw error;
+      this.runSummary = { ...this.runSummary, stopReason: "cancelled" };
+      return this.finish({ ...result, failedMemoryIds: [...new Set([...result.failedMemoryIds, ...memories])], error: "dream_cancelled" });
     } finally {
       this.runSummary = { ...this.runSummary, finishedAt: this.now(),
         stopReason: this.runSummary.stopReason === "running" ? "failed" : this.runSummary.stopReason };
@@ -363,12 +367,17 @@ export class DreamEngine {
       ...(runSummary.finishedAt ? { lastRunAt: runSummary.finishedAt } : {}) }));
   }
 
-  private async callModel(llm: DreamLlmPort, input: Parameters<DreamLlmPort["call"]>[0]): Promise<string> {
+  private async callModel(llm: DreamLlmPort, input: Parameters<DreamLlmPort["call"]>[0], counted?: number): Promise<string> {
+    const signal = this.controller.signal;
+    let promptTokens = counted;
     for (let retry = 0; ; retry++) {
-      if (this.controller.signal.aborted) throw new Error("dream_cancelled");
+      signal.throwIfAborted();
       if (this.runSummary!.modelCalls >= this.runCallLimit) throw new Error("dream_call_limit");
-      if (countTextTokens(input.systemPrompt) + countTextTokens(input.userPrompt) + input.maxTokens + 32 > (llm.inputTokenBudget ?? 128_000)) throw new Error("dream_request_budget");
+      promptTokens ??= await countPromptTokensAsync(input, signal);
+      if (promptTokens + input.maxTokens + 32 > (llm.inputTokenBudget ?? 128_000)) throw new Error("dream_request_budget");
+      signal.throwIfAborted();
       await input.onRequestAttempt?.(retry);
+      signal.throwIfAborted();
       this.runSummary = { ...this.runSummary!, modelCalls: this.runSummary!.modelCalls + 1 };
       try { return await llm.call({ ...input, runId: this.runId, stepId: input.stepId ?? "derive", requestId: `${input.requestId ?? this.runId + ":" + this.runSummary.modelCalls}:${retry}`, signal: this.controller.signal }); }
       catch (error) {
@@ -396,6 +405,8 @@ export class DreamEngine {
   }
 
   private async execute(startedAt: number, scope: { memories: Set<string>; experiences: Set<string> }, observed?: Awaited<ReturnType<DreamRepositoryPort["inspect"]>>): Promise<DreamRunResult> {
+    const signal = this.controller.signal;
+    signal.throwIfAborted();
     const {
       repository,
       profileStore,
@@ -531,7 +542,7 @@ export class DreamEngine {
     if (llm && !processable.length) {
       while (pendingExperiences.length > 1) {
         const prompt = buildDreamProfilePrompts(buildDreamProfileSources([], pendingExperiences, this.config.maxInputChars));
-        if (estimateTokens(prompt.systemPrompt) + estimateTokens(prompt.userPrompt) + 3_000 <= Math.min(this.config.tokenBudget, llm.inputTokenBudget ?? 128_000)) break;
+        if (await countPromptTokensAsync(prompt, signal) + 3_000 <= Math.min(this.config.tokenBudget, llm.inputTokenBudget ?? 128_000)) break;
         pendingExperiences = pendingExperiences.slice(0, -1);
       }
     }
@@ -547,18 +558,18 @@ export class DreamEngine {
           score: lexicalTokens(`${candidate.title} ${candidate.content}`).filter(term => queryTerms.has(term)).length,
           secondaryMatch: secondaryRecords.some(fact => fact.parentId === candidate.id && fact.status === "current" && fact.matchTerms.some(term => normalizeMatchText(queryText).includes(normalizeMatchText(term)))),
           related: [...(graph.get(candidate.id) ?? [])] })),
-        { tokenBudget: Math.max(0, (llm.inputTokenBudget ?? 128_000) - await countTextTokensAsync(basePrompt.systemPrompt + basePrompt.userPrompt) - 4_000) });
+        { signal, tokenBudget: Math.max(0, (llm.inputTokenBudget ?? 128_000) - await countTextTokensAsync(basePrompt.systemPrompt + basePrompt.userPrompt, signal) - 4_000) });
       const promptInput = { systemPrompt: basePrompt.systemPrompt,
         userPrompt: JSON.stringify({ ...(JSON.parse(basePrompt.userPrompt) as Record<string, unknown>), directory: JSON.parse(catalog.text) as unknown }) };
-      const estimated = estimateTokens(promptInput.systemPrompt) + estimateTokens(promptInput.userPrompt);
+      const estimated = await countPromptTokensAsync(promptInput, signal);
       const prospectiveIds = new Set([...processedSources.map(source => source.memoryId), record.id]);
       let profileInput = buildDreamProfilePrompts(buildDreamProfileSources(currentRecords.filter(candidate => prospectiveIds.has(candidate.id)), pendingExperiences, this.config.maxInputChars));
       let profileReserve = prospectiveIds.size || pendingExperiences.length
-        ? estimateTokens(profileInput.systemPrompt) + estimateTokens(profileInput.userPrompt) + 4_000 : 0;
+        ? await countPromptTokensAsync(profileInput, signal) + 4_000 : 0;
       while (pendingExperiences.length && tokensUsed + estimated + 4_000 + profileReserve > this.config.tokenBudget) {
         pendingExperiences = pendingExperiences.slice(0, -1);
         profileInput = buildDreamProfilePrompts(buildDreamProfileSources(currentRecords.filter(candidate => prospectiveIds.has(candidate.id)), pendingExperiences, this.config.maxInputChars));
-        profileReserve = estimateTokens(profileInput.systemPrompt) + estimateTokens(profileInput.userPrompt) + 4_000;
+        profileReserve = await countPromptTokensAsync(profileInput, signal) + 4_000;
       }
       if (tokensUsed + estimated + 4_000 + profileReserve > this.config.tokenBudget && processedMemoryIds.length > 0) {
         failedMemoryIds.push(record.id);
@@ -575,8 +586,8 @@ export class DreamEngine {
           systemPrompt: promptInput.systemPrompt,
           userPrompt: promptInput.userPrompt,
           maxTokens: 4_000
-        });
-        tokensUsed += estimateTokens(raw);
+        }, estimated);
+        tokensUsed += await countTextTokensAsync(raw, signal);
         receipt.elapsedMs = Math.max(0, this.now() - selectionStartedAt);
         const parsed = parseDreamOutput(raw, catalog.entries.map(entry => entry.id));
         if (!parsed) {
@@ -635,7 +646,8 @@ export class DreamEngine {
 
         processedSources.push({ memoryId: record.id, memoryRevision: resultingRevision });
         processedMemoryIds.push(record.id);
-      } catch {
+      } catch (error) {
+        if (signal.aborted || errorMessage(error) === "token_worker_disposed") throw error;
         this.hardFailure = true;
         receipt.reason = "model_failed"; receipt.elapsedMs = Math.max(0, this.now() - selectionStartedAt);
         failedMemoryIds.push(record.id);
@@ -661,12 +673,12 @@ export class DreamEngine {
       const profileInput = buildDreamProfilePrompts(buildDreamProfileSources(
         currentRecords.filter(record => processedSources.some(source => source.memoryId === record.id)), pendingExperiences, this.config.maxInputChars));
       const profileReserve = processedSources.length || pendingExperiences.length
-        ? estimateTokens(profileInput.systemPrompt) + estimateTokens(profileInput.userPrompt) + 4_000 : 0;
+        ? await countPromptTokensAsync(profileInput, signal) + 4_000 : 0;
       let offset = 0, batchIndex = 0;
       while (offset < associationOnlyRecords.length) {
         const batch = await prepareDreamAssociationBatch(associationOnlyRecords.slice(offset), directory, {
           rules: RELATED_MEMORY_SELECTION_RULES, tokenBudget: this.config.tokenBudget - tokensUsed - profileReserve,
-          inputTokenBudget: llm.inputTokenBudget ?? 128_000, maxInputChars: this.config.maxInputChars
+          inputTokenBudget: llm.inputTokenBudget ?? 128_000, maxInputChars: this.config.maxInputChars, signal
         });
         if (!batch) {
           for (const record of associationOnlyRecords.slice(offset)) {
@@ -686,8 +698,8 @@ export class DreamEngine {
           selectedIds: [] as readonly string[], elapsedMs: 0, reason: batch.catalog.prefiltered ? batch.catalog.reason : undefined }));
         associationSelections.push(...receipts);
         try {
-          const raw = await this.callModel(llm, { systemPrompt: batch.systemPrompt, userPrompt: batch.userPrompt, maxTokens: batch.maxTokens });
-          tokensUsed += estimateTokens(raw);
+          const raw = await this.callModel(llm, { systemPrompt: batch.systemPrompt, userPrompt: batch.userPrompt, maxTokens: batch.maxTokens }, batch.promptTokens);
+          tokensUsed += await countTextTokensAsync(raw, signal);
           const parsed = parseDreamAssociationBatch(raw, batch.records.map(record => record.id), batch.catalog.entries.map(entry => entry.id));
           for (let index = 0; index < batch.records.length; index++) {
             const record = batch.records[index], receipt = receipts[index], relatedIds = parsed.get(record.id);
@@ -700,7 +712,8 @@ export class DreamEngine {
             associationChecked.set(record.id, resultingRevision);
             processedMemoryIds.push(record.id);
           }
-        } catch {
+        } catch (error) {
+          if (signal.aborted || errorMessage(error) === "token_worker_disposed") throw error;
           this.hardFailure = true;
           for (const receipt of receipts) {
             receipt.reason = "model_failed"; receipt.elapsedMs = Math.max(0, this.now() - started);
@@ -727,7 +740,7 @@ export class DreamEngine {
         this.config.maxInputChars
       );
       const prompt = buildDreamProfilePrompts(profileSources);
-      const estimated = estimateTokens(prompt.systemPrompt) + estimateTokens(prompt.userPrompt);
+      const estimated = await countPromptTokensAsync(prompt, signal);
       if (tokensUsed + estimated > this.config.tokenBudget) {
         await this.recordAttemptOnly(dreamState, associationSelections);
         return this.finish({
@@ -750,7 +763,7 @@ export class DreamEngine {
           systemPrompt: prompt.systemPrompt,
           userPrompt: prompt.userPrompt,
           maxTokens: 3_000
-        });
+        }, estimated);
         const parsed = parseDreamProfileOutput(raw, profileSources);
         if (!parsed) throw new Error("dream_profile_output_invalid");
         const profileSourceById = new Map(profileSources.map((source) => [source.profileSourceId, source]));
@@ -774,6 +787,7 @@ export class DreamEngine {
           evaluatedExperienceFingerprints.add(experience.fingerprint);
         }
       } catch (error) {
+        if (signal.aborted || errorMessage(error) === "token_worker_disposed") throw error;
         await this.recordAttemptOnly(dreamState, associationSelections);
         return this.finish({
           startedAt,
@@ -793,6 +807,7 @@ export class DreamEngine {
     }
 
     // --- 6. Secondary reconcile per processed parent (no append) -------------
+    signal.throwIfAborted();
     let finalSecondary: SecondaryMemoryRecord[] = secondaryRecords.filter(
       (record) => !candidatesByParent.has(record.parentId)
     );
@@ -1451,10 +1466,6 @@ export function parseDreamOutput(raw: string, allowedIds: readonly string[] = []
   const profileItems = normalizeDreamUserProfileItems(root.userProfileItems);
 
   return Object.freeze({ facts, profileItems, relatedIds: root.relatedIds as string[] });
-}
-
-function estimateTokens(text: string): number {
-  return countTextTokens(text);
 }
 
 function sha256Text(text: string): string {

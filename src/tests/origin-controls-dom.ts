@@ -1,6 +1,8 @@
 import type { App } from "obsidian";
 import { createOriginButton, createOriginCheck, createOriginInput, createOriginRadioGroup, createOriginSelect, createOriginSlider, createOriginSwitch, disposeOriginControls, type OriginCheckElement, type OriginSelectElement } from "../settings/origin-controls";
-import { createOriginSelectHostFixture } from "./origin-obsidian-dom-shim";
+import { isImeKeyEvent } from "../ui/ime-composition";
+import { bindPressFeedback } from "../ui/press-feedback";
+import { createOriginSelectHostFixture, installOriginHostDom } from "./origin-obsidian-dom-shim";
 import type { ApiProviderConfig, CodexForObsidianSettings } from "../settings/settings";
 import { getApiProviderPreset, type ApiProviderId } from "../settings/provider-presets";
 import { renderProviderBrandIcon } from "../settings/provider-brand-icons";
@@ -15,6 +17,7 @@ const key = (element: HTMLElement, value: string, modifiers: KeyboardEventInit =
 const assert = (condition: unknown, message: string) => { if (!condition) throw new Error(message); };
 
 export async function runOriginControlsDom(Fixture: new () => AsyncFixture) {
+  installOriginHostDom(document);
   const results: string[] = [];
   const main = document.querySelector<HTMLElement>("#fixture")!;
   const report = document.querySelector<HTMLElement>("#report")!;
@@ -106,6 +109,7 @@ export async function runOriginControlsDom(Fixture: new () => AsyncFixture) {
     assert(input.isConnected && document.activeElement === input && input.value === "zhong", "composition detached input");
     input.value = "中文"; input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "中文" }));
   });
+  await run("native Origin primitives preserve form, press, IME and window cleanup", () => runNativeOriginPrimitivesDom(main));
   await run("production MCP async failure after page disposal", async () => {
     const page = document.createElement("div"); main.append(page);
     const toggle = createOriginSwitch(page); toggle.checked = true;
@@ -128,6 +132,35 @@ export async function runOriginControlsDom(Fixture: new () => AsyncFixture) {
       await assertSelectPointerCancellation(other, other.querySelector<HTMLElement>("main")!, false);
     } finally { iframe.remove(); }
   });
+  await run("retired select releases its callbacks while the live select still works", async () => {
+    const host = section("Independent select lifetimes");
+    const retiredHost = host.appendChild(document.createElement("div"));
+    const activeHost = host.appendChild(document.createElement("div"));
+    const choices = [{ value: "a", label: "Alpha" }, { value: "b", label: "Beta" }];
+    const retired = createOriginSelect(retiredHost, { attr: { "aria-label": "Retired" } }, choices).element;
+    const active = createOriginSelect(activeHost, { attr: { "aria-label": "Active" } }, choices).element;
+    let retiredCalls = 0, changes = 0;
+    retired.onchange = retired.onclick = () => { retiredCalls++; };
+    active.onchange = () => { changes++; };
+    try {
+      active.focus(); key(active, "Enter"); await frame();
+      const popup = document.getElementById(active.getAttribute("aria-controls")!)!;
+      assert(popup?.isConnected, "the active select did not open");
+      assert(Object.getOwnPropertyDescriptor(retired, "value")?.get && Object.getOwnPropertyDescriptor(retired, "disabled")?.get,
+        "the held button was missing the live Origin property adapters");
+      disposeOriginControls(retiredHost);
+      assert(!retired.isConnected && retired.onchange === null && retired.onclick === null, "the held retired button still owns callbacks");
+      assert(!Object.hasOwn(retired, "value") && !Object.hasOwn(retired, "disabled"), "retired button still retains its Origin getter closures");
+      retired.value = "native"; retired.disabled = true;
+      retired.dispatchEvent(new Event("change")); retired.dispatchEvent(new MouseEvent("click"));
+      assert(retired.value === "native" && retired.disabled && retiredCalls === 0, "retired node did not return to native button properties");
+      assert(active.isConnected && popup.isConnected && active.value === "a" && Object.hasOwn(active, "value") && Object.hasOwn(active, "disabled"),
+        "disposing a sibling closed or modified the live select");
+      key(document.activeElement as HTMLElement, "ArrowDown"); await frame();
+      key(document.activeElement as HTMLElement, "Enter"); await frame();
+      assert(changes === 1 && active.value === "b" && !popup.isConnected, "the active select cannot commit after sibling disposal");
+    } finally { disposeOriginControls(host); }
+  });
   await run("production current model: brand icons, text, typeahead, selection, disabled and empty", async () => {
     await assertCurrentModelIcons(Fixture, document, group);
   });
@@ -142,6 +175,7 @@ export async function runOriginControlsDom(Fixture: new () => AsyncFixture) {
     const iframe = document.createElement("iframe"); iframe.title = "Independent document"; main.append(iframe);
     await new Promise<void>((resolve) => { iframe.onload = () => resolve(); iframe.srcdoc = '<main class="echoink-settings-demo"></main>'; });
     const other = iframe.contentDocument!; const host = other.querySelector<HTMLElement>("main")!;
+    installOriginHostDom(other);
     const keyboardHost = createOriginSelectHostFixture(other.defaultView!);
     const toggle = createOriginSwitch(host); toggle.click();
     const select = createOriginSelect(host, { attr: { "aria-label": "Independent select" } }, [{ value: "a", label: "A" }, { value: "b", label: "B" }], "a", keyboardHost.app).element;
@@ -200,11 +234,71 @@ export async function runOriginControlsDom(Fixture: new () => AsyncFixture) {
   report.textContent = [...results, ...errors.map((error) => `ERROR ${error}`), "Boundary: native browser DOM, synthetic input; no Obsidian, OS IME, Provider or Vault."].join("\n");
 }
 
+export async function runNativeOriginPrimitivesDom(main: HTMLElement): Promise<void> {
+  const iframe = document.createElement("iframe");
+  main.append(iframe);
+  await new Promise<void>(resolve => { iframe.onload = () => resolve(); iframe.srcdoc = "<form></form>"; });
+  const other = iframe.contentDocument!;
+  installOriginHostDom(other);
+  const win = other.defaultView!;
+  const form = other.querySelector("form")!;
+  const releasePress = bindPressFeedback(form);
+  let disposals = 0, clicks = 0, submits = 0;
+  const onSubmit = (event: SubmitEvent) => { event.preventDefault(); submits++; };
+  form.addEventListener("submit", onSubmit);
+  try {
+    const button = createOriginButton(form, { text: "Save", attr: { "aria-label": "Save settings" } }, () => { disposals++; });
+    const field = createOriginInput(form, { type: "text", value: "原稿", cls: "fixture-field", attr: { type: "search", id: "search", "aria-invalid": "true" } });
+    const label = other.createElement("label"); label.htmlFor = field.id; label.textContent = "Search notes"; form.prepend(label);
+    assert(button.parentElement === form && field.parentElement === form && button.ownerDocument === other && field.ownerDocument === other,
+      "native primitives lost direct DOM children or the owning window");
+    assert(button.type === "button" && button.dataset.slot === "button" && button.getAttribute("aria-label") === "Save settings"
+      && button.classList.contains("echoink-origin-button"), "button slot, type, label or default style changed");
+    assert(field.type === "search" && field.dataset.slot === "input" && field.getAttribute("aria-invalid") === "true"
+      && field.classList.contains("fixture-field") && field.classList.contains("[&::-webkit-search-cancel-button]:appearance-none")
+      && field.labels?.[0] === label, "input type, Origin search style, validity or label changed");
+    button.onclick = () => { clicks++; };
+    button.click(); button.disabled = true; button.click(); button.disabled = false;
+    assert(clicks === 1 && submits === 0, "disabled state or default form behavior changed");
+    button.dispatchEvent(new win.PointerEvent("pointerdown", { pointerId: 1, button: 0, isPrimary: true, bubbles: true }));
+    assert(button.dataset.echoinkPressed === "true", "button stopped receiving delegated pointer press feedback");
+    button.dispatchEvent(new win.PointerEvent("pointerup", { pointerId: 1, button: 0, isPrimary: true, bubbles: true }));
+    assert(!button.hasAttribute("data-echoink-pressed"), "pointer release did not clear press feedback");
+    key(button, "Enter");
+    assert(button.dataset.echoinkPressed === "true", "button stopped receiving delegated keyboard press feedback");
+    button.dispatchEvent(new win.KeyboardEvent("keyup", { key: "Enter", bubbles: true }));
+    assert(!button.hasAttribute("data-echoink-pressed"), "key release did not clear press feedback");
+    field.focus(); field.setSelectionRange(0, 1);
+    const composing: boolean[] = [];
+    field.addEventListener("keydown", event => { composing.push(isImeKeyEvent(event)); });
+    field.dispatchEvent(new win.CompositionEvent("compositionstart", { bubbles: true }));
+    key(field, "Enter");
+    field.dispatchEvent(new win.CompositionEvent("compositionend", { bubbles: true, data: "中" }));
+    key(field, "Enter");
+    field.dispatchEvent(new win.KeyboardEvent("keyup", { key: "Enter", bubbles: true }));
+    key(field, "Enter");
+    assert(composing.join() === "true,true,false" && other.activeElement === field && field.value === "原稿" && field.selectionEnd === 1,
+      "composition confirmation, owning-window focus or live selection changed");
+    const mainControl = createOriginButton(main);
+    disposeOriginControls(mainControl);
+    assert(!mainControl.isConnected, "disposing a native button directly did not remove it");
+    assert(button.isConnected && field.isConnected && disposals === 0, "disposing the main window touched the independent window");
+    win.dispatchEvent(new win.Event("pagehide"));
+    win.dispatchEvent(new win.Event("beforeunload"));
+    assert(!button.isConnected && !field.isConnected && disposals === 1, "independent-window cleanup did not remove nodes and run once");
+  } finally {
+    form.removeEventListener("submit", onSubmit);
+    releasePress();
+    disposeOriginControls(form);
+    iframe.remove();
+  }
+}
+
 async function assertCurrentModelIcons(Fixture: new () => AsyncFixture, owner: Document, parent: HTMLElement) {
   const fixture = new Fixture();
   // Only the Obsidian DOM convenience method is shimmed; actual row adapter,
   // production dropdown callback, SVG renderer and Origin/Radix remain real.
-  owner.defaultView!.HTMLElement.prototype.setAttr = function (name, value) { this.setAttribute(name, String(value)); };
+  installOriginHostDom(owner);
   const host = owner.createElement("div"); parent.append(host);
   const keyboardHost = createOriginSelectHostFixture(owner.defaultView!);
   const provider = (id: ApiProviderId): ApiProviderConfig => ({
@@ -222,7 +316,7 @@ async function assertCurrentModelIcons(Fixture: new () => AsyncFixture, owner: D
   try {
     await frame();
     const expectedLabel = `深度求索 · ${deepseek.models[0].displayName}`;
-    assert(select.textContent?.trim() === expectedLabel && select.getAttribute("aria-label") === "EchoInk 当前模型", "selected text or accessible name changed");
+    assert(select.textContent?.trim() === expectedLabel && select.getAttribute("aria-label") === "EchoInk 默认模型", "selected text or accessible name changed");
     const selectedIcon = select.querySelector<SVGSVGElement>('svg[data-provider-brand="deepseek"]')!;
     assert(selectedIcon?.ownerDocument === owner && selectedIcon.getAttribute("aria-hidden") === "true", "selected brand missing, exposed or in the wrong document");
     const reference = owner.createElement("span");

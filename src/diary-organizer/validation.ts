@@ -1,11 +1,9 @@
-import { normalizedText } from "./identity";
+import { parseModelJson } from "../core/model-json";
+import { normalizeModelDate, validCalendarDate as validDiaryDate } from "../core/model-date";
+import { normalizedText, sameCandidate } from "./identity";
 import type { DiaryCandidate, DiaryFinanceCandidate, DiaryFinanceSnapshot, DiaryFinanceSnapshotEntry, DiaryTodoSnapshotEntry } from "./types";
 
-export function validDiaryDate(value: unknown): value is string {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const timestamp = Date.parse(`${value}T12:00:00Z`);
-  return Number.isFinite(timestamp) && new Date(timestamp).toISOString().slice(0, 10) === value;
-}
+export { validDiaryDate };
 
 export function localDate(timestamp: number): string {
   const date = new Date(timestamp);
@@ -88,17 +86,70 @@ export function todoDuplicateCandidates(candidate: DiaryCandidate, entries: Diar
 }
 
 export function parseDiaryJson(text: string): unknown {
-  const plain = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-  return JSON.parse(plain);
+  return parseModelJson(text);
 }
 
 export function parseDiaryCandidates(text: string): DiaryCandidate[] {
-  const parsed = parseDiaryJson(text);
-  if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as { candidates?: unknown }).candidates)) throw new Error("抽取结果缺少 candidates 数组");
-  const candidates = (parsed as { candidates: unknown[] }).candidates;
-  if (candidates.length > 100) throw new Error("单篇候选条目超过限制");
-  return candidates.map(candidate => {
-    if (!candidate || typeof candidate !== "object" || !["todo", "finance"].includes((candidate as DiaryCandidate).type)) throw new Error("整理结果无效。请重试；如问题持续，请更换模型。");
-    return candidate as DiaryCandidate;
-  });
+  return parseDiaryExtraction(text).candidates;
+}
+
+function candidateObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function normalizeDate(value: unknown): unknown {
+  return typeof value === "string" ? normalizeModelDate(value) ?? value : value;
+}
+
+function normalizeCandidate(value: unknown): DiaryCandidate | null {
+  const input = candidateObject(value);
+  if (!input || typeof input.type !== "string" || typeof input.quote !== "string" || !input.quote.trim()) return null;
+  const type = input.type.trim().toLowerCase();
+  if (type !== "todo" && type !== "finance") return null;
+  const candidate: Record<string, unknown> = { ...input, type };
+  for (const key of ["confidence", "ownership"]) {
+    const value = input[key];
+    if (typeof value === "string") candidate[key] = value.trim().toLowerCase();
+  }
+  if (type === "todo") {
+    if ("dueDate" in input) candidate.dueDate = normalizeDate(input.dueDate);
+  } else {
+    if (typeof input.amountCents === "string" && /^\d+$/u.test(input.amountCents.trim())) {
+      const amount = Number(input.amountCents);
+      if (Number.isSafeInteger(amount)) candidate.amountCents = amount;
+    }
+    if (typeof input.kind === "string") candidate.kind = input.kind.trim().toLowerCase();
+    if (typeof input.currency === "string") candidate.currency = input.currency.trim().toUpperCase();
+    if ("date" in input) candidate.date = normalizeDate(input.date);
+  }
+  return candidate as unknown as DiaryCandidate;
+}
+
+/** A partial response can add grounded items, but cannot establish that old items went away. */
+export function parseDiaryExtraction(text: string): { candidates: DiaryCandidate[]; incomplete: boolean } {
+  return validateDiaryExtraction(parseDiaryJson(text));
+}
+
+export function validateDiaryExtraction(response: unknown): { candidates: DiaryCandidate[]; incomplete: boolean } {
+  const parsed = candidateObject(response);
+  const raw = Array.isArray(parsed?.candidates) ? parsed.candidates
+    : candidateObject(parsed?.candidates) ? [parsed?.candidates]
+      : parsed && !("candidates" in parsed) && typeof parsed.type === "string" ? [parsed] : null;
+  if (!raw) throw new Error("抽取结果缺少 candidates 数组");
+  if (raw.length > 100) throw new Error("单篇候选条目超过限制");
+  const candidates: DiaryCandidate[] = [];
+  let incomplete = false;
+  for (const row of raw) {
+    if (row === null) continue; // An empty placeholder does not describe an omitted item.
+    const candidate = normalizeCandidate(row);
+    if (!candidate) { incomplete = true; continue; }
+    // An exact duplicate can be removed before judgment. Differing uncertainty
+    // still needs the existing same-event review, even when the facts agree.
+    if (candidates.some(earlier => sameCandidate(earlier, candidate) && earlier.confidence === candidate.confidence
+      && earlier.ownership === candidate.ownership && earlier.occurred === candidate.occurred
+      && JSON.stringify(earlier.concerns ?? []) === JSON.stringify(candidate.concerns ?? []))) continue;
+    candidates.push(candidate);
+  }
+  if (raw.length && !candidates.length) throw new Error("整理结果无效。请重试；如问题持续，请更换模型。");
+  return { candidates, incomplete };
 }

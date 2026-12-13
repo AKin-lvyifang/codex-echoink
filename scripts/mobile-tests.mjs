@@ -951,6 +951,23 @@ await test("shared activity extraction preserves desktop history, rename, delete
   assert.equal(JSON.stringify(after.snapshot()), JSON.stringify(before.snapshot())); assert.equal(afterBytes, beforeBytes); await before.dispose(); await after.dispose();
 });
 
+await test("mobile activity ignores attachment and unrelated file mutations", async () => {
+  const at = Date.now();
+  let writes = 0;
+  const activity = new HomeActivityCore({ read: async () => null, write: async () => { writes++; } }, () => at);
+  await activity.initialize();
+  activity.record("Wiki/note.md", "created");
+  await activity.flush();
+  for (let index = 0; index < 100; index++) {
+    activity.rename(`Images/${index}.png`, `Images/new-${index}.png`, true);
+    activity.delete(`Wiki/unrelated-${index}.md`, true);
+  }
+  assert.equal(activity.timer, null);
+  await activity.dispose();
+  assert.equal(writes, 1);
+  assert.equal(activity.snapshot().events.length, 1);
+});
+
 await test("formal DOM: sheet preserves draft node and focus, eight settings and local save", async () => {
   const host = createHost(); host.app.workspace.containerEl = dom.window.document.body;
   const store = new MobileStore(host.adapter, "plugin/mobile", "fixture-instance"); await store.load(); const config = settings(); let saved = "";

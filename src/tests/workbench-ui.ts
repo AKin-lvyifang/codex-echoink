@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
+import { taskPreviewIntersections } from "./visible-card-observer";
 import { WorkspaceLeaf, TFile } from "obsidian";
 import { defaultWorkbenchNavigation, isDefaultWorkbenchNavigation, normalizeWorkbenchNavigation } from "../settings/workbench-navigation-settings";
 import { renderWorkbenchNavigationSettings } from "../settings/workbench-navigation-section";
 import { EchoInkWorkbenchView, VIEW_TYPE_ECHOINK_WORKBENCH, groupWorkbenchTasks, workbenchInlineQuestion } from "../home/workbench-view";
 import { WorkbenchModulePanel } from "../home/workbench-module-panel";
+import { normalizeLifeSettings } from "../home/life/settings";
+import { calendarTime, lifeAge } from "../home/life/calendar";
+import { annualActivity, writingActivity } from "../home/life/activity";
+import { importantDaysFromToday } from "../home/life/important-days";
+import { mergeLifeSettings } from "../home/life/sync";
 import { openWorkbenchModule } from "../home/module-navigation";
 import { LifestyleService } from "../lifestyle/service";
 import type { OriginCheckElement } from "../settings/origin-controls";
@@ -32,10 +38,149 @@ import { emptyKnowledgeFolderBindings } from "../knowledge-base/folder-bindings"
 import type { OnboardingSetupPlan } from "../knowledge-base/onboarding-setup-plan";
 
 const tick = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+const nextFrame = () => new Promise<void>(resolve => window.requestAnimationFrame(() => resolve()));
 const entry = (id: string, state: TaskEntry["taskStatus"], at = Date.now()): TaskEntry => ({ conversationId: id, piSessionId: `session-${id}`, vaultId: "fixture", title: `任务 ${id}`, status: "active", defaultMemoryMode: "normal", createdAt: at, updatedAt: at, agentId: "sol", taskStatus: state, taskStartedAt: at, taskCompletedAt: at, taskInterruptedAt: at });
 const questionFor = (task: TaskEntry): EchoInkQuestionInteraction => ({ interactionId: "interaction", conversationId: task.conversationId, piSessionId: task.piSessionId, turnId: "run", createdAt: Date.now(), updatedAt: Date.now(), kind: "question", status: "pending", questions: [{ questionId: "question", prompt: "选哪一项？", selection: "single", allowSupplement: false, options: [{ optionId: "a", label: "选项 A" }, { optionId: "b", label: "其他" }] }] });
 
+async function assertWorkbenchRefreshCadence(
+  view: EchoInkWorkbenchView,
+  notify: () => void,
+  readCounts: () => number[],
+  gateDataRead: () => () => void
+): Promise<void> {
+  const owner: Window = window;
+  const setTimeout = owner.setTimeout, clearTimeout = owner.clearTimeout;
+  const performanceNow = Object.getOwnPropertyDescriptor(owner.performance, "now");
+  const timers = new Map<number, { at: number; run(): void }>();
+  let time = 0, sequence = 1_000_000;
+  // Keep previous real notices in the past when switching to the test clock.
+  const origin = Math.ceil(owner.performance.now());
+  Object.defineProperty(owner.performance, "now", { configurable: true, value: () => origin + time });
+  owner.setTimeout = (callback, delay = 0, ...args) => {
+    if (typeof callback !== "function") throw new Error("The workbench fixture only schedules functions.");
+    const id = ++sequence;
+    timers.set(id, { at: time + delay, run: () => callback(...args) });
+    return id;
+  };
+  owner.clearTimeout = id => {
+    if (id !== undefined && id > 1_000_000) timers.delete(id);
+    else clearTimeout.call(owner, id);
+  };
+  const advance = async (target: number) => {
+    for (;;) {
+      const next = [...timers].filter(([, timer]) => timer.at <= target).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next) break;
+      const [id, timer] = next;
+      timers.delete(id);
+      time = timer.at;
+      timer.run();
+      await tick();
+    }
+    time = target;
+  };
+  try {
+    const initial = readCounts();
+    const reads = (count: number, message: string) => assert.deepEqual(readCounts(), initial.map(value => value + count), message);
+    // A foreground sync burst lasting 1.2 seconds refreshes at the maximum wait
+    // and once more after the last event's quiet period.
+    for (let at = 0; at <= 1_200; at += 40) {
+      await advance(at);
+      notify();
+      reads(at < 1000 ? 0 : 1, "continuous changes don't refresh every 100ms");
+    }
+    await advance(1_299);
+    reads(1, "the final event keeps the complete quiet period");
+    await advance(1_300);
+    reads(2, "the last batch eventually refreshes");
+
+    const release = gateDataRead();
+    const flight = view.refresh();
+    try {
+      await advance(1_310); notify();
+      await advance(1_340); notify();
+      await advance(1_350);
+    } finally { release(); }
+    await flight;
+    await advance(1_439);
+    reads(3, "events during a refresh still wait for the final quiet period");
+    await advance(1_440);
+    reads(4, "an in-flight burst produces one delayed catch-up");
+
+    notify();
+    view.refreshHomeSurfaces();
+    notify();
+    await advance(1_440);
+    reads(5, "an explicit refresh runs immediately and ordinary events cannot delay it");
+
+    const releaseExplicit = gateDataRead();
+    const explicitFlight = view.refresh();
+    try {
+      notify();
+      view.refreshHomeSurfaces();
+      notify();
+    } finally { releaseExplicit(); }
+    await explicitFlight;
+    await advance(1_440);
+    reads(7, "explicit requests during a flight trigger one immediate catch-up");
+    // Sync overview and local writes also report through the plugin's home
+    // notifier. Its first notice is immediate, then the shared scheduler takes over.
+    await advance(2_000);
+    for (let at = 2_000; at <= 3_200; at += 40) {
+      await advance(at);
+      view.refreshIfSettingsChanged();
+      await advance(at);
+      reads(at < 3_040 ? 8 : 9, "repeated surface changes share the existing refresh deadline");
+    }
+    await advance(3_299);
+    reads(9, "a pending home update retains the quiet period");
+    await advance(3_300);
+    reads(10, "a burst of service notifications renders the final state");
+    console.log("Workbench refresh cadence: PASS (1.2s foreground sync, 2 ordinary or 3 leading-edge loads, immediate explicit refresh).");
+  } finally {
+    owner.setTimeout = setTimeout;
+    owner.clearTimeout = clearTimeout;
+    if (performanceNow) Object.defineProperty(owner.performance, "now", performanceNow);
+    else Reflect.deleteProperty(owner.performance, "now");
+  }
+}
+
 export async function runWorkbenchUiTests(): Promise<void> {
+  assert.equal(lifeAge("2000-02-29", 80, new Date(2025, 1, 28))?.years, 25);
+  assert.equal(lifeAge("2025-02-28", 80, new Date(2025, 7, 28))?.perception, null);
+  assert.ok(lifeAge("1920-02-28", 80, new Date(2025, 1, 28))!.remaining < 0);
+  assert.equal(calendarTime(new Date(2025, 11, 31, 23, 59)).yearLeft, 0);
+  assert.equal(calendarTime(new Date(2026, 0, 1, 0, 0)).todayProgress, 0);
+  const newDay = { id: "record", date: "2024-02-29", name: "周年", annually: true, updatedAt: 1 };
+  assert.equal(importantDaysFromToday([newDay], new Date(2025, 1, 28))[0].offset, 0);
+  assert.equal(importantDaysFromToday([newDay], new Date(2025, 2, 1))[0].next, "2026-02-28");
+  const local = normalizeLifeSettings({ days: [newDay], birthDate: "2000-02-29", profileUpdatedAt: { birthDate: 1 } });
+  const remote = normalizeLifeSettings({ days: [{ ...newDay, id: "other" }], retirementAge: null, profileUpdatedAt: { retirementAge: 2 } });
+  const merged = mergeLifeSettings(local, [remote]);
+  assert.equal(merged.birthDate, "2000-02-29");
+  assert.equal(merged.retirementAge, null);
+  assert.equal(merged.days.length, 2);
+  const deleted = normalizeLifeSettings({ days: [{ id: "record", updatedAt: 1, deleted: true }] });
+  assert.deepEqual(mergeLifeSettings(merged, [deleted, local]).days[1], { id: "record", updatedAt: 1, deleted: true });
+  const writes = Array.from({ length: 8 }, (_, i) => {
+    const stamp = new Date(2026, 11, 2 + i, i % 2 ? 1 : 23);
+    return { path: `day-${i}.md`, kind: "modified" as const, at: stamp.getTime(), date: localDate(stamp) };
+  });
+  const afterWrites = new Date(2026, 11, 10, 12);
+  assert.equal(writingActivity([], afterWrites).minutes, null);
+  const touches = writes.map(write => ({ ...write, hour: new Date(write.at).getHours() }));
+  assert.equal(writingActivity(touches, afterWrites).minutes, 25 * 60, "after midnight counts toward the previous writing night");
+  assert.equal(writingActivity(touches.slice(0, 6), afterWrites).ready, false);
+  assert.equal(writingActivity(touches, afterWrites).overnight, 4);
+  const lateWrites = touches.map((write, index) => ({ ...write, hour: 23, at: new Date(2026, 11, 2 + index, 23).getTime() }));
+  assert.equal(writingActivity(lateWrites, afterWrites).minutes, 23 * 60);
+  const annual = annualActivity({ days: [{ date: "2026-12-03", count: 1 }], state: "ready" }, { known: "2026-12-03", unknown: null },
+    { startedAt: writes[0].at, error: "", events: writes }, afterWrites);
+  assert.equal(annual.all.length, 8, "a journal, task completion and note event on the same day count once");
+  assert.equal(annual.all.find(day => day.date === "2026-12-03")?.count, 3, "the heatmap uses the combined activity count for that day");
+  assert.equal(annual.completed, 1);
+  assert.equal(annual.longest, 8);
+  assert.equal(annual.unknown, 1);
+  assert.equal(annual.partial, true);
   const now = new Date(2026, 9, 18, 9).getTime();
   const stopped = entry("stop", "interrupted", now), waiting = { ...entry("wait", "waiting", now), pendingResponse: { kind: "question" as const, runId: "run", questionId: "question" } };
   const frozen = [stopped, waiting, entry("run", "running", now), entry("done", "completed", now), entry("yesterday", "completed", now - 86_400_000), { ...entry("archive", "running", now), status: "archived" as const }, { ...entry("delete", "interrupted", now), status: "deleted" as const }, entry("knowledge-linking-internal", "running", now)].map(value => Object.freeze(value));
@@ -51,13 +196,17 @@ export async function runWorkbenchUiTests(): Promise<void> {
 
   const calls: unknown[][] = [], subscribers = new Set<ConversationRunSubscriber>(), dataSubscribers = new Set<() => void>();
   let tasks: readonly TaskEntry[] = [], failTasks = false, failData = false, hasFocus = true, todoFailure = false;
-  let taskReads = 0, dataReads = 0;
+  let taskReads = 0, dataReads = 0, rawTaskReads = 0;
+  let dataGate: Promise<void> | undefined;
+  let rawTaskEntries: readonly TaskEntry[] | undefined, sharedTaskEntries: readonly TaskEntry[] | undefined;
   const guideProvider = createApiProviderConfig("custom", "guide-provider");
   guideProvider.models = [createApiProviderModelConfig("custom", "guide-model")];
   let guideMode = "disabled";
   let memoryNotice: VaultMemoryNotice | null = null;
   let memoryError: string | null = null;
   let projectionsInFlight = 0, maxProjectionConcurrency = 0;
+  let interruptionsInFlight = 0, maxInterruptionConcurrency = 0;
+  const interruptedReads: string[] = [];
   let pro = true;
   const projectionReads = new Map<string, number>(), projectionText = new Map<string, string>(), failedProjections = new Set<string>();
   const projectedUsers = new Set<string>(), savedSettings: unknown[] = [];
@@ -76,19 +225,35 @@ export async function runWorkbenchUiTests(): Promise<void> {
   let dispatchGate: Promise<void> | undefined;
   let snapshot: WorkbenchSnapshot = { generatedAt: Date.now(), signals: [], todayTodos: [], modules: ["journal", "todos", "finance", "knowledge-base", "english-diary", "pdf-reading"], issues: [] };
   const port: WorkbenchDataPort = {
-    async load() { dataReads++; if (failData) throw new Error("本地事项读取失败"); return snapshot; },
+    async load(_now, taskEntries, onTodos) {
+      dataReads++;
+      onTodos?.(snapshot.todayTodos);
+      if (dataGate) await dataGate;
+      sharedTaskEntries = await taskEntries;
+      if (failData) throw new Error("本地事项读取失败");
+      return snapshot;
+    },
     subscribe(listener) { dataSubscribers.add(listener); return () => { dataSubscribers.delete(listener); }; },
     async recordTaskAccepted() {}, async recordTaskCompleted() {}, dispose() { throw new Error("view must not dispose plugin-owned service"); }
   };
   (globalThis as unknown as { __p5WorkbenchPort: WorkbenchDataPort }).__p5WorkbenchPort = port;
   const files = Array.from({ length: 8 }, (_, index) => Object.assign(new TFile(), { path: `wiki/note-${index}.md`, basename: `笔记 ${index}`, stat: { mtime: now + index, size: 30 } }));
+  const todoStore = {
+    subscribe() { return () => {}; },
+    async readOnlySnapshot() { return { records: [], warnings: [] }; },
+    async toggleDone(todo: ParsedTodoRecord, done: boolean) {
+      calls.push(["todo", todo.id, done]);
+      if (todoFailure) throw new Error("保存失败");
+      snapshot = { ...snapshot, todayTodos: [] };
+    }
+  };
   const host = {
     manifest: { version: "2.9.0" },
     releaseUpdate: new ReleaseUpdateController(async () => ({ releases: [{ tag: "2.9.1" }, { tag: "2.9.0", body: "更新内容" }] })),
     app: {
       vault: { getMarkdownFiles: () => files, cachedRead: async () => "正文检索测试", getAbstractFileByPath: (path: string) => files.find(file => file.path === path) },
       metadataCache: { getFileCache: () => ({ frontmatter: { aliases: ["别名"] }, tags: [{ tag: "#fixture" }] }) },
-      workspace: { containerEl: document.body, on() { return {}; }, getLeaf() { return { async openFile(file: TFile) { calls.push(["note", file.path]); } }; } }
+      workspace: { containerEl: document.body, on() { return {}; }, offref() {}, getLeaf() { return { async openFile(file: TFile) { calls.push(["note", file.path]); } }; } }
     },
     settings: { ...structuredClone(DEFAULT_SETTINGS), expertsEnabled: undefined as boolean | undefined, settingsLanguage: "zh-CN", workbenchOnboardingDismissed: false, knowledgeBase: structuredClone(DEFAULT_SETTINGS.knowledgeBase), lifestyle: { finance: { enabled: true } }, pdfReading: { enabled: true }, englishDiary: { ...DEFAULT_ENGLISH_DIARY_SETTINGS, enabled: false }, sessions: [] as { id: string; messages: ChatMessage[] }[], agentRegistry: { agents: [{ id: "sol", name: "总助", avatar: { kind: "default" } }, { id: "generalist", name: "通才", avatar: { kind: "default" } }], moduleOwners: Object.fromEntries(["journal", "todos", "finance", "knowledge-base", "english-diary", "pdf-reading", "review"].map(id => [id, "generalist"])) } },
     async saveSettings() { savedSettings.push(structuredClone(host.settings)); },
@@ -98,7 +263,13 @@ export async function runWorkbenchUiTests(): Promise<void> {
     getConversationRunService: () => ({ pendingInteractions: pending, runs: new Map(), subscribe(listener: ConversationRunSubscriber) { subscribers.add(listener); return () => { subscribers.delete(listener); }; } }),
     getKnowledgeActivitySource: () => activitySource,
     getKnowledgeSurfaceService: () => ({ getUpgradeSnapshot: async () => ({ status: "running", taskId: upgradeTaskId }), stopUpgrade: async () => { calls.push(["stop-upgrade", upgradeTaskId]); } }),
-    async listAgentTaskEntries() { taskReads++; if (failTasks) throw new Error("任务读取失败"); return tasks; },
+    async listPiConversations() { rawTaskReads++; return rawTaskEntries ?? tasks; },
+    async listAgentTaskEntries(_includeDeleted?: boolean, source?: Promise<readonly TaskEntry[]>) {
+      taskReads++;
+      if (source) assert.equal(await source, rawTaskEntries ?? tasks);
+      if (failTasks) throw new Error("任务读取失败");
+      return tasks;
+    },
     async getVaultMemoryNotice() { return memoryNotice; },
     async getVaultMemoryError() { return memoryError; },
     async resolveVaultMemory(action: string) { calls.push(["resolve-memory", action]); memoryNotice = null; memoryError = null; },
@@ -114,7 +285,15 @@ export async function runWorkbenchUiTests(): Promise<void> {
     },
     async setPiConversationTaskMetadata() { calls.push(["metadata-write"]); throw new Error("overview must not mark results read"); },
     async ensurePiRuntimeBundle() { calls.push(["provider"]); throw new Error("overview must not initialize Provider"); },
-    async readTaskInterruption(taskId: string) { return { taskId, reason: "user_stopped", at: now, stage: "真实步骤", uncertainOperations: [],
+    async readTaskInterruptionSummary(task: TaskEntry) {
+      return this.readTaskInterruption(task.conversationId);
+    },
+    async readTaskInterruption(taskId: string) {
+      interruptedReads.push(taskId);
+      maxInterruptionConcurrency = Math.max(maxInterruptionConcurrency, ++interruptionsInFlight);
+      await Promise.resolve();
+      interruptionsInFlight--;
+      return { taskId, reason: "user_stopped", at: now, stage: "真实步骤", uncertainOperations: [],
       ...(taskId.startsWith("guide-") ? { toolCallTextFailure: guideMode === "enabled" ? "model_tool_call_text_incompatible" as const : "model_tool_call_text_disabled" as const,
         ...(guideMode === "legacy" ? {} : { providerSettingsId: guideProvider.id, modelId: "guide-model" }) } : {}) }; },
     taskToolCallRecovery(_id: string, info: any) { return toolCallRecoveryGuidance(info, [guideProvider], "desktop"); },
@@ -143,7 +322,7 @@ export async function runWorkbenchUiTests(): Promise<void> {
     async openWorkbenchModuleSettings(id: string) { calls.push(["module-settings", id]); },
     lifestyle: { async open(kind: string) { calls.push(["lifestyle", kind]); } },
     englishDiary: { async openToday() { calls.push(["english"]); } },
-    getTodoStore: () => ({ async toggleDone(todo: ParsedTodoRecord, done: boolean) { calls.push(["todo", todo.id, done]); if (todoFailure) throw new Error("保存失败"); snapshot = { ...snapshot, todayTodos: [] }; } })
+    getTodoStore: () => todoStore
   };
   const plugin = host as unknown as CodexForObsidianPlugin;
   const content = document.body.createDiv();
@@ -179,11 +358,44 @@ export async function runWorkbenchUiTests(): Promise<void> {
   };
   try {
     assert.equal(view.getViewType(), VIEW_TYPE_ECHOINK_WORKBENCH);
+    let finishLoading!: () => void;
+    dataGate = new Promise<void>(resolve => { finishLoading = resolve; });
+    tasks = [entry("first-open", "running")];
     await view.onOpen();
+    const lifeModes = content.querySelectorAll<HTMLButtonElement>('[aria-label="工作台模式"] [role="radio"], [aria-label="Workbench mode"] [role="radio"]');
+    const lifeOverview = content.querySelector<HTMLElement>(".echoink-life-overview")!;
+    assert.equal(lifeModes.length, 2);
+    assert.equal(lifeOverview.hidden, true, "legacy settings open the Work overview");
+    lifeModes[1].click();
+    assert.equal(lifeOverview.hidden, false);
+    assert.equal(lifeModes[1].getAttribute("aria-checked"), "true");
+    assert.equal(view.getState().module, "overview", "Life is transient, not a restored module");
+    lifeModes[0].click();
+    assert.equal(lifeOverview.hidden, true);
+    assert.equal(normalizeLifeSettings({ defaultMode: "life", sections: { writing: false } }).sections.writing, false);
     assert.match(content.textContent ?? "", /正在读取任务/);
     assert.equal(content.querySelectorAll('[data-wb-group][data-state="loading"]').length, 6);
     assert.equal(content.querySelectorAll('[data-wb-group] .wb-count:not([hidden])').length, 0, "unread groups never claim zero");
+    const opening = view.refresh();
+    await tick(); await nextFrame(); await nextFrame();
+    const firstCard = content.querySelector<HTMLElement>('[data-task="first-open"]');
+    assert.ok(firstCard?.querySelector("button:not(:disabled)"), "tasks are usable before local reminders finish");
+    assert.equal(content.querySelector('[data-wb-group="signals"]')?.getAttribute("data-state"), "loading");
+    assert.equal(content.querySelector('[data-wb-group="todos"]'), null, "known empty to-dos leave no loading spacer");
+    assert.doesNotMatch(content.querySelector('[data-wb="status"]')?.textContent ?? "", /正在查看本地事项/);
+    dataGate = undefined; finishLoading();
+    await opening;
+    assert.equal(content.querySelector('[data-task="first-open"]'), firstCard, "the local result keeps the ready task card");
+    tasks = [];
     await tick();
+    const draft = { ...entry("draft-raw-only", undefined), businessKey: "workbench:knowledge-base:raw:original" };
+    rawTaskEntries = [...tasks, draft];
+    const rawBefore = rawTaskReads;
+    await view.refresh();
+    assert.equal(rawTaskReads - rawBefore, 1, "the view and data port read one raw task snapshot per refresh");
+    assert(sharedTaskEntries?.includes(draft), "the workbench facts retain the business key of a prefilled draft");
+    assert.equal(content.querySelector('[data-task="draft-raw-only"]'), null, "the view still uses only its own normalized task list");
+    rawTaskEntries = undefined;
     const reminder = content.querySelector<HTMLElement>('[data-wb="reminders"]')!;
     assert.equal(reminder.previousElementSibling, content.querySelector('[data-wb="status"]'), "reminders follow the notices that block work");
     const reminderRows = () => Array.from(reminder.querySelectorAll<HTMLElement>(".wb-setup-todo:not(.is-more)"));
@@ -377,6 +589,18 @@ export async function runWorkbenchUiTests(): Promise<void> {
     assert.ok(calls.some(call => call[0] === "knowledge")); assert.ok(calls.some(call => call[0] === "english"));
 
     pro = false; host.settings.englishDiary.enabled = true; await view.refresh();
+    const changeLife = (index: number) => content.querySelectorAll<HTMLButtonElement>('.wb-mode-switch [role="radio"]')[index].click();
+    const slice = (id: string) => content.querySelector<HTMLElement>(`[data-life-slice="${id}"]`)!;
+    changeLife(1);
+    assert.equal(slice("finance").dataset.lifeSliceState, "locked");
+    assert.equal(slice("english-diary").dataset.lifeSliceState, "locked");
+    pro = true; host.settings.englishDiary.enabled = false; await view.refresh(); await tick();
+    assert.equal(slice("english-diary").dataset.lifeSliceState, "disabled");
+    assert.equal(slice("finance").dataset.lifeSliceState, "unavailable", "a missing ledger must not look like zero spending");
+    pro = false; host.settings.englishDiary.enabled = true; await view.refresh();
+    assert.equal(slice("finance").dataset.lifeSliceState, "locked");
+    assert.equal(slice("finance").querySelector("strong"), null);
+    changeLife(0); await view.refresh();
     assert.equal(button("module-experts"), undefined, "free defaults to a hidden expert tab");
     assert.equal(content.querySelector('[data-module="memory"]'), null, "memory is available from Settings instead of workbench navigation");
     const navLandmark = content.querySelector('[data-wb="modules"]')!;
@@ -531,6 +755,23 @@ export async function runWorkbenchUiTests(): Promise<void> {
     assert.deepEqual(Array.from(content.querySelectorAll('[data-task="wait"] .wb-options button')).map(node => node.textContent), ["选项 A", "其他"]);
     content.querySelector<HTMLElement>('[data-task="wait"] .wb-question > div')!.click(); await tick();
     assert.deepEqual(calls.at(-1), ["detail", "wait"], "the question card still opens the complete question and supplement");
+    const modeSwitch = content.querySelector<HTMLElement>(".wb-mode-switch")!;
+    const overviewNav = content.querySelector(".wb-modules")!;
+    assert.equal(overviewNav.firstElementChild?.getAttribute("data-module"), "overview");
+    assert.equal(overviewNav.contains(modeSwitch), false);
+    const showLife = (mode: 0 | 1) => modeSwitch.querySelectorAll<HTMLButtonElement>('[role="radio"]')[mode].click();
+    showLife(1);
+    assert.match(content.querySelector('[data-life-task="wait"]')?.textContent ?? "", /选哪一项？/);
+    const lifeAnswer = content.querySelector<HTMLButtonElement>('[data-life-focus="wait:a"]')!;
+    lifeAnswer.click(); lifeAnswer.click(); await tick();
+    assert.equal(calls.filter(call => call[0] === "answer").length, answers + 3, "Life uses the same submission and busy guard");
+    assert.deepEqual(calls.at(-1), ["detail", "wait"]);
+    pending.delete(waiting.conversationId); await view.refresh();
+    assert.equal(content.querySelector('[data-life-focus="wait:a"]'), null);
+    assert.match(content.querySelector('[data-life-task="wait"] button')?.textContent ?? "", /查看详情/);
+    pending.set(waiting.conversationId, question); showLife(0); await view.refresh();
+    assert.equal(content.querySelector(".wb-mode-switch"), modeSwitch, "mode switches keep the original control");
+    assert.equal(content.querySelector(".wb-modules"), overviewNav, "mode switches keep the original navigation");
     await click("signal-signal-0");
     assert.deepEqual(calls.at(-1)?.slice(0, 3), ["list", GENERAL_ASSISTANT_ID, "处理事项 0"], "the general assistant gets a new conversation with the request prefilled");
     assert.equal(JSON.parse(calls.at(-1)![3] as string).businessKey, "signal-0", "the frozen source travels with the draft");
@@ -556,12 +797,12 @@ export async function runWorkbenchUiTests(): Promise<void> {
     assert.deepEqual(calls.at(-1), ["setup", "models"]);
     dispatchError = undefined;
     const claims = snapshot.signals.map((signal, index) => ({ id: `claimed-${index}`, messages: [] as ChatMessage[], taskStatus: "running", businessKey: signal.key }));
-    host.settings.sessions.push(claims[0]); view.refreshHomeSurfaces();
-    assert.equal(button("signal-signal-0"), undefined, "new live handoff removes the row before the next data load");
+    host.settings.sessions.push(claims[0]); view.refreshHomeSurfaces(); await nextFrame();
+    assert.equal(button("signal-signal-0"), undefined, "new live handoff removes the row by the next frame");
     assert.equal(content.querySelector('[data-wb-group="signals"] .wb-count')?.textContent, "6");
     claims[0].taskStatus = "waiting"; await view.refresh();
     assert.equal(button("signal-signal-0"), undefined, "waiting never restores the assign button");
-    host.settings.sessions.push(...claims.slice(1)); view.refreshHomeSurfaces();
+    host.settings.sessions.push(...claims.slice(1)); view.refreshHomeSurfaces(); await nextFrame();
     assert.equal(content.querySelector('[data-wb-group="signals"]'), null, "zero unassigned signals hides the whole section");
     for (const claim of claims) claim.taskStatus = "completed";
     await view.refresh();
@@ -576,9 +817,18 @@ export async function runWorkbenchUiTests(): Promise<void> {
     assert.deepEqual(unfinished(), ["stop"], "only the last seven days of unfinished work show");
     assert.equal(content.querySelector('[data-wb-group="interrupted"] .wb-count')?.textContent, "2", "the count still covers every unfinished task");
     assert.equal(button("unfinished-older").textContent?.trim(), "更早 1 项");
+    assert.equal(interruptedReads.includes("old-stop"), false, "do not load hidden interruption details");
     await click("unfinished-older"); assert.deepEqual(unfinished(), ["stop", "old-stop"]);
+    await tick();
+    assert.equal(interruptedReads.filter(id => id === "old-stop").length, 1, "expand reads the older detail once");
     assert.equal(button("unfinished-older").textContent?.trim(), "收起"); assert.equal(button("unfinished-older").getAttribute("aria-expanded"), "true");
     await click("unfinished-older"); assert.deepEqual(unfinished(), ["stop"]);
+    const folded = tasks;
+    tasks = Array.from({length: 40}, (_, i) => ({ ...stopped, taskInterruptedAt: Date.now() - (i < 10 ? 0 : 30 * 86_400_000), conversationId: "burst-" + i }));
+    await view.refresh();
+    assert.equal(interruptedReads.filter(id => id.startsWith("burst-")).length, 10);
+    assert.equal(maxInterruptionConcurrency, 3, "visible interrupted tasks read their details in small groups");
+    tasks = folded; await view.refresh();
     const remote = Array.from({ length: 5 }, (_, index) => ({ id: `remote-${index}`, deviceId: "phone", deviceName: "iPhone", title: `远端对话 ${index}`, updatedAt: Date.now() - index, continuedOn: [], preview: "预览" }));
     Object.assign(host, { syncOverview: { snapshot: () => ({ projects: [], docs: {}, conversations: remote }), subscribe: () => () => {} } });
     await view.refresh();
@@ -624,6 +874,14 @@ export async function runWorkbenchUiTests(): Promise<void> {
     todoFailure = true; await click("todo-today"); assert.equal(snapshot.todayTodos.length, 1);
     assert.ok(button("todo-today")); todoFailure = false; await click("todo-today"); await view.refresh();
     assert.equal(content.querySelector('[data-wb-group="todos"]')?.getAttribute("data-state"), undefined);
+    snapshot = { ...snapshot, todayTodos: [todo] }; await view.refresh(); showLife(1);
+    todoFailure = true;
+    const lifeTodo = () => content.querySelector<HTMLButtonElement>('[data-life-todo="today"] [role="checkbox"]')!;
+    lifeTodo().click(); await tick();
+    assert.equal(lifeTodo().getAttribute("aria-checked"), "false");
+    todoFailure = false; lifeTodo().click(); await tick(); await view.refresh();
+    assert.equal(content.querySelector('[data-life-todo="today"]'), null);
+    showLife(0);
 
     await click("search-trigger"); await new Promise(resolve => setTimeout(resolve, 120)); await tick();
     assert.equal(content.querySelectorAll('[role="option"]').length, 6);
@@ -639,13 +897,31 @@ export async function runWorkbenchUiTests(): Promise<void> {
 
     hasFocus = false; window.dispatchEvent(new Event("blur"));
     const reads = [taskReads, dataReads];
+    const background = view as unknown as { renderSignals(): void };
+    const renderSignals = background.renderSignals.bind(background);
+    let signalRenders = 0;
+    background.renderSignals = () => { signalRenders++; renderSignals(); };
+    for (let i = 0; i < 80; i++) view.refreshHomeSurfaces();
     for (const listener of subscribers) listener.refresh("run"); for (const listener of dataSubscribers) listener();
     await new Promise(resolve => setTimeout(resolve, 130));
     assert.deepEqual([taskReads, dataReads], reads, "background updates only set a pending flag");
+    assert.equal(signalRenders, 0, "background surface notifications never redraw suggestions");
+    const backgroundSignalRenders = signalRenders;
     assert.equal((view as unknown as { refreshTimer: number | null }).refreshTimer, null);
     assert.equal((view as unknown as { clockTimer: number | null }).clockTimer, null);
     hasFocus = true; window.dispatchEvent(new Event("focus")); await tick();
-    assert.ok(taskReads > reads[0] && dataReads > reads[1]);
+    assert.deepEqual([taskReads - reads[0], dataReads - reads[1]], [1, 1], "foreground restores once after the notifications");
+    background.renderSignals = renderSignals;
+
+    await view.refresh();
+    const notifyDataChange = () => { for (const listener of dataSubscribers) listener(); };
+    const gateDataRead = () => {
+      let release!: () => void;
+      dataGate = new Promise(resolve => { release = resolve; });
+      return () => { dataGate = undefined; release(); };
+    };
+    await assertWorkbenchRefreshCadence(view, notifyDataChange, () => [taskReads, dataReads], gateDataRead);
+
     tasks = Array.from({ length: 5 }, (_, index) => entry(`cold-${index}`, "completed"));
     projectionText.set("cold-0", ""); failedProjections.add("cold-1");
     await view.refresh();
@@ -658,6 +934,34 @@ export async function runWorkbenchUiTests(): Promise<void> {
     assert.equal(projectionReads.get("cold-1"), failedReads! + 1);
     assert.match(content.querySelector('[data-task="cold-1"] .wb-secondary')?.textContent ?? "", /真正结果/);
     assert.equal(calls.some(call => call[0] === "metadata-write" || call[0] === "provider"), false);
+    const observer = taskPreviewIntersections(document);
+    const cards = content.querySelector<HTMLElement>('[data-wb="groups"]')!;
+    Object.defineProperty(cards, "getClientRects", { configurable: true, value: () => [{ width: 720, height: 800 }] });
+    try {
+      tasks = Array.from({ length: 20 }, (_, i) => entry("visible-" + i, "completed"));
+      await view.refresh();
+      const reads = () => tasks.map(t => projectionReads.get(t.conversationId) ?? 0);
+      assert.ok(reads().every(n => n === 0), "hidden results do not force a full conversation load");
+      observer.reveal("visible-1", "visible-5");
+      await tick();
+      assert.deepEqual(reads().filter(Boolean), [1, 1]);
+      assert.match(cards.querySelector('[data-task="visible-1"] .wb-secondary')?.textContent ?? "", /真正结果/u);
+      cards.querySelector<HTMLButtonElement>('[data-task="visible-8"] button')!.focus();
+      await tick();
+      assert.equal(reads()[8], 1, "keyboard focus takes priority over the next visibility update");
+      const previous = observer.defer("visible-9");
+      await view.refresh();
+      previous(); await tick();
+      assert.equal(reads()[9], 0, "a callback from the old view cannot enqueue reads");
+      observer.reveal("visible-9", "visible-1");
+      await tick();
+      assert.equal(reads()[9], 1);
+      assert.equal(reads()[1], 1, "a visible result stays warm across refresh");
+      assert.equal(reads().reduce((a, b) => a + b, 0), 4);
+    } finally {
+      observer.dispose();
+      Reflect.deleteProperty(cards, "getClientRects");
+    }
     const maintenanceTask = entry("maintenance", "running"); tasks = [maintenanceTask];
     const activity: MaintenanceActivity = { kind: "maintenance", id: "maintenance-record", originConversationId: maintenanceTask.conversationId,
       status: "running", stage: "write", sourceCount: 20, sourcePaths: ["Raw/合成资料.md"], batch: { index: 1, total: 1 },
@@ -732,31 +1036,31 @@ export async function runWorkbenchUiTests(): Promise<void> {
     snapshot = { ...snapshot, issues: [] }; await view.refresh();
     // Hiding one module leaves the overview plus the same six widths this layout case has always measured.
     host.settings.workbenchNavigation = { ...structuredClone(DEFAULT_SETTINGS.workbenchNavigation), hidden: ["journal"] }; view.refreshNavigation();
-    const header = content.querySelector<HTMLElement>(".wb-header")!, nav = content.querySelector<HTMLElement>(".wb-modules")!;
-    const navStyles = document.createElement("style"); navStyles.textContent = ".wb-header { column-gap: 16px } .wb-modules { column-gap: 4px }"; document.head.append(navStyles);
-    cleanups.push(() => navStyles.remove());
+    const nav = content.querySelector<HTMLElement>(".wb-modules")!;
+    assert.equal(content.querySelector(".wb-mode-switch"), modeSwitch, "reordering modules keeps the mode control");
     const navButtons = Array.from(nav.querySelectorAll<HTMLButtonElement>("[data-module]")), more = content.querySelector<HTMLElement>('[data-wb="module-more"]')!;
-    [80, 80, 140, 105, 160, 160, 60].forEach((width, index) => { navButtons[index].getBoundingClientRect = () => ({ width } as DOMRect); });
-    more.getBoundingClientRect = () => ({ width: 74 } as DOMRect);
-    let withoutWeather = 1020;
-    nav.getBoundingClientRect = () => ({ width: Math.max(1, withoutWeather
-      - (header.classList.contains("is-weather-condensed") ? 0 : content.querySelector(".wb-sky.is-feedback") ? 350 : 170)
-      + 2 * (16 - Number.parseFloat(header.style.columnGap || "16"))) } as DOMRect);
-    const layout = view as unknown as { fitNavigation(): void; weatherStage: { say(text: string): void; clearFeedback(): void } };
-    layout.weatherStage.clearFeedback(); layout.fitNavigation();
-    assert.equal(more.hidden, true); assert.equal(header.classList.contains("is-weather-condensed"), false, "weather stays when every module fits");
+    let geometryReads = 0;
+    [80, 80, 140, 105, 160, 160, 60].forEach((width, index) => { navButtons[index].getBoundingClientRect = () => { geometryReads++; return { width } as DOMRect; }; });
+    more.getBoundingClientRect = () => { geometryReads++; return { width: 74 } as DOMRect; };
+    let navWidth = 810;
+    nav.getBoundingClientRect = () => { geometryReads++; return { width: navWidth } as DOMRect; };
+    const layout = view as unknown as { navigationDirty: boolean; fitNavigation(): void; weatherStage: { say(text: string): void; clearFeedback(): void } };
+    layout.weatherStage.clearFeedback(); layout.navigationDirty = true; layout.fitNavigation();
+    assert.equal(more.hidden, true, "module widths exclude the separate toolbar");
     layout.weatherStage.say("签到成功 · 第 2 天"); layout.fitNavigation();
-    assert.equal(header.classList.contains("is-weather-condensed"), true, "check-in feedback yields weather space before modules");
     assert.match(content.querySelector(".wb-checkin-message")?.textContent ?? "", /签到成功/);
-    assert.equal(navButtons.filter(button => !button.hidden).length, 7);
-    layout.weatherStage.clearFeedback(); layout.fitNavigation();
-    assert.equal(header.classList.contains("is-weather-condensed"), false, "weather returns after the temporary message clears");
-    withoutWeather = 900; layout.fitNavigation();
-    assert.equal(more.hidden, true, "hide weather before overflowing modules");
-    withoutWeather = 140; layout.fitNavigation();
-    assert.equal(navButtons[0].hidden, false, "narrow layout reclaims column gaps before losing the first module");
+    assert.equal(navButtons.filter(button => !button.hidden).length, 7, "weather feedback leaves the navigation width intact");
+    layout.weatherStage.clearFeedback();
+    navWidth = 158; geometryReads = 0; layout.navigationDirty = true; layout.fitNavigation();
+    assert.equal(navButtons[0].hidden, false, "the overview stays first in narrow panes");
     assert.equal(more.hidden, false); assert.equal(navButtons.filter(button => !button.hidden).length, 1);
-    assert.ok(Number.parseFloat(header.style.columnGap) < 16);
+    const resizedReads = geometryReads;
+    assert.equal(resizedReads, 9, "one read per button and one container read");
+    for (let frame = 0; frame < 20; frame++) layout.fitNavigation();
+    assert.equal(geometryReads - resizedReads, 0, "stable navigation has no repeated geometry reads");
+    console.log(JSON.stringify({ navigationGeometry: { narrowChange: resizedReads, twentyStableFrames: geometryReads - resizedReads }, backgroundSignalRenders }));
+    navWidth = 810; layout.navigationDirty = true; layout.fitNavigation();
+    assert.equal(more.hidden, true, "all modules return when the pane grows");
     console.log("Workbench UI passed: task groups, cold-shell result projections and revision cache, no duplicate summaries after redraw, bounded read concurrency and retry, local date, real routes, valid question binding, prefill, collapse and focus, stale errors, to-do success/failure, search keyboard, foreground lifecycle.");
   } finally {
     const beforeClose = calls.length;

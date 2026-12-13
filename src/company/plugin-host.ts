@@ -3,11 +3,13 @@ import { getModuleOwner } from "../agents/registry";
 import { MarkdownView, Notice } from "obsidian";
 import type CodexForObsidianPlugin from "../main";
 import { getDesktopOs, getDesktopPath } from "../platform/desktop-paths";
+import { subscribeVaultFileChanges } from "../platform/vault-events";
 import { resolveDesktopSyncDeviceId } from "../sync/device-id";
 import { SyncDeviceStore } from "../sync/device-store";
 import { CompanySyncMirror } from "../sync/company-mirror";
 import { SyncOverviewService } from "../sync/overview-service";
 import { SyncRequestService } from "../sync/requests";
+import { SYNC_ROOT } from "../sync/types";
 import { SyncConversationExporter } from "../sync/conversation-sync";
 import { friendlyDeviceName, neutralFromChatMessages, type SyncConversationSource } from "../sync/conversations";
 import { createCloudSyncController } from "../sync/cloud/host";
@@ -27,6 +29,8 @@ import { CompanyStore } from "./store";
 import { companyRouterPermission, ensureCompanyProjectFolder } from "./folder-bridge";
 import { notifyCompanyDecision, observeCompanyInteractions } from "./interaction-bridge";
 import { createCompanyApprovalCoordinator } from "./approval-coordinator";
+import { LifeDeviceMirror } from "../home/life/sync";
+import { saveLifeSettings } from "../home/life/settings-section";
 
 const path = getDesktopPath();
 
@@ -144,6 +148,10 @@ async function startCompanySync(plugin: CodexForObsidianPlugin, service: Company
   try { deviceName = friendlyDeviceName(getDesktopOs().hostname()) || deviceName; } catch { /* keep the generic name */ }
   startCloudSync(plugin, deviceId, deviceName);
   if (plugin.settings.syncMirrorEnabled === false) return;
+  const lifeMirror = new LifeDeviceMirror(fs, deviceId, () => plugin.settings.workbenchLife,
+    update => saveLifeSettings(plugin, update, "mirror"), () => console.warn("EchoInk Life mirror could not refresh."));
+  plugin.lifeDeviceMirror = lifeMirror;
+  lifeMirror.schedule();
   const overview = new SyncOverviewService({ fs, deviceId, onError: error => console.error("EchoInk sync overview could not read", error) });
   plugin.syncOverview = overview;
   overview.subscribe(() => plugin.notifyHomeSurfacesChanged());
@@ -152,11 +160,17 @@ async function startCompanySync(plugin: CodexForObsidianPlugin, service: Company
   const requests = new SyncRequestService({ fs, device, service, deviceName: id => overview.deviceName(id), changed: () => plugin.notifyHomeSurfacesChanged(),
     onError: error => console.error("EchoInk sync requests could not process", error) });
   plugin.syncRequests = requests;
-  const note = (file: { path: string }) => { overview.noteVaultChange(file.path); requests.noteVaultChange(file.path); };
-  plugin.registerEvent(plugin.app.vault.on("create", note));
-  plugin.registerEvent(plugin.app.vault.on("modify", note));
-  plugin.registerEvent(plugin.app.vault.on("delete", note));
-  plugin.registerEvent(plugin.app.vault.on("rename", note));
+  plugin.register(subscribeVaultFileChanges(plugin.app.vault, event => {
+    const { path } = event;
+    if (event.kind === "rename" && event.oldPath.startsWith(SYNC_ROOT)) lifeMirror.note(event.oldPath);
+    if (path === SYNC_ROOT) { lifeMirror.note(path); return; }
+    if (!path.startsWith(SYNC_ROOT + "/")) return;
+    overview.noteVaultChange(path);
+    requests.noteVaultChange(path);
+    lifeMirror.note(path);
+  }));
+  plugin.registerDomEvent(window, "focus", () => lifeMirror.schedule());
+  plugin.register(() => { lifeMirror.dispose(); if (plugin.lifeDeviceMirror === lifeMirror) plugin.lifeDeviceMirror = null; });
   plugin.register(() => { overview.stop(); requests.stop(); if (plugin.syncOverview === overview) plugin.syncOverview = null; if (plugin.syncRequests === requests) plugin.syncRequests = null; });
   const mirror = new CompanySyncMirror({ device, store: { snapshot: () => service.doc, subscribe: listener => service.subscribe(listener) },
     onError: error => console.error("EchoInk company sync mirror could not write", error) });
@@ -181,14 +195,13 @@ const EARLY_SAVE_MS = 500;
 function startCloudSync(plugin: CodexForObsidianPlugin, deviceId: string, deviceName: string): void {
   // EchoInk cloud sync rides on the same device id and folder; it only runs once the user turned it on with their password.
   const cloud = createCloudSyncController({ app: plugin.app, pluginDir: plugin.manifest.dir ?? `${plugin.app.vault.configDir}/plugins/${plugin.manifest.id}`, deviceId, deviceKind: "desktop", defaultDeviceName: deviceName,
-    account: () => plugin.accountService, settings: () => plugin.settings.cloudSync, saveSettings: () => plugin.saveSettings(true), onLocalWrite: () => plugin.notifyHomeSurfacesChanged() });
+    account: () => plugin.accountService, settings: () => plugin.settings.cloudSync, saveSettings: () => plugin.saveSettings(true), onLocalWrite: path => { plugin.lifeDeviceMirror?.note(path); plugin.notifyHomeSurfacesChanged(); } });
   plugin.cloudSync = cloud;
   // The workbench can mount before company/cloud initialization finishes.
   plugin.notifyHomeSurfacesChanged();
-  plugin.registerEvent(plugin.app.vault.on("create", file => cloud.noteVaultChange(file.path, "create")));
-  plugin.registerEvent(plugin.app.vault.on("modify", file => cloud.noteVaultChange(file.path, "modify")));
-  plugin.registerEvent(plugin.app.vault.on("delete", file => cloud.noteVaultChange(file.path, "delete")));
-  plugin.registerEvent(plugin.app.vault.on("rename", (file, oldPath) => cloud.noteVaultChange(file.path, "rename", oldPath)));
+  plugin.register(subscribeVaultFileChanges(plugin.app.vault, event => {
+    cloud.noteVaultChange(event.path, event.kind, event.kind === "rename" ? event.oldPath : undefined, event.isFile);
+  }));
   if (plugin.accountService) plugin.register(plugin.accountService.subscribe(() => { void cloud.accountChanged(); }));
   plugin.registerDomEvent(window, "online", () => cloud.wake());
   plugin.registerDomEvent(window, "focus", () => cloud.wake());

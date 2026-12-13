@@ -2,7 +2,7 @@ import { installObsidianDom } from "./obsidian-dom";
 import { runCssParentStateTests } from "./css-parent-states";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
-import { EchoInkAppearance, effectiveEchoInkColorTheme, renderCompanionThemeRecommendation, type EchoInkColorTheme } from "../ui/appearance-theme";
+import { EchoInkAppearance, effectiveEchoInkColorTheme, observeCompanionTheme, renderCompanionThemeRecommendation, type EchoInkColorTheme } from "../ui/appearance-theme";
 import { renderAppearancePicker } from "../settings/appearance-picker";
 import type { CapabilityAccess } from "../membership/types";
 
@@ -31,7 +31,10 @@ const host = { settings: { colorTheme: "manifesto" as EchoInkColorTheme }, accou
   async saveSettings() { saves++; if (fail) throw new Error("Injected save failure"); },
   async openEchoInkAccountSettings(target: "benefits") { assert.equal(target,"benefits"); upgrades++; }
 };
-const app = { workspace: { containerEl: doc.body, iterateAllLeaves(callback: (leaf: unknown) => void) { callback({view:{containerEl:second.window.document.body}}); } } };
+const app = { workspace: { containerEl: doc.body, iterateAllLeaves(callback: (leaf: unknown) => unknown) {
+  if (callback({ view: { containerEl: doc.body } })) return;
+  callback({ view: { containerEl: second.window.document.body } });
+} } };
 const appearance = new EchoInkAppearance(app as never, () => host.settings.colorTheme, () => host.accountService);
 const settle = () => new Promise(resolve => setTimeout(resolve,0));
 appearance.refresh(); renderAppearancePicker(doc.querySelector("main")!,host,true);
@@ -76,6 +79,17 @@ assert.ok(doc.querySelector(".echoink-theme-required")?.textContent?.includes("å
 const themeStyle = doc.head.createEl("style"); themeStyle.textContent = ":root { --echoink-companion-theme: 1; }";
 await settle(); await settle();
 assert.equal(doc.body.dataset.echoinkTheme, "manifesto"); assert.equal(input("minimal").disabled, false);
+let checks = 0;
+const originalStyle = first.window.getComputedStyle;
+first.window.getComputedStyle = function (...args) { checks++; return originalStyle.apply(this, args); };
+const observer = observeCompanionTheme(doc, () => undefined);
+assert.equal(checks, 0, "another theme subscriber reuses this document's snapshot");
+const unrelatedEditor = doc.createElement("div"); doc.body.append(unrelatedEditor);
+for (let i = 0; i < 12; i++) { unrelatedEditor.classList.toggle("streaming"); assert.equal(observer.current().active, true); }
+await settle(); await settle();
+assert.equal(checks, 0, "content and snapshot reads cannot force a companion style read");
+observer.release();
+first.window.getComputedStyle = originalStyle;
 themeStyle.remove(); await settle(); await settle();
 assert.equal(doc.body.dataset.echoinkTheme, "host");
 doc.documentElement.style.setProperty("--echoink-companion-theme", "1"); pro = false; appearance.refresh();

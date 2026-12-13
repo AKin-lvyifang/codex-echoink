@@ -26,6 +26,10 @@ export async function runGalleryMarkupTests(): Promise<void> {
     assert.equal(native.dataset.eiGalleryState, 'ready'); assert.equal(native.dataset.eiGalleryLayout, 'pair');
     hydrated.remove(); await settle(); assert.equal(native.dataset.eiGalleryError, '组里还没有图片');
     stopNative(); assert.ok(!native.hasAttribute('data-ei-gallery-state'));
+    const disabled = observeGalleryMarkup(root, () => false);
+    native.append(hydrated); await settle();
+    assert.ok(!native.hasAttribute("data-ei-gallery-state"), "a disabled gallery does not observe hydration");
+    disabled();
     for (const options of [
       { count: 1, buffers: true },
       { count: 2, buffers: true, format: 'inline' as const },
@@ -88,6 +92,21 @@ export async function runGalleryMarkupTests(): Promise<void> {
     root.querySelector('.callout')!.setAttribute('data-callout-metadata', '300|row'); await settle();
     assert.equal(root.querySelector<HTMLElement>('.callout')!.style.getPropertyValue('--ei-gallery-height'), '300px');
     assert.equal(root.querySelector<HTMLElement>('.callout')!.dataset.eiGalleryLayout, 'row');
+    const firstGroup = root.querySelector<HTMLElement>('.callout')!;
+    const another = doc.createElement("div"); another.innerHTML = galleryNativeMarkup({ count: 1 });
+    root.append(another); await settle();
+    const unaffected = another.querySelector<HTMLElement>('.callout')!;
+    let visited = 0;
+    const read = unaffected.querySelector.bind(unaffected);
+    unaffected.querySelector = ((selector: string) => { visited++; return read(selector); }) as typeof unaffected.querySelector;
+    firstGroup.setAttribute("data-callout-metadata", "450|row"); await settle();
+    assert.equal(visited, 0, "one gallery's hydration does not revalidate its sibling");
+    firstGroup.setAttribute("data-callout", "note"); await settle();
+    assert.ok(!firstGroup.hasAttribute("data-ei-gallery-checked"));
+    firstGroup.setAttribute("data-callout", "gallery"); await settle();
+    assert.equal(firstGroup.dataset.eiGalleryState, "ready");
+    another.remove(); await settle();
+    assert.ok(!unaffected.hasAttribute("data-ei-gallery-checked"));
     const stray = doc.createTextNode('stray text'); root.querySelector('.callout-content')!.append(stray); await settle();
     assert.equal(root.querySelector<HTMLElement>('.callout')!.dataset.eiGalleryState, 'invalid');
     stray.remove(); await settle(); assert.equal(root.querySelector<HTMLElement>('.callout')!.dataset.eiGalleryState, 'ready');

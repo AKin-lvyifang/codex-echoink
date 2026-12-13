@@ -238,9 +238,20 @@ await check("opening inline task skips the raw Pi projection while ordinary task
   const f = fixture(), view = Object.create(CodexView.prototype) as any;
   let projections = 0, error = "", catalogStatus = "active", exits = 0;
   const navigation = { page: { kind: "list", agentId: "sol" } as any, token: 0, navigate(page: any) { this.page = page; return ++this.token; } };
-  Object.assign(view, { plugin: { inlineAgent: f.host, settings: {}, getConversationRunService: () => ({ scheduleSave() {} }), async readPiConversationSupportState() { return { catalog: { status: catalogStatus, agentId: "sol" } }; }, async readPiConversationProjection() { projections++; throw new Error("ordinary projection route"); } },
+  const second = Object.assign(Object.create(CodexView.prototype), {
+    taskUiMounted: true, taskNav: { page: { kind: "detail", taskId: "other-window" } }
+  });
+  const sessions = ["t1", "inactive", "running", "submitting", "queued", "other-window", "legacy"].map(id => ({
+    id, messages: [{ role: "assistant", text: id }], bodyAuthority: id === "legacy" ? undefined : "pi_session_only"
+  }));
+  const service = { runs: new Map([["running", { running: true }]]), usesConversationBody: (id: string) => id === "queued", scheduleSave() {} };
+  Object.assign(view, { taskSubmitting: new Set(["submitting"]), plugin: {
+    app: { workspace: { getLeavesOfType: () => [{ view }, { view: second }] } },
+    inlineAgent: f.host, settings: { sessions }, getConversationRunService: () => service, async readPiConversationSupportState() { return { catalog: { status: catalogStatus, agentId: "sol" } }; }, async readPiConversationProjection() { projections++; throw new Error("ordinary projection route"); } },
     taskUiMounted: true, viewLifecycleAbortController: new AbortController(), taskNav: navigation, taskDetailEl: document.createElement("div"), saveTaskComposerDraft() {}, rememberTaskListPosition() {}, restoreTaskComposerDraft() {}, renderTaskPages() {}, renderToolbar() {}, showTaskError(message: string) { error = message; } });
   await view.openTaskDetail("t1"); assert.equal(projections, 0); assert.equal(view.taskDetailLoaded, true); assert.equal(view.plugin.settings.activeSessionId, "t1");
+  assert.deepEqual(sessions.filter(session => !session.messages.length).map(session => session.id), ["inactive"],
+    "only an inactive Pi-backed body can be dropped when an inline task opens");
   view.leaveUnavailableTask = async () => { exits++; };
   await view.openTaskDetail("ordinary"); assert.equal(projections, 1); assert.ok(error.includes("任务未能打开") && !error.includes("ordinary projection route")); assert.equal(exits, 0, "temporary read failures remain retryable");
   catalogStatus = "deleted"; await view.openTaskDetail("t1"); assert.equal(exits, 1, "an inline request cannot reopen its deleted catalog task"); f.close();

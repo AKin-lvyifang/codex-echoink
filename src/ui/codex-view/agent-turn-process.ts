@@ -257,7 +257,8 @@ export function isTerminalTurnStatus(status: EchoInkAssistantTurnStatus): boolea
     || status === "interrupted";
 }
 
-function buildAgentTurn(
+/** Recompute a single row only after its membership and run key are known to be unchanged. */
+export function buildAgentTurn(
   allMessages: ChatMessage[],
   indices: number[],
   key: string,

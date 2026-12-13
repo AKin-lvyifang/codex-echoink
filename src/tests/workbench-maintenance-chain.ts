@@ -3,6 +3,8 @@ import * as fs from "node:fs/promises";
 import { readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { fixtureKnowledgeUnit } from "./maintenance-staged-fixture";
+import { createMaintenanceSectionSnapshot } from "../knowledge-base/maintenance-section-patch";
 import { createServer } from "node:http";
 import { TFile, TFolder } from "./obsidian-shim";
 import { CURRENT_SESSION_VERSION, SessionManager, VERSION } from "@earendil-works/pi-coding-agent";
@@ -16,7 +18,7 @@ import { devicePiCanonicalStoreRoots } from "../harness/pi/pi-store-layout";
 import { createPiProductionRuntimeBundle } from "../plugin/pi-production-runtime-composition";
 import { DEFAULT_SETTINGS, createApiProviderConfig } from "../settings/settings";
 import { emptyKnowledgeFolderBindings, registerKnowledgeFolderBindings, registerKnowledgePrivateRoot } from "../knowledge-base/root-paths";
-import { readRawDigestRegistry, rawDigestRecordFromMarkdown } from "../knowledge-base/raw-digest";
+import { isMaintenanceSourceProcessed } from "../knowledge-base/maintenance-source-state";
 
 /** Full production composition and HTTP transport; only the model replies and Obsidian host are fixtures. */
 export async function runWorkbenchMaintenanceChain(root: string, bound: boolean, secondTurn = false, expectSecondSuccess = false): Promise<void> {
@@ -33,11 +35,24 @@ export async function runWorkbenchMaintenanceChain(root: string, bound: boolean,
   let automaticSkillSelections = 0;
   let next = 0;
   const toolCall = (name: string, args: object, id = name) => ({ id: `fixture-${id}`, type: "function", function: { name, arguments: JSON.stringify(args) } });
-  const candidate = { candidateActions: [{ targetPath: wiki, content: `# 已有页面\n\n原稿与来源合并。\n[[${source}|原始材料]]\n`, expectedTarget: { kind: "file", contentRevision: `sha256:${createHash("sha256").update(wikiBefore).digest("hex")}` } }], sourcePaths: [source], assessments: [{ claim: "出处可追溯", status: "valid", evidence: [source], asOf: "2026-10-21", verification: "local_verified" }] };
+  // Send the production sequence through the same provider and tool loop.
+  const maintenance = async (sourcePath: string, before: string, id: string) => {
+    const unit = fixtureKnowledgeUnit("source", sourcePath, await fs.readFile(path.join(vault, sourcePath), "utf8"), "已有页面");
+    const expectedTarget = { kind: "file", contentRevision: `sha256:${createHash("sha256").update(before).digest("hex")}` };
+    const regionId = createMaintenanceSectionSnapshot(before).regions.find(region => region.kind === "introduction")!.id;
+    return [
+      { stage: "decompose", decompositions: [{ sourcePath, summary: "合成材料梳理", units: [unit] }] },
+      { stage: "plan", writingPlan: [{ id: "summary", targetPath: wiki, sourcePaths: [sourcePath], expectedTarget,
+        knowledge: { unitIds: [unit.id], decision: { kind: "same_point", reason: "合并同一主题", candidatePath: wiki } } }] },
+      { stage: "sections", targetPath: wiki },
+      { stage: "write", pageId: "summary", sectionPatches: [{ regionId, operation: "append", content: `\n整理了 [[${sourcePath}|原始材料]]。\n\n` }] }
+    ].map(step => ({ role: "assistant", content: null, tool_calls: [toolCall("knowledge_maintain", { sourcePaths: [sourcePath], ...step },
+      step.stage === "write" ? id : id + "-" + step.stage)] }));
+  };
   const replies = [
     { role: "assistant", content: null, tool_calls: [toolCall("user_question", { questions: [{ questionId: "maintain-choice", prompt: "按推荐方案更新已有页面吗？", selection: "single", allowSupplement: true, options: [{ optionId: "recommended", label: "按推荐维护" }, { optionId: "hold", label: "暂不维护" }] }] })] },
     { role: "assistant", content: null, tool_calls: [toolCall("note_read", { relativePath: source }, "read-source"), toolCall("note_read", { relativePath: wiki }, "read-wiki")] },
-    { role: "assistant", content: null, tool_calls: [toolCall("knowledge_maintain", candidate)] },
+    ...await maintenance(source, wikiBefore, "knowledge_maintain"),
     { role: "assistant", content: "已按实际工具回执结束。" }
   ];
   const server = createServer(async (req, res) => {
@@ -79,7 +94,7 @@ export async function runWorkbenchMaintenanceChain(root: string, bound: boolean,
     resolveOpenAICodexAccessToken: async () => "", buildRuntimeEchoInkResourceCatalog: async () => [], readPersistedEchoInkResourceSnapshot: async () => settings.resources,
     listEchoInkMcpTools: async () => [], callEchoInkMcpTool: async () => { throw new Error("unused MCP"); }, callEchoInkMcpToolFromResourceSnapshot: async () => { throw new Error("unused MCP"); },
     getTodoStore: () => ({}), createSkillReviewLlmPort: () => null, requireAvailableEchoInkSkill: async () => { throw new Error("unexpected Skill"); },
-    getSkillRuntimeCoordinator: () => ({ inspectBuiltinSkills: async () => {}, advanceLifecycle: async () => {}, selectForTask: async () => { automaticSkillSelections++; return null; },
+    getSkillRuntimeCoordinator: () => ({ maintainRecordedSkills: async () => {}, maySelectForTask: async () => true, selectForTask: async () => { automaticSkillSelections++; return null; },
       reviewCompletedTask: async () => {}, recordUse: async () => {} }) } as never;
   const localData = { vaultRootPath: vault, pluginDataRootPath: pluginRoot, piNativeStorageRootPath: storage,
     deviceScope: { stateRootPath: device, vaultIdDigest: vaultId, deviceIdDigest: "fixture-device" },
@@ -109,28 +124,22 @@ export async function runWorkbenchMaintenanceChain(root: string, bound: boolean,
     const result = await handle.result;
     const projection = await bundle.runtime.readProjection(conversation.conversationId);
     const wikiAfter = await fs.readFile(path.join(vault, wiki), "utf8");
-    const rawAfter = rawDigestRecordFromMarkdown(await fs.readFile(path.join(vault, source)));
-    const registry = await readRawDigestRegistry(vault, true);
+    const rawAfter = await fs.readFile(path.join(vault, source), "utf8");
     const evidence = { fixture: "deterministic-loopback-provider; production runtime, security, knowledge port and disk-backed Obsidian host", vault, bound, result, automaticSkillSelections,
       providerCalls: bodies.length, toolResults: bodies.flatMap(body => body.messages.filter((message: any) => message.role === "tool")),
-      projection: projection.messages, wikiAfter, rawAfter, registryEntry: registry.entries[source] ?? null };
+      projection: projection.messages, wikiAfter, rawAfter };
     await fs.writeFile(path.join(root, bound ? "chain-after.json" : "chain-before.json"), JSON.stringify(evidence, null, 2));
-    assert.equal(bodies.length, 4, "the model asked, received an answer, read both files, maintained, and received the real result");
+    assert.equal(bodies.length, 7, "one question, one read, four maintenance stages and one final response");
     assert.equal(automaticSkillSelections, bound ? 0 : 1, "only the maintenance entry skips automatic Skill matching");
     assert.match(JSON.stringify(evidence.toolResults.filter(message => message.tool_call_id === "fixture-user_question")), /都按你推荐的去做/u);
-    if (bound) {
-      assert.notEqual(wikiAfter, wikiBefore); assert.match(wikiAfter, /echoink-source/u);
-      assert.ok(registry.entries[source]); assert.deepEqual(registry.entries[source].evidencePaths, [wiki]);
-    } else {
-      assert.notEqual(wikiAfter, wikiBefore, "the original ordinary-chat path can maintain valid selected sources");
-      assert.match(wikiAfter, /echoink-source/u); assert.ok(registry.entries[source]);
-    }
+    assert.notEqual(wikiAfter, wikiBefore, "both ordinary and scoped workbench requests can maintain the selected source");
+    assert.match(wikiAfter, /echoink-source/u);
+    assert.ok(wikiAfter.includes(wikiBefore.trim()), "preserve the existing article");
+    assert.ok(isMaintenanceSourceProcessed(rawAfter) && rawAfter.includes(`[[${wiki}]]`), "the source links back to its page");
+    assert.deepEqual(result.maintenance?.processedSourcePaths, [source]);
     if (secondTurn) {
-      const nextCandidate = { ...candidate, sourcePaths: [source2], candidateActions: [{ targetPath: wiki,
-        content: `${wikiAfter}\n第二篇补充内容。\n[[${source2}|原始材料]]\n`,
-        expectedTarget: { kind: "file", contentRevision: `sha256:${createHash("sha256").update(wikiAfter).digest("hex")}` } }] };
       replies.push({ role: "assistant", content: null, tool_calls: [toolCall("note_read", { relativePath: source2 }, "read-source2"), toolCall("note_read", { relativePath: wiki }, "reread-wiki")] });
-      replies.push({ role: "assistant", content: null, tool_calls: [toolCall("knowledge_maintain", nextCandidate, "maintain-second")] });
+      replies.push(...await maintenance(source2, wikiAfter, "maintain-second"));
       replies.push({ role: "assistant", content: "第二轮按真实回执结束。" });
       const second = await bundle.runtime.submit({ conversationId: conversation.conversationId, text: `请维护 ${source2}`,
         permission: "workspace-write", submittedAt: Date.now(), runtimeProviderId: provider.runtimeProviderId, modelId: provider.models[0].id,
@@ -139,16 +148,19 @@ export async function runWorkbenchMaintenanceChain(root: string, bound: boolean,
       const reread = await fs.readFile(path.join(vault, wiki), "utf8");
       const secondTool = bodies.flatMap(body => body.messages).filter((message: any) => message.role === "tool" && message.tool_call_id === "fixture-maintain-second").at(-1);
       assert.ok(secondTool, "the second ProductRun reused its production Tool closure");
-      const afterRegistry = await readRawDigestRegistry(vault, true);
-      await fs.writeFile(path.join(root, expectSecondSuccess ? "second-turn-after.json" : "second-turn-before.json"), JSON.stringify({ vault, firstRun: result.productRunId, secondRun: secondResult.productRunId, result: secondResult, toolResult: secondTool, wikiBefore: wikiAfter, wikiAfter: reread, firstSource: afterRegistry.entries[source], secondSource: afterRegistry.entries[source2] ?? null }, null, 2));
+      const firstSource = await fs.readFile(path.join(vault, source), "utf8");
+      const secondSource = await fs.readFile(path.join(vault, source2), "utf8");
+      await fs.writeFile(path.join(root, expectSecondSuccess ? "second-turn-after.json" : "second-turn-before.json"), JSON.stringify({ vault, firstRun: result.productRunId, secondRun: secondResult.productRunId, result: secondResult, toolResult: secondTool, wikiBefore: wikiAfter, wikiAfter: reread, firstSource, secondSource }, null, 2));
       assert.notEqual(result.productRunId, secondResult.productRunId);
       if (expectSecondSuccess) {
         assert.match(reread, /raw\/articles\/合成来源\.md/u); assert.match(reread, /raw\/articles\/第二合成来源\.md/u);
-        assert.ok(afterRegistry.entries[source2]); assert.doesNotMatch(secondTool.content, /来源不在本次范围/u);
-        assert.equal(afterRegistry.entries[source].runId, registry.entries[source].runId, "a retained old source is not marked processed by the new batch");
+        assert.ok(isMaintenanceSourceProcessed(secondSource) && secondSource.includes(`[[${wiki}]]`));
+        assert.doesNotMatch(secondTool.content, /来源不在本次范围/u);
+        assert.equal(firstSource, rawAfter, "the first source is not rewritten by the new batch");
+        assert.deepEqual(secondResult.maintenance?.processedSourcePaths, [source2]);
       } else {
         assert.equal(reread, wikiAfter); assert.match(secondTool.content, /来源不在本次范围.*raw\/articles\/合成来源\.md/u);
-        assert.equal(afterRegistry.entries[source2], undefined);
+        assert.equal(isMaintenanceSourceProcessed(secondSource), false);
       }
       console.log(`Workbench second ProductRun (${expectSecondSuccess ? "after" : "before"}): PASS; expectedTarget baseline ${expectSecondSuccess ? "preserved" : "reproduced source rejection"}`);
     }

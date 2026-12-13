@@ -50,6 +50,26 @@ const result = await postcss([
   from: path.join(rootDir, ".tmp", "home-magic-ui.css")
 });
 
+// @property registrations affect the host document even when this plugin has
+// no open views. Use Tailwind's existing scoped fallback defaults in every
+// engine and keep the utility variables private to these components.
+result.root.walkAtRules("property", rule => rule.remove());
+result.root.walkAtRules("supports", rule => {
+  if (rule.parent?.type === "atrule" && rule.parent.name === "layer" && rule.parent.params === "properties") {
+    rule.replaceWith(...[...rule.nodes]);
+  }
+});
+result.root.walkAtRules("layer", rule => { rule.params = "echoink-magic-" + rule.params; });
+// Even a prefixed selector leaves @keyframes names global.
+result.root.walkAtRules("keyframes", rule => { rule.params = "echoink-magic-" + rule.params; });
+result.root.walkDecls(/^animation(-name)?$/u, declaration => {
+  declaration.value = declaration.value.replace(/\bshiny-text\b/gu, "echoink-magic-shiny-text");
+});
+result.root.walkDecls(declaration => {
+  declaration.prop = declaration.prop.replace(/^--tw-/u, "--echoink-tw-");
+  declaration.value = declaration.value.replaceAll("--tw-", "--echoink-tw-");
+});
+
 // Generated utilities consume the same motion overrides as handwritten CSS.
 const motionVariables = {
   animation: "--echoink-motion-animation", "animation-name": "--echoink-motion-animation-name",
@@ -101,6 +121,7 @@ const settingsGenerated = [settingsStart, selectionAskSource.trim(), inlineAgent
 const agentStart = "/* ECHOINK_AGENT_WORKBENCH_CSS_START */";
 const agentEnd = "/* ECHOINK_AGENT_WORKBENCH_CSS_END */";
 const agentCss = await Promise.all(["company-reports.css", "run-reports.css", "agent-tasks.css", "agent-role-groups.css", "agent-editor.css", "agent-approval.css", "knowledge-system-move.css", "workbench.css", "workbench-notices.css", "journal-page.css", "journal-format.css", "todo-page.css", "project-page.css", "knowledge-page.css", "knowledge-map.css", "knowledge-checkup.css", "knowledge-preference-wizard.css", "english-diary-page.css", "pdf-reading-page.css", "news-page.css", "module-navigation.css", "agent-settings.css", "memory-page.css", "memory-map.css", "memory-brain.css"].map(name => readFile(path.join(rootDir, "src/styles", name), "utf8")));
+agentCss.push(await readFile(path.join(rootDir, "src/styles/workbench-life.css"), "utf8"));
 const agentGenerated = `${agentStart}\n${agentCss.map(css => css.trim()).join("\n\n")}\n${agentEnd}`;
 const agentIndex = styles.indexOf(agentStart);
 const agentCurrent = agentIndex < 0 ? "" : styles.slice(agentIndex, styles.indexOf(agentEnd, agentIndex) + agentEnd.length);

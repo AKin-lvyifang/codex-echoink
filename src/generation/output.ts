@@ -22,15 +22,33 @@ export function prepareGenerationOutput(request: GenerationRequest, sources: rea
       const output = parseGenerationCanvas(value, sources);
       return { title: output.title, content: JSON.stringify(output.canvas) };
     }
-    if (!value || typeof value !== "object" || typeof (value as Record<string, unknown>).title !== "string" || typeof (value as Record<string, unknown>).markdown !== "string") {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
       throw new Error("报告格式无效，尚未写入文件。");
     }
-    const report = value as { title: string; markdown: string };
-    if (!report.title.trim()) throw new Error("报告标题为空，尚未写入文件。");
-    return { title: report.title.trim(), content: generationReportMarkdown(request, report.markdown, sources.map(source => source.path)), characterCount: Array.from(report.markdown).length };
+    const { title, markdown } = value as Record<string, unknown>;
+    if (typeof markdown !== "string" || (title != null && typeof title !== "string")) throw new Error("报告格式无效，尚未写入文件。");
+    const selectedTitle = title?.trim() || openingReportHeading(markdown);
+    if (!selectedTitle) throw new Error(typeof title === "string" ? "报告标题为空，尚未写入文件。" : "报告格式无效，尚未写入文件。");
+    return { title: selectedTitle, content: generationReportMarkdown(request, markdown, sources.map(source => source.path)), characterCount: Array.from(markdown).length };
   } catch (error) {
     throw new GenerationOutputValidationError(error instanceof Error ? error.message : "生成内容格式无效，尚未写入文件。", { cause: error });
   }
+}
+
+function openingReportHeading(markdown: string): string | null {
+  const lines = markdown.split(/\r\n?|\n/u);
+  const first = lines.findIndex(line => line.trim());
+  const heading = /^ {0,3}#[ \t]+(.+)$/u.exec(lines[first] ?? "")?.[1].trim().replace(/[ \t]+#+$/u, "").trim();
+  if (!heading || /^#+$/u.test(heading)) return null;
+  let fence: string | undefined;
+  for (const line of lines.slice(first + 1)) {
+    const block = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
+    if (fence) {
+      if (block && block[1].startsWith(fence) && !block[2].trim()) fence = undefined;
+    } else if (block) fence = block[1];
+    else if (/^ {0,3}(?:#(?:[ \t]|$)|=+[ \t]*$)/u.test(line)) return null;
+  }
+  return fence ? null : heading;
 }
 export function generationFileStem(title: string, templateName: string): string {
   const clean = (value: string, limit: number) => Array.from(value).slice(0, limit).join("")

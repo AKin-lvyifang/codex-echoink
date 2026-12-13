@@ -1,15 +1,15 @@
-import type { ItemView } from "obsidian";
+import type { EventRef, ItemView } from "obsidian";
 
 /** A visible split may refresh even when another leaf is active. No polling. */
 export class ForegroundView {
   private ownerDocument: Document | null = null;
   private active = false;
   private disposed = false;
+  private readonly workspaceRefs: EventRef[];
   private readonly events = () => this.check();
 
   constructor(private readonly view: ItemView, private readonly onChange: (active: boolean) => void) {
-    view.registerEvent(view.app.workspace.on("active-leaf-change", this.events));
-    view.registerEvent(view.app.workspace.on("layout-change", this.events));
+    this.workspaceRefs = [view.app.workspace.on("active-leaf-change", this.events), view.app.workspace.on("layout-change", this.events)];
     view.register(() => this.dispose());
     this.bindDocument();
     this.active = this.isActive();
@@ -47,5 +47,10 @@ export class ForegroundView {
     this.onChange(active);
   }
 
-  dispose(): void { this.disposed = true; this.unbindDocument(); }
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.unbindDocument();
+    for (const ref of this.workspaceRefs) this.view.app.workspace.offref(ref);
+  }
 }

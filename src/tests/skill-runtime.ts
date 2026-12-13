@@ -23,6 +23,12 @@ export async function runSkillRuntimeScenarios(): Promise<void> {
   await assertBuiltinSkillManagementScenarios();
   await assertBuiltinSkillCatalogDegradesPerEntry();
   await withVault(async (vaultPath) => {
+    const cold = new SkillRuntimeCoordinator(vaultPath);
+    await cold.maintainRecordedSkills();
+    const learnedRequest = { text: "整理一份决策交接说明" };
+    assert.equal(await cold.maySelectForTask(learnedRequest), false);
+    assert.equal(await cold.maySelectForTask({ text: "知识复盘" }), true);
+    await assert.rejects(readFile(cold.statePath), { code: "ENOENT" }, "just opening a chat does not install or write Skills");
     const initialized = await initializeVaultResourceStore({ vaultPath });
     assert.equal(
       initialized.created.filter((file) => file.endsWith("/SKILL.md")).length,
@@ -72,7 +78,8 @@ export async function runSkillRuntimeScenarios(): Promise<void> {
       now: () => now,
       reviewLlm: () => ({ call: async (input) => {
         reviewPrompts.push(input.userPrompt);
-        return JSON.stringify(candidate);
+        const reply = JSON.stringify(candidate);
+        return reviewPrompts.length === 1 ? "复盘结果\n~~~json\n" + reply + "\n~~~" : reply;
       } })
     });
     const initial = await coordinator.initialize();
@@ -219,10 +226,13 @@ export async function runSkillRuntimeScenarios(): Promise<void> {
       "a successful reusable method can become a Skill without Tool or preselected Skill capabilities");
     if (methodOnly.outcome === "created") {
       assert.match(await readFile(methodOnly.skillPath, "utf8"), /无需 Tool/u);
+      assert.equal(await cold.maySelectForTask(learnedRequest), true, "a newly learned trigger from another coordinator is visible");
+      assert.equal((await cold.selectForTask(learnedRequest))?.id, methodOnly.record.id);
     }
 
     now += AUTO_SKILL_LIFECYCLE_THRESHOLDS_MS.activeToDownranked + 1;
-    assert.equal((await coordinator.advanceLifecycle()).records[created.record.id]?.status, "downranked");
+    await coordinator.maintainRecordedSkills();
+    assert.equal((await coordinator.read()).records[created.record.id]?.status, "downranked");
     now = 10_000 + AUTO_SKILL_LIFECYCLE_THRESHOLDS_MS.downrankedToDisabled + 1;
     assert.equal((await coordinator.advanceLifecycle()).records[created.record.id]?.status, "disabled");
     now = 10_000 + AUTO_SKILL_LIFECYCLE_THRESHOLDS_MS.disabledToArchived + 1;

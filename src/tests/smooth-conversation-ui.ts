@@ -3,6 +3,7 @@ import { installMockObsidianDom, installObsidianDom } from "./obsidian-dom";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Platform, TFile, TFolder } from "obsidian";
+import { VIRTUAL_ROW_ESTIMATE_PX } from "../core/virtual-window";
 import { emptyKnowledgeFolderBindings } from "../knowledge-base/folder-bindings";
 import type { ChatMessage, SettingsLanguage, StoredSession } from "../settings/settings";
 import { conversationCopy, settingsCopy } from "../settings/i18n";
@@ -711,6 +712,149 @@ async function assertInlineApprovalDockIntegration(): Promise<void> {
   assert.equal(messagesEl.findAllByClass("codex-smooth-ai-approval-card").length, 0, "settled work removes the previous live approval card");
   assert.equal(dockEl.findAllByClass("is-approve").length, 0);
   renderer.dispose(); view.interactionDock.dispose(); broker.dispose();
+}
+
+function assertTranscriptStreamingReusesVisibleRows(): void {
+  const context = createTestContext();
+  const history = Array.from({ length: 2000 }, (_, index): ChatMessage => ({
+    id: `history-${index}`,
+    role: index % 2 ? "assistant" : "user",
+    text: `Past message ${index}`,
+    runId: `past-${Math.floor(index / 2)}`,
+    status: "completed",
+    createdAt: index
+  }));
+  const question: ChatMessage = { id: "current-user", role: "user", text: "Next question", createdAt: 2000 };
+  const answer: ChatMessage = { id: "live-assistant", role: "assistant", itemType: "assistant", status: "running", runId: "current", text: "", createdAt: 2001 };
+  const streamingSnapshot = (text: string) => structuredClone([...history, question, { ...answer, text }]);
+  const setup = (forceFull: boolean) => {
+    const renderer = new CodexMessageListRenderer(), messagesEl = new FakeElement("div");
+    const virtualListEl = messagesEl.createDiv();
+    const layout = renderer as unknown as { buildVirtualRows(messages: ChatMessage[]): unknown; tryAppendVisibleAnswer(): boolean };
+    const build = layout.buildVirtualRows.bind(renderer);
+    let builds = 0;
+    layout.buildVirtualRows = messages => { builds++; return build(messages); };
+    if (forceFull) layout.tryAppendVisibleAnswer = () => false;
+    const startScroll = (history.length - 3) * VIRTUAL_ROW_ESTIMATE_PX;
+    messagesEl.scrollTop = startScroll;
+    const paint = (messages: ChatMessage[]) => renderer.render({
+      ...context, messagesEl, virtualListEl, messages, sessionId: "transcript-fixture", settingsLanguage: "en", companyRole: "router",
+      agentIdentity: { displayName: "总助", avatarUrl: null },
+      vaultPath: "/test-vault", shouldFollowBottom: () => false, onScheduleMeasure() {}, onScheduleRunProgress() {}
+    } as unknown as Parameters<CodexMessageListRenderer["render"]>[0]);
+    const readAnswer = () => virtualListEl.findAllByClass("codex-assistant-turn-final").at(-1)?.findByClass("codex-message-content");
+    return { renderer, messagesEl, virtualListEl, paint, readAnswer, builds: () => builds, startScroll };
+  };
+
+  const run = (forceFull: boolean) => {
+    const harness = setup(forceFull);
+    const { renderer, messagesEl, virtualListEl, paint, readAnswer, builds, startScroll } = harness;
+    paint(streamingSnapshot(""));
+    const first = streamingSnapshot("First line.");
+    if (!renderer.tryUpdateVisibleMessages(first)) paint(first);
+    assert.equal(readAnswer()?.dataset.renderedText, "First line.", "the first short text appears before completion");
+    const content = readAnswer()!;
+    const row = content.closest<FakeElement>(".codex-virtual-row")!;
+    const bounds = (top: number, bottom: number) => ({ top, bottom, height: 0, left: 0, width: 420 });
+    messagesEl.getBoundingClientRect = () => bounds(0, 400);
+    for (const child of virtualListEl.children) child.getBoundingClientRect = () => bounds(-100, -20);
+    row.getBoundingClientRect = () => bounds(25, 120);
+    const answerSection = row.findByClass("codex-assistant-turn-final")!;
+    let answerTop = 50;
+    answerSection.getBoundingClientRect = () => bounds(answerTop, answerTop + 50);
+    const start = builds();
+    let text = first.at(-1)!.text;
+    for (let index = 0; index < 76; index++) {
+      text += ` More ${index}.`;
+      const snapshot = streamingSnapshot(text);
+      // Shell refresh coalescing leaves the renderer without a message hint.
+      assert.equal(renderer.tryUpdateVisibleMessages(snapshot), true);
+      assert.equal(readAnswer(), content, "the live Markdown container stays mounted");
+      assert.equal(content.dataset.renderedText, text);
+    }
+    assert.equal(messagesEl.scrollTop, startScroll, "streaming never pins a reader to the bottom");
+    answerTop += 12;
+    renderer.measureVisibleVirtualRows(messagesEl as unknown as HTMLElement, virtualListEl as unknown as HTMLElement, false, { rerender: false });
+    assert.equal(messagesEl.scrollTop, startScroll + 12, "measurement restores the answer reading anchor");
+    return { ...harness, text, streamingBuilds: builds() - start };
+  };
+  // Real Pi sends public reasoning on the preceding carrier while a blank
+  // assistant message is already mounted. Coalesced refreshes omit the hint.
+  const thinking = setup(false);
+  const reasoning = (body: string): ChatMessage[] => {
+    const carrier = reasoningVisibilityFixture(false, 0, body, "running").messages.at(-1)!;
+    return structuredClone([...history, question, carrier, { ...answer, runId: carrier.runId }]);
+  };
+  thinking.paint(reasoning("First step."));
+  const reasoningNode = thinking.virtualListEl.findByClass("codex-assistant-turn-reasoning-node")!;
+  assert.ok(reasoningNode);
+  const initialBuilds = thinking.builds();
+  for (let i = 1; i <= 25; i++) {
+    const messages = reasoning("First step." + " more".repeat(i));
+    assert.equal(thinking.renderer.tryUpdateVisibleMessages(messages), true);
+    assert.equal(thinking.virtualListEl.findByClass("codex-assistant-turn-reasoning-node"), reasoningNode);
+  }
+  assert.equal(thinking.builds(), initialBuilds, "appending reasoning leaves 2,000 old messages alone");
+  assert.ok(renderedText(reasoningNode).includes(" more".repeat(25)));
+  const changed = reasoning("First step." + " more".repeat(26));
+  changed[0].text = "a prior message has changed";
+  thinking.renderer.tryUpdateVisibleMessages(changed);
+  assert.ok(thinking.builds() > initialBuilds, "a simultaneous historical change takes the full projection path");
+  thinking.renderer.dispose();
+
+  const full = run(true);
+  full.renderer.dispose();
+  const fast = run(false);
+  assert.equal(full.streamingBuilds, 76);
+  assert.equal(fast.streamingBuilds, 0);
+  assert.equal(full.text, fast.text);
+
+  const { renderer, paint, builds, readAnswer, virtualListEl } = fast;
+  const sameArray = streamingSnapshot(fast.text);
+  paint(sameArray);
+  sameArray[history.length].text = "Edited question";
+  sameArray.at(-1)!.text += " Same-array update.";
+  let before = builds();
+  assert.equal(renderer.tryUpdateVisibleMessages(sameArray, sameArray.at(-1)), false);
+  assert.equal(builds(), before + 1, "an in-place history edit takes full reconciliation");
+  paint(sameArray);
+  assert.match(renderedText(virtualListEl), /Edited question/u);
+
+  // A detached edit to an old row must also be applied, even if the tail appends.
+  const changedHistory = structuredClone(sameArray);
+  changedHistory[history.length].text = "Detached edit";
+  changedHistory.at(-1)!.text += " Continued.";
+  before = builds();
+  assert.equal(renderer.tryUpdateVisibleMessages(changedHistory), false);
+  assert.equal(builds(), before + 1);
+  paint(changedHistory);
+  assert.match(renderedText(virtualListEl), /Detached edit/u);
+
+  const pending = structuredClone(changedHistory);
+  pending.splice(-1, 0, { id: "approval", role: "tool", itemType: "mcpToolCall", status: "waiting_approval",
+    approval: { status: "pending" }, runId: answer.runId, createdAt: answer.createdAt, text: "Awaiting approval" });
+  paint(pending);
+  const approved = structuredClone(pending);
+  approved[approved.length - 2].status = "completed";
+  delete approved[approved.length - 2].approval;
+  approved.at(-1)!.text += " Approved.";
+  before = builds();
+  if (!renderer.tryUpdateVisibleMessages(approved)) paint(approved);
+  assert.ok(builds() > before, "approval transitions reconcile their controls");
+  const stopped = structuredClone(approved);
+  stopped.at(-1)!.status = "interrupted";
+  stopped.at(-1)!.completedAt = 2002;
+  before = builds();
+  if (!renderer.tryUpdateVisibleMessages(stopped)) paint(stopped);
+  assert.ok(builds() > before, "stopping never reuses a running turn projection");
+  const retry = [...stopped.slice(0, -1), { ...answer, id: "retry-assistant", runId: "retry", text: "Retry text." }];
+  before = builds();
+  if (!renderer.tryUpdateVisibleMessages(retry)) paint(retry);
+  assert.ok(builds() > before, "a different run starts through full reconciliation");
+  assert.equal(readAnswer()?.dataset.renderedText, "Retry text.");
+  renderer.dispose();
+  console.log(JSON.stringify({ transcript: { companyRole: "router", historicalMessages: history.length, appendedSnapshots: 76,
+    fullVirtualRowBuilds: full.streamingBuilds, incrementalVirtualRowBuilds: fast.streamingBuilds, reusedAnswerNode: true } }));
 }
 
 function assertReasoningRebuildKeepsViewport(): void {
@@ -2446,12 +2590,19 @@ export async function runSmoothConversationUiTests(): Promise<void> {
   const previousDesktopApp = platform.isDesktopApp;
   platform.isDesktopApp = true;
   const imageOverlayBody = new FakeElement("body");
+  const documentEvents = new EventTarget();
   const electronOpenedPaths: string[] = [];
   const electronShownPaths: string[] = [];
   Object.defineProperty(globalThis, "document", {
     configurable: true,
     value: {
       body: imageOverlayBody,
+      addEventListener: documentEvents.addEventListener.bind(documentEvents),
+      // Node's EventTarget requires an options object to remove a captured listener.
+      removeEventListener(type: string, listener: EventListener, options?: boolean | EventListenerOptions) {
+        documentEvents.removeEventListener(type, listener, typeof options === "boolean" ? { capture: options } : options);
+      },
+      dispatchEvent: documentEvents.dispatchEvent.bind(documentEvents),
       createElement: (tag: string) => new FakeElement(tag),
       createDocumentFragment: () => new FakeElement("fragment"),
       createElementNS: (_namespace: string, tag: string) => new FakeElement(tag)
@@ -2491,6 +2642,7 @@ export async function runSmoothConversationUiTests(): Promise<void> {
     }
   });
   try {
+    assertTranscriptStreamingReusesVisibleRows();
     assertReasoningRebuildKeepsViewport();
     await assertReasoningTransitionRendererContracts();
     await assertInlineApprovalDockIntegration();

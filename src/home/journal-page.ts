@@ -51,6 +51,7 @@ export class EchoInkJournalView extends ItemView {
   getViewType(): string { return VIEW_TYPE_ECHOINK_JOURNAL; }
   getDisplayText(): string { return this.t("日记", "Journal"); }
   getIcon(): string { return "book-open"; }
+  async openPersonaMonth(month: string): Promise<void> { await this.persona?.open(month, false, true); }
   private t(zh: string, en: string): string { return this.plugin.settings.settingsLanguage === "en" ? en : zh; }
   private field(name: string): HTMLElement { return this.contentEl.querySelector<HTMLElement>(`[data-journal="${name}"]`)!; }
   private active(): boolean { return !this.closed && (this.foreground?.isActive() ?? true); }

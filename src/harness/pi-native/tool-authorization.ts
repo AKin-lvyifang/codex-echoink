@@ -263,9 +263,9 @@ export class FileApprovalTicketStore {
     this.now = options.now ?? Date.now;
   }
 
-  async initialize(): Promise<void> {
+  async initialize(prepareLayout = ensurePiNativeVaultFileLayout): Promise<void> {
     await serializePiNativeFileWrite(this.storageRootPath, async () => {
-      await ensurePiNativeVaultFileLayout(this.layout);
+      await prepareLayout(this.layout);
       await mkdir(this.rootPath, { recursive: true, mode: 0o700 });
     });
   }

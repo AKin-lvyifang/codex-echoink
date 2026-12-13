@@ -145,12 +145,14 @@ export function runGenerationCanvasTests(): void {
   });
 
   test("source references must be an array of selected exact paths", () => {
-    for (const sources of [null, "资料/原文.md", [12], ["资料/未选.md"], ["资料/原文.MD"]]) {
+    for (const sources of ["资料/原文.md", [12], ["资料/未选.md"], ["资料/原文.MD"]]) {
       const input = hierarchy();
       (input.branches[0].points[0] as any).sourcePaths = sources;
       assert.throws(() => parseGenerationMapHierarchy(input, ["资料/原文.md"]), /来源/u);
     }
     const input = hierarchy();
+    Object.assign(input.branches[0].points[0], { sourcePaths: null });
+    assert.deepEqual(parseGenerationMapHierarchy(input, []).branches[0].points[0], { text: "要点 1.1" });
     input.branches[0].points[0].sourcePaths = ["资料/字面%20.md"];
     assert.throws(() => parseGenerationMapHierarchy(input, ["资料/字面 .md"]), /不在所选资料/u);
   });
@@ -417,7 +419,7 @@ export function runGenerationCanvasTests(): void {
     const parseFile = (file: unknown, available = sources("资料/原文.md"), subpath?: unknown) => parseGenerationCanvas({
       title: "文件", canvas: { nodes: [{ id: "file", type: "file", file, ...(subpath === undefined ? {} : { subpath }), x: 0, y: 0, width: 100, height: 100 }], edges: [] }
     }, available);
-    for (const subpath of [undefined, "#", "#标题", "#^block"]) parseFile("资料/原文.md", sources("资料/原文.md"), subpath);
+    for (const subpath of [undefined, null, "#", "#标题", "#^block"]) parseFile("资料/原文.md", sources("资料/原文.md"), subpath);
     for (const file of ["资料/未读取.md", "原文.md", "资料/原文.MD", "资料/原文.md/其他.md"]) {
       assert.throws(() => parseFile(file), /不在所选资料/u);
     }
@@ -425,7 +427,7 @@ export function runGenerationCanvasTests(): void {
     for (const file of ["/原文.md", "../原文.md", "资料/../原文.md", "C:/原文.md", "资料\\原文.md", "资料/图片.png", "资料/原文.md#标题"]) {
       assert.throws(() => parseFile(file, sources(file)), /来源必须/u);
     }
-    for (const subpath of [null, 2, "", "标题", "^block"]) assert.throws(() => parseFile("资料/原文.md", undefined, subpath), /subpath/u);
+    for (const subpath of [2, "", "标题", "^block"]) assert.throws(() => parseFile("资料/原文.md", undefined, subpath), /subpath/u);
   });
 
   test("text sourcePaths deduplicate exact paths, preserve aliases and disappear from output", () => {
@@ -435,12 +437,34 @@ export function runGenerationCanvasTests(): void {
     const parsed = parseGenerationCanvas(input, sources(...paths));
     assert.equal(textNode(parsed.canvas, "a").text, "甲\n\n[[甲/同名.md|同名]]\n[[乙/同名.md|同名]]\n[[资料/空 格(一).md|空 格(一)]]\n[[资料/字面%20.MD|字面%20]]");
     assert(!JSON.stringify(parsed.canvas).includes("sourcePaths"));
-    for (const sourcePaths of [null, "甲/同名.md", [42], ["未选.md"], ["甲/同名.MD"], ["资料/../同名.md"]]) {
+    for (const sourcePaths of ["甲/同名.md", [42], ["未选.md"], ["甲/同名.MD"], ["资料/../同名.md"]]) {
       Object.assign(input.canvas.nodes[0], { sourcePaths });
       assert.throws(() => parseGenerationCanvas(input, sources(...paths)), /来源/u);
     }
-    Object.assign(input.canvas.nodes[0], { sourcePaths: [] });
-    assert.equal(textNode(parseGenerationCanvas(input, []).canvas, "a").text, "甲");
+    for (const sourcePaths of [null, []]) {
+      Object.assign(input.canvas.nodes[0], { sourcePaths });
+      assert.equal(textNode(parseGenerationCanvas(input, []).canvas, "a").text, "甲");
+    }
+  });
+
+  test("model formatting recovers omitted edges, declared null optionals and decimal coordinates", () => {
+    const node = { id: "file", type: "file", file: "资料/原文.md", subpath: null, color: null, x: "-10.5", y: "0", width: "100", height: "75" };
+    const input = { title: "一份资料", canvas: { nodes: [node] } };
+    const before = clone(input);
+    const parsed = parseGenerationCanvas(input, sources("资料/原文.md")).canvas;
+    assert.deepEqual(parsed, { nodes: [{ id: "file", type: "file", file: "资料/原文.md", x: -10.5, y: 0, width: 100, height: 75 }], edges: [] });
+    assert.deepEqual(input, before);
+    assert.throws(() => validateGenerationCanvas(input.canvas), /导图结构无效/u, "saved Canvas validation remains strict");
+    assert.throws(() => parseGenerationCanvas({ ...input, canvas: { ...input.canvas, edges: null } }, sources("资料/原文.md")), /连线列表/u);
+    assert.throws(() => parseGenerationCanvas(input, []), /不在所选资料/u);
+    for (const x of [" ", "8px", "1e9", "9007199254740993", "9007199254740991.1", false, null]) {
+      assert.throws(() => parseGenerationCanvas({ ...input, canvas: { nodes: [{ ...node, x }] } }, sources(node.file)), /有限数值/u);
+    }
+    const canvas = smallCanvas();
+    Object.assign(canvas.edges[0], { fromSide: null, toEnd: null, color: null, label: null });
+    assert.deepEqual(parseGenerationCanvas({ title: "连线", canvas }, []).canvas.edges, [{ id: "ab", fromNode: "a", toNode: "b", toSide: "left" }]);
+    Object.assign(canvas.edges[0], { toNode: null });
+    assert.throws(() => parseGenerationCanvas({ title: "连线", canvas }, []), /存在的节点/u);
   });
 
   test("text wiki, inline Markdown and reference links must resolve to selected exact sources", () => {

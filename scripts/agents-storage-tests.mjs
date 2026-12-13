@@ -20,7 +20,7 @@ try {
   // Test these production method bodies without initializing the full Obsidian plugin.
   const mainSource = ts.createSourceFile("main.ts", await readFile(path.join(rootDir, "src/main.ts"), "utf8"), ts.ScriptTarget.Latest, true);
   const pluginClass = mainSource.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === "CodexForObsidianPlugin");
-  const syncMembers = ["syncPiConversationTaskMetadata", "setPiConversationTaskMetadata", "listPiConversations", "setPiConversationStatus"].map(name => {
+  const syncMembers = ["syncPiConversationTaskMetadata", "readAndSyncPiConversationTaskMetadata", "setPiConversationTaskMetadata", "listPiConversations", "setPiConversationStatus"].map(name => {
     const member = pluginClass.members.find(member => member.name?.getText(mainSource) === name);
     if (!member) throw new Error(`Missing production metadata method: ${name}`);
     return member.getText(mainSource);

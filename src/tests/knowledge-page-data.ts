@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { runKnowledgeMapDataTests } from "./knowledge-map-data";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import type { App } from "obsidian";
+import type { App, CachedMetadata, Pos, TFile } from "obsidian";
 import { aggregateKnowledgePageActivity, loadKnowledgePageData, type KnowledgePageHost } from "../home/knowledge-page-data";
 import { emptyKnowledgeFolderBindings } from "../knowledge-base/folder-bindings";
 import { rawDigestFingerprint } from "../knowledge-base/raw-digest";
 import { registerKnowledgeFolderBindings } from "../knowledge-base/root-paths";
 import { extractMachineSourceMarkers } from "../knowledge-base/knowledge-maintenance-protocol";
 import { KnowledgeLinkHealthService } from "../knowledge-base/link-health";
+import { scanKnowledgeStructure } from "../knowledge-base/knowledge-structure-scan";
 import { loadKnowledgeSourceHealth } from "../knowledge-base/source-health";
 import type { KnowledgeBaseDashboardSnapshot } from "../knowledge-base/dashboard";
 import type { KnowledgeMaintenanceRecord } from "../knowledge-base/maintenance-record";
@@ -18,8 +19,99 @@ const at = (value: string): number => new Date(value).getTime();
 const entry = (runId: string, date: string, overrides: Partial<KnowledgeBaseMaintenanceHistoryEntry> = {}): KnowledgeBaseMaintenanceHistoryEntry => ({ runId, date: date.slice(0, 10), at: at(date), status: "success", mode: "maintain", reportPath: "", ...overrides });
 const marker = (source: string, revision = `sha256:${"a".repeat(64)}`): string => `<!-- echoink-source: ${JSON.stringify({ path: source, revision })} -->`;
 
+async function runKnowledgeLinkRefreshTests(): Promise<void> {
+  const bindings = emptyKnowledgeFolderBindings();
+  Object.assign(bindings.roles.wiki, { enabled: true, readPaths: ["wiki"] });
+  Object.assign(bindings.roles.raw, { enabled: true, readPaths: ["wiki/sources"] });
+  const files = ["wiki/b.md", "outside/match.md", "wiki/c.md", "wiki/a.md", "wiki/ignore.md",
+    "wiki/.hidden.md", "wiki/index.md", "wiki/sources/source.md", "wiki/merged.md", "wiki/diary.md", "wiki/map.md"]
+    .map(path => ({ path }) as TFile);
+  const position = (offset: number): Pos => {
+    const point = { offset, line: 0, col: offset };
+    return { start: point, end: point };
+  };
+  const link = (text: string, offset: number) => ({ link: text, original: `[[${text}]]`, position: position(offset) });
+  const property = (text: string) => ({ link: text, original: `[[${text}]]`, key: "refs" });
+  const heading = (text: string, level: number, offset: number) => ({ heading: text, level, position: position(offset) });
+  const a: CachedMetadata = { links: [link("match", 0)] };
+  const caches = new Map<string, CachedMetadata>([
+    ["wiki/b.md", {
+      links: [link("missing#part", 1), link("missing#part", 2), link("ignored", 3), link("a", 15), link("c", 31)],
+      embeds: [link("image.png", 32)],
+      frontmatterLinks: [property("a"), property("missing-property")],
+      headings: [heading("来源", 2, 10), heading("相关条目", 3, 11), heading("相关条目", 2, 30)],
+      frontmatter: { "体检忽略": ["死链：ignored"] },
+    }],
+    ["wiki/c.md", { links: [link("b", 31)], headings: [heading("Related", 2, 10), heading("Reset", 1, 31)] }],
+    ["wiki/a.md", a],
+    ["wiki/ignore.md", { frontmatter: { "体检忽略": ["孤立页"] } }],
+    ["wiki/merged.md", { frontmatter: { "已合并到": "" } }],
+    ["wiki/diary.md", { frontmatter: { "echoink-english-diary": "" } }],
+    ["wiki/map.md", { sections: [{ type: "html", position: position(4) }], headings: [heading("Map", 2, 0)] }],
+  ]);
+  const callbacks = new Map<string, () => void>();
+  const targets = new Map([ ["a", "wiki/a.md"], ["b", "wiki/b.md"], ["c", "wiki/c.md"], ["match", "outside/match.md"] ]);
+  const metadataReads: string[] = [];
+  let resolutions = 0;
+  const metadataCache = {
+    resolvedLinks: Object.fromEntries(files.filter(file => file.path !== "wiki/a.md").map(file => [file.path, {}])),
+    getFileCache(file: TFile) { metadataReads.push(file.path); return caches.get(file.path) ?? null; },
+    getFirstLinkpathDest(text: string) { resolutions++; return files.find(file => file.path === targets.get(text)) ?? null; },
+    on(event: string, callback: () => void) { callbacks.set(event, callback); return event; },
+    offref(event: string) { callbacks.delete(event); },
+  };
+  const workspace = { layoutReady: true };
+  const app = { vault: { getMarkdownFiles: () => files }, metadataCache, workspace } as unknown as App;
+  const scan = scanKnowledgeStructure(app, bindings);
+  assert.deepEqual(scan.files.map(({ path }) => path), ["wiki/b.md", "wiki/c.md", "wiki/a.md", "wiki/ignore.md"]);
+  assert.deepEqual(scan.findings, [
+    { kind: "broken", path: "wiki/b.md", original: "[[missing#part]]", target: "missing", ignoreKey: "死链：missing" },
+    { kind: "broken", path: "wiki/b.md", original: "[[image.png]]", target: "image.png", ignoreKey: "死链：image.png" },
+    { kind: "broken", path: "wiki/b.md", original: "[[missing-property]]", target: "missing-property", ignoreKey: "死链：missing-property" },
+    { kind: "oneWay", path: "wiki/b.md", target: "wiki/c.md", ignoreKey: "单向相关条目：wiki/c.md" },
+    { kind: "isolated", path: "wiki/a.md", ignoreKey: "孤立页" },
+  ]);
+  assert.equal(new Set(metadataReads).size, metadataReads.length, "one metadata read per Wiki");
+  assert.ok(!metadataReads.some(path => /outside|sources|hidden/u.test(path)), "excluded paths do not read metadata");
+
+  const service = new KnowledgeLinkHealthService(app);
+  try {
+    resolutions = 0;
+    const pending = await service.load(bindings);
+    assert.equal(pending.state, "unknown", "initial resolution graph is incomplete");
+    assert.deepEqual(pending.candidatePaths, ["wiki/a.md", "wiki/b.md", "wiki/c.md", "wiki/ignore.md"]);
+    assert.deepEqual(pending.isolatedPaths, []);
+    assert.equal(resolutions, 0, "unknown link health does not resolve individual links");
+    metadataCache.resolvedLinks["wiki/a.md"] = {};
+    assert.deepEqual((await service.load(bindings)).isolatedPaths, ["wiki/a.md"]);
+
+    // An external rename can change an unchanged Wiki's short-name destination.
+    targets.set("match", "wiki/b.md");
+    assert.deepEqual((await service.load(bindings)).isolatedPaths, []);
+    // Changed metadata may be reused in place by the host, even when the file stamp is unchanged.
+    a.headings = [heading("Sources", 2, 0)];
+    callbacks.get("changed")?.();
+    assert.equal((await service.load(bindings)).state, "unknown");
+    callbacks.get("resolved")?.();
+    assert.deepEqual((await service.load(bindings)).isolatedPaths, ["wiki/a.md"]);
+
+    callbacks.get("deleted")?.();
+    assert.equal((await service.load(bindings)).state, "unknown");
+    callbacks.get("resolved")?.();
+    workspace.layoutReady = false;
+    assert.equal((await service.load(bindings)).state, "unknown");
+    workspace.layoutReady = true;
+    caches.delete("wiki/a.md");
+    assert.equal((await service.load(bindings)).state, "unknown", "one candidate is still missing metadata");
+    bindings.roles.wiki.readPaths = ["unbound"];
+    assert.deepEqual(await service.load(bindings), { state: "ready", candidatePaths: [], isolatedPaths: [] });
+  } finally { service.dispose(); }
+  assert.equal(callbacks.size, 0, "closing the service releases all metadata listeners");
+}
+
 export async function runKnowledgePageDataTests(testRoot: string): Promise<void> {
   runKnowledgeMapDataTests();
+  await runKnowledgeLinkRefreshTests();
   // The production calendar uses local days/weeks. Keep fixture wall times local too,
   // so Sunday stays Sunday on both the main computer and the company computer.
   const now = at("2026-01-04T18:00:00"); // Sunday: this week begins in the previous year.

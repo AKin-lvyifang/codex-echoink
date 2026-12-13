@@ -15,19 +15,15 @@ export function directoryData(entry: MemoryDirectoryEntry): Record<string, unkno
     ...(entry.summary === undefined ? {} : { summary: entry.summary }), ...(entry.kind ? { kind: entry.kind } : {}), ...(entry.date ? { date: entry.date } : {}) };
 }
 
-/** All entries first. Only an actual token/protocol overflow enables broad, interleaved screening. */
-export interface PreparedMemoryCatalog { entries: readonly MemoryDirectoryEntry[]; text: string; tokens: number; originalCount: number; prefiltered: boolean; reason?: string }
-export async function prepareMemoryCatalog(entries: readonly MemoryDirectoryEntry[], options: { tokenBudget: number; maxEntries?: number; renderEntry?: (entry: MemoryDirectoryEntry) => unknown }): Promise<PreparedMemoryCatalog> {
-  const cap = Math.max(0, Math.floor(options.tokenBudget)), limit = options.maxEntries ?? Number.MAX_SAFE_INTEGER;
-  const byId = (a: MemoryDirectoryEntry, b: MemoryDirectoryEntry) => a.id.localeCompare(b.id);
-  const renderEntry = options.renderEntry ?? directoryData;
-  const render = (values: readonly MemoryDirectoryEntry[]) => {
-    const ids = new Set(values.map(entry => entry.id));
-    return `[\n${[...values].sort(byId).map(entry => JSON.stringify(renderEntry({ ...entry, related: entry.related?.filter(id => ids.has(id)) })).replace(/[<>&]/gu, c => c === "<" ? "\\u003c" : c === ">" ? "\\u003e" : "\\u0026")).join(",\n")}\n]`;
-  };
-  const rows = new Map(entries.map(entry => [entry.id, JSON.stringify(renderEntry(entry))]));
-  const allText = render(entries), allTokens = await countTextTokensAsync(allText);
-  if (entries.length <= limit && allTokens <= cap) return { entries, text: allText, tokens: allTokens, originalCount: entries.length, prefiltered: false };
+const byId = (a: MemoryDirectoryEntry, b: MemoryDirectoryEntry) => a.id.localeCompare(b.id);
+
+/** The decision service receives structured records and handles its own
+ * token budget. Only an actual protocol limit requires ranking the rows. */
+export function selectDecisionCatalog(entries: readonly MemoryDirectoryEntry[], limit = Infinity): readonly MemoryDirectoryEntry[] {
+  return entries.length <= limit ? entries : rankMemoryCatalog(entries).slice(0, limit);
+}
+
+function rankMemoryCatalog(entries: readonly MemoryDirectoryEntry[]): MemoryDirectoryEntry[] {
   const hits = entries.filter(entry => (entry.score ?? 0) > 0).sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || byId(a, b));
   const secondary = entries.filter(entry => entry.secondaryMatch).sort(byId);
   const matched = new Set([...hits, ...secondary].map(entry => entry.id));
@@ -40,21 +36,66 @@ export async function prepareMemoryCatalog(entries: readonly MemoryDirectoryEntr
   for (let i = 0; i < entries.length; i++) for (const channel of channels) {
     const entry = channel[i]; if (entry && !seen.has(entry.id)) { seen.add(entry.id); ranked.push(entry); }
   }
-  const included: MemoryDirectoryEntry[] = []; let estimated = await countTextTokensAsync("[\n\n]");
+  return ranked;
+}
+
+/** Find the largest prefix of whole records that fits a budget. The
+ * estimate only sets the first probe. Return an exactly measured payload. */
+export async function fitMemoryPrefix<T>(count: number, estimate: number, measure: (size: number) => Promise<T | null>): Promise<T | null> {
+  let lower = 0, upper = count + 1, size = Math.min(count, Math.max(1, Math.floor(estimate)));
+  let best: T | null = null;
+  while (upper - lower > 1) {
+    const result = await measure(size);
+    if (result === null) upper = size;
+    else { best = result; lower = size; }
+    size = upper === count + 1 ? Math.min(count, lower * 2) : Math.floor((lower + upper) / 2);
+  }
+  return best;
+}
+
+/** All entries first. Only an actual token/protocol overflow enables broad, interleaved screening. */
+export interface PreparedMemoryCatalog { entries: readonly MemoryDirectoryEntry[]; text: string; tokens: number; originalCount: number; prefiltered: boolean; reason?: string }
+export async function prepareMemoryCatalog(entries: readonly MemoryDirectoryEntry[], options: { tokenBudget: number; maxEntries?: number; renderEntry?: (entry: MemoryDirectoryEntry) => unknown; signal?: AbortSignal }): Promise<PreparedMemoryCatalog> {
+  options.signal?.throwIfAborted();
+  const cap = Math.max(0, Math.floor(options.tokenBudget)), limit = options.maxEntries ?? Number.MAX_SAFE_INTEGER;
+  const renderEntry = options.renderEntry ?? directoryData;
+  const render = (values: readonly MemoryDirectoryEntry[]) => {
+    const ids = new Set(values.map(entry => entry.id));
+    return `[\n${[...values].sort(byId).map(entry => JSON.stringify(renderEntry({ ...entry, related: entry.related?.filter(id => ids.has(id)) })).replace(/[<>&]/gu, c => c === "<" ? "\\u003c" : c === ">" ? "\\u003e" : "\\u0026")).join(",\n")}\n]`;
+  };
+  if (entries.length <= limit) {
+    const allText = render(entries), allTokens = await countTextTokensAsync(allText, options.signal);
+    if (allTokens <= cap) return { entries, text: allText, tokens: allTokens, originalCount: entries.length, prefiltered: false };
+  }
+  const ranked = rankMemoryCatalog(entries);
+  const included: MemoryDirectoryEntry[] = []; let estimated = await countTextTokensAsync("[\n\n]", options.signal);
   for (const entry of ranked) {
-    const cost = await countTextTokensAsync(rows.get(entry.id)!) + 2;
-    if (included.length >= limit) break;
+    if (included.length >= limit || estimated + 2 >= cap) break;
+    const cost = await countTextTokensAsync(JSON.stringify(renderEntry(entry)), options.signal) + 2;
     if (estimated + cost > cap) continue;
     included.push(entry); estimated += cost;
   }
-  let text = render(included), tokens = await countTextTokensAsync(text);
-  while (included.length && tokens > cap) { included.pop(); text = render(included); tokens = await countTextTokensAsync(text); }
-  return { entries: included, text, tokens, originalCount: entries.length, prefiltered: true,
+  const measure = async (size: number) => {
+    const selected = included.slice(0, size);
+    const text = render(selected);
+    return { entries: selected, text, tokens: await countTextTokensAsync(text, options.signal) };
+  };
+  // Escaping special characters can make the final catalog longer than
+  // the row estimates. Trim whole rows, keeping the same ranked order.
+  let fitting = await measure(included.length);
+  if (included.length && fitting.tokens > cap) {
+    fitting = await fitMemoryPrefix(included.length - 1, included.length * cap / fitting.tokens, async size => {
+      const trial = await measure(size);
+      return trial.tokens <= cap ? trial : null;
+    }) ?? await measure(0);
+  }
+  return { ...fitting, originalCount: entries.length, prefiltered: true,
     reason: entries.length > limit ? "protocol_limit" : "request_budget" };
 }
 
 /** Normalize only names actually present in the directory, preserving code/URLs/paths and unknown words. */
 export function normalizeMemoryDirectoryNames(query: string, entries: readonly MemoryDirectoryEntry[]): string {
+  if (!/[A-Z]/u.test(query)) return query;
   const known = new Set<string>();
   for (const entry of entries) for (const match of `${entry.title} ${entry.summary ?? ""}`.matchAll(/\b[A-Za-z][A-Za-z0-9_]{2,}\b/gu)) {
     // Internal capitals identify directory names conservatively; ordinary Title Case and acronyms stay untouched.

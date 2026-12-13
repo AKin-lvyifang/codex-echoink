@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import { createRequire } from "node:module";
+import { build } from "esbuild";
+import { JSDOM } from "jsdom";
 import ts from "typescript";
 import {
   findDynamicScriptCreations,
   patchReactDomScriptResources,
   REACT_DOM_VERSION,
+  reactDomScriptResourcesPlugin,
   SCRIPT_RESOURCE_DISABLED
 } from "./react-dom-script-resources.mjs";
 
@@ -68,3 +72,73 @@ for (const mode of ["production", "development"]) {
 assert.equal(findDynamicScriptCreations(`doc.createElement('script'); doc['createElementNS']('svg', 'script'); doc.createElement('div');`).length, 2);
 assert.equal(findDynamicScriptCreations(`${"x(),".repeat(10000)}doc.createElement('script');`).length, 1);
 console.log("PASS bundle scanner catches ordinary and namespaced script creation");
+
+// Exercise two independent renderer copies on the same document. Disposing
+// EchoInk must release its own delegates without touching its neighbor's portal.
+const require = createRequire(import.meta.url);
+for (const mode of ["production", "development"]) {
+  const dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true });
+  const { document } = dom.window;
+  const selection = new Set(), clicks = new Set();
+  function watch(target, kind, known) {
+    const add = target.addEventListener, remove = target.removeEventListener;
+    target.addEventListener = function (type, listener, options) {
+      if (type === kind) known.add(listener);
+      return add.call(this, type, listener, options);
+    };
+    target.removeEventListener = function (type, listener, options) {
+      if (type === kind) known.delete(listener);
+      return remove.call(this, type, listener, options);
+    };
+  }
+  watch(document, "selectionchange", selection);
+  watch(document.body, "click", clicks);
+  let foreignSelections = 0;
+  document.addEventListener("selectionchange", () => foreignSelections++);
+  const { outputFiles } = await build({
+    stdin: { resolveDir: process.cwd(), contents: `
+      import { createElement } from "react";
+      import { createRoot } from "react-dom/client";
+      import { createPortal, flushSync } from "react-dom";
+      export { releaseReactHostEvents } from "./src/ui/react-host-events";
+      export function mount(onClick) {
+        const root = createRoot(document.createDocumentFragment());
+        flushSync(() => root.render(createPortal(createElement("button", { onClick }, "open"), document.body)));
+        return { button: document.body.lastChild, unmount() { root.unmount(); } };
+      }` },
+    write: false, bundle: true, format: "cjs", platform: "node", target: "node22",
+    plugins: [reactDomScriptResourcesPlugin], define: { "process.env.NODE_ENV": JSON.stringify(mode) }
+  });
+  function renderer() {
+    const instance = { exports: {} };
+    new Function("module", "exports", "require", "window", "document", outputFiles[0].text)(
+      instance, instance.exports, require, dom.window, document);
+    return instance.exports;
+  }
+  try {
+    const plugin = renderer(), neighbor = renderer();
+    let a = 0, b = 0;
+    const other = neighbor.mount(() => b++);
+    for (let i = 1; i <= 3; i++) {
+      const own = plugin.mount(() => a++);
+      own.button.click();
+      assert.equal(a, i);
+      assert.equal(selection.size, 3);
+      assert.equal(clicks.size, 4);
+      own.unmount();
+      plugin.releaseReactHostEvents();
+      plugin.releaseReactHostEvents();
+      other.button.click();
+      assert.equal(b, i);
+      document.dispatchEvent(new dom.window.Event("selectionchange"));
+      assert.equal(foreignSelections, i);
+      assert.equal(selection.size, 2);
+      assert.equal(clicks.size, 2);
+    }
+    other.unmount();
+    neighbor.releaseReactHostEvents();
+    assert.equal(selection.size, 1);
+    assert.equal(clicks.size, 0);
+    console.log(`PASS ${mode}: scoped renderer teardown across three portal remounts, neighboring listeners remain active`);
+  } finally { dom.window.close(); }
+}

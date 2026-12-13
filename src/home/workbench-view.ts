@@ -1,9 +1,12 @@
 import { giftTriggerLabel, mountWorkbenchGifts } from "../ui/workbench-gifts";
+import { mapBatches } from "../core/map-batches";
+import { VisibleCards } from "../ui/visible-cards";
+import { bindRowGroups, canGroupRows, type RowGroups } from "../ui/variable-row-groups";
 import { mountWorkbenchStar } from "../ui/workbench-star";
 import { saveWorkbenchDismissal } from "./workbench-dismissals";
 import { userFacingErrorText, rawErrorText, actionFailureText } from "../core/error-copy";
 import { bindPressFeedback } from "../ui/press-feedback";
-import { ownedEl, ownedDiv } from "../ui/owned-dom";
+import { bindOwnerWindow, ownedEl, ownedDiv } from "../ui/owned-dom";
 import { openTaskMenu } from "../ui/codex-view/task-menu";
 import { changeManagedTaskStatus } from "../plugin/task-management";
 import { isImeKeyEvent, watchImeComposition, isComposingInput } from "../ui/ime-composition";
@@ -18,7 +21,7 @@ import { ItemView, Menu, Notice, TFile, WorkspaceLeaf, setIcon, setTooltip, type
 import type CodexForObsidianPlugin from "../main";
 import { GENERAL_ASSISTANT_ID, type AgentDefinition } from "../agents/types";
 import { isUserTask, localDateLabel, localTaskTime, maintenanceActivityForTask, taskCardHintSummary, taskState, taskSummary, type TaskEntry } from "../agents/task-presentation";
-import type { TaskInterruptionInfo } from "../agents/task-resume";
+import type { TaskInterruptionSummary } from "../agents/task-resume";
 import { providerFailureText } from "../harness/pi/provider-failure";
 import type { EchoInkQuestionPrompt, EchoInkTurnInteraction } from "../types/conversation-turn";
 import { createOriginButton, createOriginCheck, createOriginInput, disposeOriginControls } from "../settings/origin-controls";
@@ -33,7 +36,7 @@ import { HomeSearchService, type HomeSearchMatch } from "./home-search";
 import { isHomeNotePath } from "./home-note-visibility";
 import { formatHomeRelativeTime } from "./home-i18n";
 import { getWorkbenchDataService } from "./workbench-data";
-import type { WorkbenchDataPort, WorkbenchSignal, WorkbenchSnapshot } from "./workbench-types";
+import type { WorkbenchSignal, WorkbenchSnapshot } from "./workbench-types";
 import { answerWorkbenchQuestion, launchWorkbenchSignal } from "./task-launcher";
 import { showWorkbenchActionFailure } from "./workbench-action-feedback";
 import { openWorkbenchModule, prefillWorkbenchModule, workbenchModuleOwner, WORKBENCH_MODULES } from "./module-navigation";
@@ -60,15 +63,25 @@ import { pendingDecisions } from "../company/logic";
 import { agentLookup } from "./project-parts";
 import { workbenchProjectCard, workbenchProjectSignature, workbenchProjects } from "./workbench-projects";
 import { mountWorkbenchCloudSync, workbenchCloudSyncState } from "./cloud-sync-status";
-import { isWorkbenchPanelId, visibleWorkbenchNavigation, WORKBENCH_NAVIGATION, WORKBENCH_OVERVIEW, type WorkbenchNavigationItem, type WorkbenchPanelId } from "./workbench-navigation";
+import { fitWorkbenchModules, isWorkbenchPanelId, visibleWorkbenchNavigation, WORKBENCH_NAVIGATION, WORKBENCH_OVERVIEW, type WorkbenchNavigationItem, type WorkbenchPanelId } from "./workbench-navigation";
 import { WorkbenchModulePanel, type WorkbenchEmbeddedView } from "./workbench-module-panel";
 import type { WorkbenchNavigationId } from "../settings/workbench-navigation-settings";
+import { LifeOverview } from "./life/overview";
+import { lifeModeChoices, lifeSegments, setLifeSegmentPlayback } from "./life/segments";
+import { normalizeLifeSettings, type LifeMode } from "./life/settings";
+import { followupTodoKey, type FollowupTask } from "./life/followups";
+import { EchoInkJournalView } from "./journal-page";
 
 // Preserve existing desktop workspace restoration; the old view has its own ID.
 export const VIEW_TYPE_ECHOINK_WORKBENCH = "codex-echoink-home";
 type TaskGroups = Record<"interrupted" | "waiting" | "running" | "completed", TaskEntry[]>;
+type TaskRow = { kind: "task"; entry: TaskEntry } | { kind: "linking"; task: Readonly<KnowledgeLinkingTask> } | { kind: "diary"; items: readonly DiaryItem[] };
+type TaskProjection = CodexForObsidianPlugin["readPiConversationProjection"];
+type WindowFrame = { owner: Window; id: number };
 let viewId = 0;
 export const WORKBENCH_NAVIGATION_DELAY_MS = 240;
+const WORKBENCH_REFRESH_DEBOUNCE_MS = 100;
+const WORKBENCH_REFRESH_MAX_WAIT_MS = 1_000;
 const isProNavigation = (id: WorkbenchPanelId): boolean => id === "experts" || id === "news" || (id !== "overview" && isProWorkbenchModule(id));
 
 function latestMaintenanceActivities(activities: readonly Readonly<MaintenanceActivity>[], entries: readonly TaskEntry[] = []): Map<string, Readonly<MaintenanceActivity>> {
@@ -134,8 +147,12 @@ export class EchoInkWorkbenchView extends ItemView {
   private diaryReviewOpen = false;
   private onboardingHistoryReady = false;
   private readonly onboardingChecks = new Map<string, string>();
-  private navObserver?: ResizeObserver;
-  private navFrame?: number;
+  private stopNavObserver?: () => void;
+  private navFrame?: WindowFrame;
+  private navigationDirty = true;
+  private signalFrame?: WindowFrame;
+  private renderedSignals: readonly WorkbenchSignal[] = [];
+  private readonly rowInputs = new WeakMap<HTMLElement, string>();
   private navigationInFlight = false;
   private navigationDelay: { owner: Window; id: number; cancel(): void } | null = null;
   private readonly navigationAnimations = new Map<HTMLButtonElement, () => void>();
@@ -143,7 +160,7 @@ export class EchoInkWorkbenchView extends ItemView {
   private navigationSignature = "";
   private memoryNotice: VaultMemoryNotice | null = null;
   private memoryError: string | null = null;
-  private readonly port: WorkbenchDataPort;
+  private readonly port: ReturnType<typeof getWorkbenchDataService>;
   private readonly searchService: HomeSearchService;
   private readonly id = `echoink-workbench-${++viewId}`;
   private foreground: ForegroundView | null = null;
@@ -151,22 +168,25 @@ export class EchoInkWorkbenchView extends ItemView {
   private giftControl?: ReturnType<typeof mountWorkbenchGifts>;
   private starControl?: ReturnType<typeof mountWorkbenchStar>;
   private unsubscribers: (() => void)[] = [];
-  private refreshTimer: number | null = null;
-  private clockTimer: number | null = null;
+  private refreshTimer: (WindowFrame & { dueAt: number }) | null = null;
+  private clockTimer: WindowFrame | null = null;
   private refreshVersion = 0;
-  private refreshPending = false;
+  private refreshPending: "immediate" | { dueAt: number; deadline: number } | null = null;
   private languagePending = false;
   private refreshFlight: Promise<void> | null = null;
   private entries: readonly TaskEntry[] | null = null;
   private snapshot: WorkbenchSnapshot | null = null;
+  private openingTodos?: WorkbenchSnapshot["todayTodos"];
   private knowledgeSource?: KnowledgeActivitySource;
   private linkingTask: Readonly<KnowledgeLinkingTask> | null = null;
   private knowledgeUnsubscribe?: () => void;
   private maintenanceActivities: readonly Readonly<MaintenanceActivity>[] = [];
   private maintenance = new Map<string, Readonly<MaintenanceActivity>>();
-  private interruptions = new Map<string, TaskInterruptionInfo | null>();
+  private interruptions = new Map<string, TaskInterruptionSummary | null>();
   private interruptionRevisions = new Map<string, string>();
   private interruptionErrors = new Set<string>();
+  private previewCards?: VisibleCards;
+  private completedGroups?: RowGroups<TaskRow>;
   private readonly completedPreviews = new Map<string, { revision: string; text?: string; type?: WorkbenchResultType; error?: string }>();
   private readonly taskCardBodies = new Map<HTMLElement, HTMLElement>();
   private taskError = "";
@@ -182,6 +202,11 @@ export class EchoInkWorkbenchView extends ItemView {
   private searchIndex = -1;
   /** What sits below the navigation: the overview or one module page. Part of the view state, so Obsidian's back/forward step through it. */
   private panelId: WorkbenchPanelId = WORKBENCH_OVERVIEW.id;
+  private lifeMode: LifeMode = "work";
+  private lifeOverview: LifeOverview | null = null;
+  private lifeHost: HTMLElement | null = null;
+  private workProjectionDirty = true;
+  private modeSegments?: ReturnType<typeof lifeSegments<LifeMode>>;
   private panelToken = 0;
   private modulePanel: WorkbenchModulePanel | null = null;
   private panelHost: HTMLElement | null = null;
@@ -189,7 +214,7 @@ export class EchoInkWorkbenchView extends ItemView {
   private panelFailed: WorkbenchPanelId | null = null;
   private companyService: CompanyService | null = null;
   private companyUnsubscribe?: () => void;
-  private syncUnsubscribe?: () => void;
+  private lastSurfaceNotice = -Infinity;
   private cloudSyncDispose?: () => void;
   private readonly companyInteractions: CompanyInteractionController;
 
@@ -223,6 +248,7 @@ export class EchoInkWorkbenchView extends ItemView {
     this.pressFeedbackDispose?.(); this.pressFeedbackDispose = bindPressFeedback(this.contentEl);
     this.register(watchImeComposition(this.contentEl));
     this.closed = false;
+    this.lifeMode = this.plugin.settings.workbenchLife?.defaultMode ?? "work";
     this.contentEl.addClass("echoink-workbench");
     this.contentEl.tabIndex = -1;
     this.renderShell();
@@ -236,7 +262,7 @@ export class EchoInkWorkbenchView extends ItemView {
     this.unsubscribers.push(this.port.subscribe(() => this.scheduleRefresh()));
     this.unsubscribers.push(service.subscribe({ refresh: (_id, _message, shellChanged = true) => {
       if (!shellChanged) return;
-      if (this.plugin.settings.workbenchOnboardingDismissed) { this.syncGuideVisibility(); this.renderReminders(); }
+      if (this.active() && this.plugin.settings.workbenchOnboardingDismissed) { this.syncGuideVisibility(); this.renderReminders(); }
       this.scheduleRefresh();
     }, clearAcceptedDraft() {}, isTaskVisible: () => false }));
     this.registerDomEvent(this.contentEl, "keydown", event => this.handleKeys(event));
@@ -263,12 +289,15 @@ export class EchoInkWorkbenchView extends ItemView {
   async onClose(): Promise<void> {
     this.pressFeedbackDispose?.(); this.pressFeedbackDispose = undefined;
     this.closed = true; this.refreshVersion++;
+    this.lifeOverview?.dispose();
+    this.lifeOverview = null;
+    this.lifeHost = null;
+    this.modeSegments = undefined;
     this.foreground?.dispose(); this.foreground = null;
     this.disposeHeader();
     for (const unsubscribe of this.unsubscribers.splice(0)) unsubscribe();
     this.knowledgeUnsubscribe?.(); this.knowledgeUnsubscribe = undefined; this.knowledgeSource = undefined; this.maintenanceActivities = []; this.maintenance.clear(); this.linkingTask = null;
     this.companyUnsubscribe?.(); this.companyUnsubscribe = undefined; this.companyService = null;
-    this.syncUnsubscribe?.(); this.syncUnsubscribe = undefined;
     this.companyInteractions.dispose();
     this.clearTimers(); this.stopSearchWork();
     this.panelToken++;
@@ -277,33 +306,61 @@ export class EchoInkWorkbenchView extends ItemView {
     this.disposeControls(this.contentEl); this.contentEl.empty(); this.contentEl.removeClass("echoink-workbench");
   }
   private clearTimers(): void {
-    const win = this.contentEl.ownerDocument.defaultView;
-    if (this.refreshTimer !== null) win?.clearTimeout(this.refreshTimer);
-    if (this.clockTimer !== null) win?.clearTimeout(this.clockTimer);
-    this.refreshTimer = this.clockTimer = null;
+    this.stopPreviewCards();
+    this.clearRefreshTimer();
+    this.clockTimer?.owner.clearTimeout(this.clockTimer.id);
+    this.clockTimer = null;
+    this.clearSignalFrame();
+  }
+  private clearSignalFrame(): void {
+    this.signalFrame?.owner.cancelAnimationFrame(this.signalFrame.id); this.signalFrame = undefined;
+  }
+  private clearRefreshTimer(): void {
+    this.refreshTimer?.owner.clearTimeout(this.refreshTimer.id);
+    this.refreshTimer = null;
   }
   private foregroundChanged(active: boolean): void {
     if (this.closed) return;
+    setLifeSegmentPlayback(this.contentEl, active);
+    this.syncPanelVisibility();
     this.weatherStage?.setActive(active);
     this.giftControl?.refresh();
     this.starControl?.refresh();
     if (!active) {
       this.clearNavigationPlayback();
-      this.clearTimers(); this.stopSearchWork(); this.refreshVersion++; this.refreshPending = true;
+      this.navFrame?.owner.cancelAnimationFrame(this.navFrame.id); this.navFrame = undefined;
+      this.clearTimers(); this.stopSearchWork(); this.refreshVersion++; this.refreshPending = "immediate";
       return;
     }
     void this.plugin.releaseUpdate.checkIfStale(this.plugin.manifest.version);
     if (this.languagePending) { this.languagePending = false; void this.refreshLanguage(); return; }
     this.renderReminders();
+    this.scheduleNav(true);
     this.scheduleRefresh(0);
     if (this.searchOpen) this.scheduleSearch();
   }
-  private scheduleRefresh(delay = 100): void {
-    this.refreshPending = true;
-    if (!this.active()) return;
-    const win = this.contentEl.ownerDocument.defaultView;
-    if (this.refreshTimer !== null) win?.clearTimeout(this.refreshTimer);
-    this.refreshTimer = win?.setTimeout(() => { this.refreshTimer = null; void this.refresh(); }, delay) ?? null;
+  private scheduleRefresh(delay = WORKBENCH_REFRESH_DEBOUNCE_MS): void {
+    if (this.closed) return;
+    const owner = this.contentEl.ownerDocument.defaultView;
+    if (!owner) return;
+    if (delay === 0) {
+      this.refreshPending = "immediate";
+    } else if (this.refreshPending !== "immediate") {
+      const now = owner.performance.now();
+      const deadline = this.refreshPending?.deadline ?? now + WORKBENCH_REFRESH_MAX_WAIT_MS;
+      this.refreshPending = { dueAt: Math.min(now + delay, deadline), deadline };
+    }
+    this.armRefreshTimer();
+  }
+  private armRefreshTimer(): void {
+    if (this.refreshFlight || !this.refreshPending || !this.active()) return;
+    const owner = this.contentEl.ownerDocument.defaultView;
+    if (!owner) return;
+    const dueAt = this.refreshPending === "immediate" ? 0 : this.refreshPending.dueAt;
+    if (this.refreshTimer?.owner === owner && this.refreshTimer.dueAt === dueAt) return;
+    this.clearRefreshTimer();
+    const wait = Math.max(0, Math.ceil(dueAt - owner.performance.now()));
+    this.refreshTimer = { owner, dueAt, id: owner.setTimeout(() => { this.refreshTimer = null; void this.refresh(); }, wait) };
   }
   private observeKnowledgeActivity(): void {
     const source = this.plugin.getKnowledgeActivitySource?.();
@@ -317,7 +374,7 @@ export class EchoInkWorkbenchView extends ItemView {
       this.linkingTask = snapshot.linking ?? [snapshot.primary, snapshot.other].find(activity => activity?.kind === "linking")?.task ?? null;
       this.maintenanceActivities = snapshot.maintenance;
       this.maintenance = latestMaintenanceActivities(this.maintenanceActivities, this.entries ?? []);
-      if (this.active()) this.render(); else this.refreshPending = true;
+      if (this.active()) this.render(); else this.refreshPending = "immediate";
     });
   }
   /** The company service can load after the workbench opens; render() re-checks it. */
@@ -325,8 +382,8 @@ export class EchoInkWorkbenchView extends ItemView {
     const service = this.plugin.companyService;
     if (service === this.companyService) return;
     this.companyUnsubscribe?.(); this.companyUnsubscribe = undefined; this.companyService = service;
-    if (service) this.companyUnsubscribe = service.subscribe(() => { if (this.active()) this.render(); else this.refreshPending = true; });
-    if (!this.syncUnsubscribe && this.plugin.syncOverview) this.syncUnsubscribe = this.plugin.syncOverview.subscribe(() => { if (this.active()) this.render(); else this.refreshPending = true; });
+    if (service) this.companyUnsubscribe = service.subscribe(() => { if (this.active()) this.render(); else this.refreshPending = "immediate"; });
+    // SyncOverview already notifies every home surface through the plugin host.
   }
   private renderProjects(): void {
     this.watchCompany();
@@ -402,14 +459,31 @@ export class EchoInkWorkbenchView extends ItemView {
     return activity ? maintenanceTaskStatus(activity) : taskState(entry);
   }
   async refresh(): Promise<void> {
-    if (!this.active()) { this.refreshPending = true; return; }
-    if (this.refreshFlight) { this.refreshPending = true; return this.refreshFlight; }
-    this.refreshPending = false;
+    if (!this.active()) { this.refreshPending = "immediate"; return; }
+    if (this.refreshFlight) { this.refreshPending = "immediate"; return this.refreshFlight; }
+    this.clearRefreshTimer();
+    this.stopPreviewCards();
+    this.refreshPending = null;
     const version = ++this.refreshVersion;
     this.observeKnowledgeActivity();
     const now = Date.now();
+    const projections = new Map<string, ReturnType<TaskProjection>>();
+    const readProjection: TaskProjection = id => {
+      let promise = projections.get(id);
+      if (!promise) { promise = this.plugin.readPiConversationProjection(id); projections.set(id, promise); }
+      return promise;
+    };
     this.refreshFlight = (async () => {
-      const [tasks, snapshot, memory, memoryError] = await Promise.allSettled([this.plugin.listAgentTaskEntries(), this.port.load(now), this.plugin.getVaultMemoryNotice?.(), this.plugin.getVaultMemoryError?.()]);
+      const taskEntries = this.plugin.listPiConversations();
+      const firstOpen = this.snapshot === null;
+      this.openingTodos = undefined;
+      const taskList = this.plugin.listAgentTaskEntries(false, taskEntries);
+      const localItems = Promise.allSettled([this.port.load(now, taskEntries, firstOpen ? todos => {
+        // Use the actual to-do result above the first task, so the loading
+        // placeholder does not later shift the controls under the pointer.
+        if (this.active() && version === this.refreshVersion) this.openingTodos = todos;
+      } : undefined)]);
+      const [tasks, memory, memoryError] = await Promise.allSettled([taskList, this.plugin.getVaultMemoryNotice?.(), this.plugin.getVaultMemoryError?.()]);
       if (!this.active() || version !== this.refreshVersion) return;
       if (memory.status === "fulfilled") this.memoryNotice = memory.value ?? null;
       if (memoryError.status === "fulfilled") this.memoryError = memoryError.value ?? null;
@@ -417,40 +491,65 @@ export class EchoInkWorkbenchView extends ItemView {
         this.entries = tasks.value;
         this.maintenance = latestMaintenanceActivities(this.maintenanceActivities, this.entries);
         this.taskError = "";
-        await this.syncOnboardingHistory(version);
+        await this.syncOnboardingHistory(version, readProjection);
         if (!this.active() || version !== this.refreshVersion) return;
       }
       else this.taskError = rawErrorText(tasks.reason);
+
+      // Tasks are independent of the Inbox/Wiki scan. On a cold open show
+      // usable cards on the next frame if the rest of the overview is slow.
+      const owner = this.contentEl.ownerDocument.defaultView;
+      if (firstOpen && owner && this.entries?.length && this.panelId === WORKBENCH_OVERVIEW.id) {
+        let id = 0;
+        const frame = new Promise<null>(resolve => { id = owner.requestAnimationFrame(() => resolve(null)); });
+        if (await Promise.race([localItems, frame]) !== null) owner.cancelAnimationFrame(id);
+        else if (this.active() && version === this.refreshVersion) this.render(now);
+      }
+      const [snapshot] = await localItems;
+      if (!this.active() || version !== this.refreshVersion) return;
+      this.openingTodos = undefined;
       if (snapshot.status === "fulfilled") { this.snapshot = snapshot.value; this.dataError = ""; }
       else this.dataError = rawErrorText(snapshot.reason);
       const groups = tasks.status === "fulfilled" ? this.taskGroups(now) : undefined;
       const interrupted = groups?.interrupted ?? [];
       const unread = interrupted.filter(entry => {
-        const changed = this.interruptionRevisions.get(entry.conversationId) !== this.interruptionRevision(entry) || this.interruptionErrors.has(entry.conversationId);
-        if (changed) { this.interruptions.delete(entry.conversationId); this.interruptionErrors.delete(entry.conversationId); }
-        return changed;
+        const id = entry.conversationId;
+        if (this.interruptionRevisions.get(id) === this.interruptionRevision(entry) && !this.interruptionErrors.has(id)) return false;
+        this.interruptions.delete(id);
+        this.interruptionRevisions.delete(id);
+        this.interruptionErrors.delete(id);
+        return this.olderUnfinishedExpanded || this.isRecentInterruption(entry, now);
       });
       if (tasks.status === "fulfilled") {
         const ids = new Set(interrupted.map(entry => entry.conversationId));
         for (const id of this.interruptions.keys()) if (!ids.has(id)) { this.interruptions.delete(id); this.interruptionRevisions.delete(id); this.interruptionErrors.delete(id); }
+        for (const id of this.interruptionErrors) if (!ids.has(id)) this.interruptionErrors.delete(id);
         const completedIds = new Set(groups!.completed.map(entry => entry.conversationId));
         for (const id of this.completedPreviews.keys()) if (!completedIds.has(id)) this.completedPreviews.delete(id);
       }
       this.render(now);
       // Previews and interruption details only feed the overview cards; they load when it is showing.
-      if (this.panelId !== WORKBENCH_OVERVIEW.id) return;
+      if (!this.isOverviewCurrent(version)) return;
       await Promise.all([
-        this.loadCompletedPreviews(groups?.completed ?? [], version, now),
+        this.loadCompletedPreviews(groups?.completed ?? [], version, now, projections),
         (async () => {
           if (!unread.length) return;
-          const records = await Promise.allSettled(unread.map(entry => this.plugin.readTaskInterruption(entry.conversationId)));
-          if (!this.active() || version !== this.refreshVersion) return;
-          records.forEach((result, index) => {
-            const entry = unread[index], id = entry.conversationId;
-            if (result.status === "fulfilled") { this.interruptions.set(id, result.value); this.interruptionRevisions.set(id, this.interruptionRevision(entry)); }
-            else this.interruptionErrors.add(id);
+          const current = () => this.isOverviewCurrent(version);
+          await mapBatches(unread, 3, async entry => {
+            if (!current() || (!this.olderUnfinishedExpanded && !this.isRecentInterruption(entry, now))) return;
+            const id = entry.conversationId;
+            try {
+              const info = this.maintenance.has(id)
+                ? await this.plugin.readTaskInterruption(id)
+                : await this.plugin.readTaskInterruptionSummary(entry);
+              if (!current()) return;
+              this.interruptions.set(id, info);
+              this.interruptionRevisions.set(id, this.interruptionRevision(entry));
+            } catch {
+              if (current()) this.interruptionErrors.add(id);
+            }
           });
-          this.render(now);
+          if (current()) this.render(now);
         })()
       ]);
     })().catch(error => {
@@ -458,14 +557,14 @@ export class EchoInkWorkbenchView extends ItemView {
     }).finally(() => {
       this.refreshFlight = null;
       if (this.active()) {
-        if (this.refreshPending) this.scheduleRefresh(0);
+        if (this.refreshPending) this.armRefreshTimer();
         else this.scheduleClock();
       }
     });
     return this.refreshFlight;
   }
   async refreshLanguage(): Promise<void> {
-    if (!this.active()) { this.languagePending = true; this.refreshPending = true; return; }
+    if (!this.active()) { this.languagePending = true; this.refreshPending = "immediate"; return; }
     const query = this.searchOpen ? (this.field("search-input") as HTMLInputElement).value : null;
     this.stopSearchWork(); this.renderShell(); this.render();
     if (query !== null) { (this.field("search-input") as HTMLInputElement).value = query; this.openSearch(); }
@@ -473,16 +572,34 @@ export class EchoInkWorkbenchView extends ItemView {
   }
   refreshIfSettingsChanged(): void {
     this.syncModuleEntry();
-    this.refreshHomeSurfaces();
+    // Keep the first change immediate. Bulk sync and repeated service notices
+    // share the same bounded wait as file changes, without delaying handoffs.
+    const now = this.contentEl.ownerDocument.defaultView?.performance.now() ?? 0;
+    const elapsed = now - this.lastSurfaceNotice;
+    this.lastSurfaceNotice = now;
+    this.refreshHomeSurfaces(elapsed >= 0 && elapsed < WORKBENCH_REFRESH_DEBOUNCE_MS);
     void this.embeddedModuleView()?.refreshIfSettingsChanged?.();
   }
   /** Returns to the overview, as the workbench entry points (ribbon, startup, a module tab's back button) expect. */
   async showOverview(): Promise<void> { await this.navigatePanel(WORKBENCH_OVERVIEW.id); }
-  refreshHomeSurfaces(): void { if (this.snapshot && !this.closed) this.renderSignals(); this.scheduleRefresh(0); }
+  refreshHomeSurfaces(batched = false): void {
+    if (this.snapshot?.signals.length && this.panelId === WORKBENCH_OVERVIEW.id && !this.signalFrame && this.active()) {
+      const owner = this.contentEl.ownerDocument.defaultView;
+      if (owner) this.signalFrame = { owner, id: owner.requestAnimationFrame(() => {
+        this.signalFrame = undefined;
+        if (!this.active() || this.panelId !== WORKBENCH_OVERVIEW.id) return;
+        const remaining = this.remainingSignals(this.snapshot?.signals ?? []);
+        if (remaining.length !== this.renderedSignals.length || remaining.some((signal, i) => this.renderedSignals[i] !== signal)) {
+          this.renderSignals(remaining);
+        }
+      }) };
+    }
+    this.scheduleRefresh(batched ? WORKBENCH_REFRESH_DEBOUNCE_MS : 0);
+  }
   private scheduleClock(): void {
     if (!this.active()) return;
-    const win = this.contentEl.ownerDocument.defaultView;
-    if (this.clockTimer !== null) win?.clearTimeout(this.clockTimer);
+    const owner = this.contentEl.ownerDocument.defaultView;
+    this.clockTimer?.owner.clearTimeout(this.clockTimer.id);
     const now = Date.now(), date = new Date(now);
     const targets = [new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime()];
     const evening = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 18).getTime();
@@ -490,8 +607,8 @@ export class EchoInkWorkbenchView extends ItemView {
     if (this.snapshot?.nextRefreshAt && this.snapshot.nextRefreshAt > now) targets.push(this.snapshot.nextRefreshAt);
     const diaryRefreshAt = diaryHomeSummary(this.plugin.diaryOrganizer?.engine.getState().items ?? [], now).nextRefreshAt;
     if (diaryRefreshAt && diaryRefreshAt > now) targets.push(diaryRefreshAt);
-    if (this.entries?.some(entry => entry.status === "active" && !this.maintenance.has(entry.conversationId) && taskState(entry) === "running")) targets.push(now + 60_000);
-    this.clockTimer = win?.setTimeout(() => { this.clockTimer = null; this.scheduleRefresh(0); }, Math.max(1, Math.min(...targets) - now + 25)) ?? null;
+    if (this.lifeMode === "work" && this.entries?.some(entry => entry.status === "active" && !this.maintenance.has(entry.conversationId) && taskState(entry) === "running")) targets.push(now + 60_000);
+    this.clockTimer = owner ? { owner, id: owner.setTimeout(() => { this.clockTimer = null; this.scheduleRefresh(0); }, Math.max(1, Math.min(...targets) - now + 25)) } : null;
   }
 
   private button(parent: HTMLElement, text: string, key: string, action: () => unknown, variant: "primary" | "secondary" | "tertiary" | "icon" = "secondary", icon?: string): HTMLButtonElement {
@@ -549,6 +666,9 @@ export class EchoInkWorkbenchView extends ItemView {
   }
   private renderShell(): void {
     this.disposeHeader();
+    this.lifeOverview?.dispose();
+    this.lifeOverview = null;
+    this.workProjectionDirty = true;
     // The module page outlives a shell redraw (language change); detach it before its controls could be disposed.
     this.panelHost?.remove();
     this.disposeControls(this.contentEl); this.contentEl.empty(); this.searchOpen = false;
@@ -557,12 +677,15 @@ export class EchoInkWorkbenchView extends ItemView {
     const titles = header.createDiv({ cls: "wb-heading" });
     titles.createEl("h1", { text: this.t("工作台", "Workbench") });
     titles.createEl("time", { cls: "wb-date", attr: { "data-wb": "date" } });
-    const nav = header.createEl("nav", { cls: "wb-modules", attr: { "data-wb": "modules", "aria-labelledby": `${this.id}-nav-label` } });
-    header.createSpan({ cls: "echoink-sr-only", text: this.t("插件导航", "Modules"), attr: { id: `${this.id}-nav-label` } });
-    this.renderNavigationButtons(nav);
+    this.modeSegments = lifeSegments(header, this.t("工作台模式", "Workbench mode"), lifeModeChoices(this.language !== "en", true), this.lifeMode, mode => {
+      this.setLifeMode(mode);
+      if (this.panelId !== WORKBENCH_OVERVIEW.id) void this.showOverview().catch(error => showWorkbenchActionFailure(this.plugin, error));
+    });
+    this.modeSegments.element.addClass("wb-mode-switch");
     this.weatherStage = new WorkbenchWeatherStage(header, this.plugin, state => {
       const key = { unfinished: "interrupted", waiting: "waiting", working: "running", done: "completed", idle: "" }[state];
       const reveal = () => {
+        this.setLifeMode("work");
         const section = this.field("groups").querySelector<HTMLElement>(`[data-wb-group="${key}"]`);
         section?.scrollIntoView({ block: "start", behavior: this.contentEl.ownerDocument.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
         section?.querySelector<HTMLElement>("h2")?.focus({ preventScroll: true });
@@ -570,7 +693,8 @@ export class EchoInkWorkbenchView extends ItemView {
       // The task groups live in the overview; bring it back first when a module page is showing.
       if (this.panelId === WORKBENCH_OVERVIEW.id) reveal();
       else void this.navigatePanel(WORKBENCH_OVERVIEW.id).then(reveal).catch(error => showWorkbenchActionFailure(this.plugin, error));
-    }, () => this.scheduleNav());
+    });
+    this.weatherStage.setLifeMode(this.lifeMode === "life");
     if (this.foreground) this.weatherStage.setActive(this.active());
     const actions = header.createDiv({ cls: "wb-header-actions" });
     actions.dataset.wb = "header-actions";
@@ -587,6 +711,9 @@ export class EchoInkWorkbenchView extends ItemView {
       canShow: () => this.active() && this.panelId === WORKBENCH_OVERVIEW.id && !this.searchOpen &&
         !this.plugin.isWorkbenchStarBlocked() && !actions.ownerDocument.querySelector(".modal-container, dialog[open]")
     });
+    const nav = header.createEl("nav", { cls: "wb-modules", attr: { "data-wb": "modules", "aria-labelledby": `${this.id}-nav-label` } });
+    header.createSpan({ cls: "echoink-sr-only", text: this.t("插件导航", "Modules"), attr: { id: `${this.id}-nav-label` } });
+    this.renderNavigationButtons(nav);
     // Search opens right under the navigation, on the overview and on module pages alike.
     this.renderSearchShell(page);
     const overview = page.createDiv({ cls: "wb-overview", attr: { "data-wb": "overview" } });
@@ -594,11 +721,25 @@ export class EchoInkWorkbenchView extends ItemView {
     overview.createDiv({ attr: { "data-wb": "memory-notice", "aria-live": "polite" } });
     overview.createDiv({ cls: "wb-status", attr: { "data-wb": "status", "aria-live": "polite" } });
     overview.createDiv({ attr: { "data-wb": "reminders", "aria-live": "polite" } }).hidden = true;
-    const Observer = this.contentEl.ownerDocument.defaultView?.ResizeObserver;
-    if (Observer) { this.navObserver = new Observer(() => this.scheduleNav()); this.navObserver.observe(header); this.navObserver.observe(actions); this.navObserver.observe(this.weatherStage.element); }
-    void this.contentEl.ownerDocument.fonts?.ready.then(() => this.scheduleNav());
+    this.stopNavObserver = bindOwnerWindow(nav, win => {
+      let width = -1;
+      const observer = win.ResizeObserver ? new win.ResizeObserver(entries => {
+        const next = entries[0]?.contentRect.width;
+        if (next !== undefined && next !== width) { width = next; this.scheduleNav(true); }
+      }) : undefined;
+      observer?.observe(nav);
+      this.scheduleNav(true);
+      return () => {
+        observer?.disconnect();
+        this.navFrame?.owner.cancelAnimationFrame(this.navFrame.id);
+        this.navFrame = undefined;
+      };
+    });
+    void this.contentEl.ownerDocument.fonts?.ready.then(() => { if (nav.isConnected) this.scheduleNav(true); });
     overview.createDiv({ cls: "wb-groups", attr: { "data-wb": "groups" } });
     overview.createDiv({ cls: "wb-empty", text: this.t("暂时没有待处理的事", "Nothing to handle right now"), attr: { "data-wb": "empty" } }).hidden = true;
+    this.lifeHost = page.createDiv({ cls: "echoink-life-overview" });
+    this.lifeHost.hidden = true;
     const firstMount = !this.panelHost;
     if (this.panelHost) page.appendChild(this.panelHost);
     else {
@@ -613,6 +754,26 @@ export class EchoInkWorkbenchView extends ItemView {
     this.render();
   }
 
+  private mountLife(root: HTMLElement): void {
+    this.lifeOverview = new LifeOverview(root, this.plugin, {
+      work: () => this.setLifeMode("work"),
+      open: id => { void this.openTask(id).catch(error => showWorkbenchActionFailure(this.plugin, error)); },
+      answer: (entry, questionId, optionId) => { void this.runAction(`answer-${entry.conversationId}`, () => answerWorkbenchQuestion(this.plugin, entry, questionId, optionId)); },
+      complete: todo => { void this.runAction(this.todoKey(todo), () => this.plugin.getTodoStore().toggleDone(todo, true)); },
+      journal: () => { void this.selectModule("journal").catch(error => showWorkbenchActionFailure(this.plugin, error)); },
+      persona: month => {
+        void this.selectModule("journal").then(async () => {
+          const view = this.embeddedModuleView();
+          if (view instanceof EchoInkJournalView) await view.openPersonaMonth(month);
+        }).catch(error => showWorkbenchActionFailure(this.plugin, error));
+      },
+      slice: id => {
+        const opening = id === "memory" ? this.plugin.activateMemoryView() : this.selectModule(id);
+        void opening.catch(error => showWorkbenchActionFailure(this.plugin, error));
+      }
+    });
+  }
+
   private createModulePanel(host: HTMLElement): WorkbenchModulePanel { return new WorkbenchModulePanel(host, this.leaf, this.plugin); }
   /** Overview first and fixed, then the user's order from settings; the More button collects what does not fit. */
   private renderNavigationButtons(nav: HTMLElement): void {
@@ -620,6 +781,7 @@ export class EchoInkWorkbenchView extends ItemView {
     this.disposeControls(nav); nav.empty();
     const items = visibleWorkbenchNavigation(this.plugin);
     this.navigationSignature = this.navigationKey(items);
+    this.navigationDirty = true;
     for (const module of [WORKBENCH_OVERVIEW, ...items]) this.moduleButton(nav, module);
     this.navigationButton(nav, this.t("更多", "More"), "module-more", "ellipsis", () => this.openMoreModules(), 0).dataset.wb = "module-more";
     this.syncNavigationSelection();
@@ -654,48 +816,43 @@ export class EchoInkWorkbenchView extends ItemView {
     this.starControl?.dispose(); this.starControl = undefined;
     this.cloudSyncDispose?.(); this.cloudSyncDispose = undefined;
     this.clearNavigationPlayback();
-    this.navObserver?.disconnect(); this.navObserver = undefined;
-    if (this.navFrame !== undefined) this.contentEl.ownerDocument.defaultView?.cancelAnimationFrame(this.navFrame);
+    this.stopNavObserver?.(); this.stopNavObserver = undefined;
+    this.navFrame?.owner.cancelAnimationFrame(this.navFrame.id);
     this.navFrame = undefined; this.weatherStage?.dispose(); this.weatherStage = undefined;
   }
-  private scheduleNav(): void {
-    if (this.closed || this.navFrame !== undefined) return;
-    this.navFrame = this.contentEl.ownerDocument.defaultView?.requestAnimationFrame(() => { this.navFrame = undefined; this.fitNavigation(); this.syncTaskCardFeedback(); });
+  private scheduleNav(invalidate = false): void {
+    if (invalidate) this.navigationDirty = true;
+    if (!this.navigationDirty || this.navFrame !== undefined || !this.active()) return;
+    const owner = this.contentEl.ownerDocument.defaultView;
+    if (owner) this.navFrame = { owner, id: owner.requestAnimationFrame(() => { this.navFrame = undefined; this.fitNavigation(); }) };
   }
   private fitNavigation(): void {
-    if (this.closed || !this.active()) return;
+    if (!this.navigationDirty || !this.active()) return;
+    this.navigationDirty = false;
     const nav = this.field("modules"), more = this.field("module-more");
-    const header = nav.closest<HTMLElement>(".wb-header")!;
-    // Always retry with the full layout so weather returns when space becomes available.
-    header.classList.remove("is-weather-condensed"); header.style.removeProperty("column-gap");
-    const buttons = Array.from(nav.querySelectorAll<HTMLButtonElement>("button[data-module]"));
-    buttons.forEach(button => { button.hidden = false; }); more.hidden = true; this.overflowModules = [];
-    if (!nav.getBoundingClientRect().width) return;
-    const gap = Number.parseFloat(this.contentEl.ownerDocument.defaultView!.getComputedStyle(nav).columnGap) || 4;
-    const total = () => { const shown = buttons.filter(button => !button.hidden); return shown.reduce((sum, button) => sum + button.getBoundingClientRect().width, 0) + Math.max(0, shown.length - 1) * gap; };
-    // Subpixel layout rounding must not hide a module that otherwise fits.
-    const fits = (width: number) => width <= nav.getBoundingClientRect().width + .5;
-    if (fits(total())) return;
-    header.classList.add("is-weather-condensed");
-    if (fits(total())) return;
-    more.hidden = false;
-    const moreWidth = more.getBoundingClientRect().width;
-    const firstWithMore = (buttons[0]?.getBoundingClientRect().width ?? 0) + gap + moreWidth;
-    if (!fits(firstWithMore)) {
-      // At narrow English widths, reclaim the two column gaps before losing the first item.
-      const columnGap = Number.parseFloat(this.contentEl.ownerDocument.defaultView!.getComputedStyle(header).columnGap) || 0;
-      header.style.columnGap = `${Math.max(0, columnGap - (firstWithMore - nav.getBoundingClientRect().width) / 2)}px`;
-    }
-    // The overview stays in place; later entries move into More from the end.
-    for (let i = buttons.length - 1; i >= 1 && !fits(total() + moreWidth + gap); i--) {
-      buttons[i].hidden = true;
-      const id = buttons[i].dataset.module;
-      const item = WORKBENCH_NAVIGATION.find(module => module.id === id);
-      if (item) this.overflowModules.unshift(item);
-    }
-    this.syncNavigationSelection();
     const focused = this.contentEl.ownerDocument.activeElement;
-    if (buttons.some(button => button.hidden && button === focused)) (more as HTMLButtonElement).focus();
+    const buttons = Array.from(nav.querySelectorAll<HTMLButtonElement>("button[data-module]"));
+    buttons.forEach(button => { button.hidden = false; }); more.hidden = false;
+    const widths = buttons.map(button => button.getBoundingClientRect().width);
+    const moreWidth = more.getBoundingClientRect().width;
+    const gap = Number.parseFloat(this.contentEl.ownerDocument.defaultView!.getComputedStyle(nav).columnGap) || 4;
+    const available = nav.getBoundingClientRect().width;
+    if (!available && !moreWidth && widths.every(width => width === 0)) {
+      more.hidden = true;
+      this.overflowModules = [];
+      this.syncNavigationSelection();
+      return;
+    }
+    const visible = fitWorkbenchModules(widths, gap, available, moreWidth);
+    const overflow = buttons.slice(visible);
+    this.overflowModules = overflow.flatMap(button => {
+      button.hidden = true;
+      const item = WORKBENCH_NAVIGATION.find(module => module.id === button.dataset.module);
+      return item ? [item] : [];
+    });
+    more.hidden = !overflow.length;
+    this.syncNavigationSelection();
+    if (overflow.some(button => button === focused)) more.focus();
   }
   /** The current entry keeps a selected state; when it sits in More, More carries it. */
   private syncNavigationSelection(): void {
@@ -717,7 +874,7 @@ export class EchoInkWorkbenchView extends ItemView {
       .onClick(event => { void this.selectModule(module.id, event instanceof MouseEvent && (event.metaKey || event.ctrlKey)).catch(error => showWorkbenchActionFailure(this.plugin, error)); }));
     const box = this.field("module-more").getBoundingClientRect(); menu.showAtPosition({ x: box.left, y: box.bottom });
   }
-  private async syncOnboardingHistory(version: number): Promise<void> {
+  private async syncOnboardingHistory(version: number, readProjection: TaskProjection): Promise<void> {
     const settings = this.plugin.settings;
     const dismiss = async () => {
       this.onboardingHistoryReady = true;
@@ -734,7 +891,7 @@ export class EchoInkWorkbenchView extends ItemView {
     let failed = false;
     for (let offset = 0; offset < unread.length; offset += 4) {
       const batch = unread.slice(offset, offset + 4);
-      const results = await Promise.allSettled(batch.map(([id]) => this.plugin.readPiConversationProjection(id)));
+      const results = await Promise.allSettled(batch.map(([id]) => readProjection(id)));
       if (!this.active() || version !== this.refreshVersion) return;
       if (results.some(result => result.status === "fulfilled" && result.value.messages.some(message => message.role === "user"))) { await dismiss(); return; }
       results.forEach((result, index) => {
@@ -914,6 +1071,7 @@ export class EchoInkWorkbenchView extends ItemView {
     const token = ++this.panelToken;
     const previous = this.panelId;
     this.panelId = id;
+    if (id !== WORKBENCH_OVERVIEW.id) this.stopPreviewCards();
     const host = this.panelHost, panel = this.modulePanel;
     if (this.closed || !host || !panel) return;
     const isCurrent = () => token === this.panelToken && !this.closed;
@@ -961,24 +1119,65 @@ export class EchoInkWorkbenchView extends ItemView {
   private syncPanelVisibility(): void {
     const overview = this.contentEl.querySelector<HTMLElement>('[data-wb="overview"]');
     const onOverview = this.panelId === WORKBENCH_OVERVIEW.id;
-    if (overview) { overview.hidden = !onOverview; overview.inert = !onOverview; }
+    const life = onOverview && this.lifeMode === "life";
+    const active = this.active();
+    if (overview) { overview.hidden = !onOverview || life; overview.inert = overview.hidden; }
+    if (life && this.lifeHost && !this.lifeOverview) this.mountLife(this.lifeHost);
+    this.lifeOverview?.show(life, this.plugin.settings.workbenchLife ?? normalizeLifeSettings(), active);
     if (this.panelHost) this.panelHost.hidden = onOverview;
     this.contentEl.toggleClass("has-module-panel", !onOverview);
   }
+  private setLifeMode(mode: LifeMode): void {
+    if (mode === this.lifeMode) return;
+    this.lifeMode = mode;
+    this.weatherStage?.setLifeMode(mode === "life");
+    this.modeSegments?.update(mode);
+    this.syncPanelVisibility();
+    this.contentEl.scrollTop = 0;
+    if (mode === "life") {
+      this.stopPreviewCards();
+      const now = Date.now();
+      const groups = this.taskGroups(now);
+      this.sortWaiting(groups);
+      this.renderLifeFollowups(groups);
+      this.updateLifeWorkBadge(groups.waiting.length + (this.companyService?.doc
+        ? companyApprovals(this.plugin, this.companyService.doc).length + companyDecisions(this.plugin, this.companyService.doc).length : 0)
+        + Number(knowledgeLinkingTaskGroup(this.linkingTask) === "waiting") + diaryReviewItems(this.plugin, now).length);
+    } else {
+      this.updateLifeWorkBadge();
+      if (this.workProjectionDirty) this.render();
+      if (this.panelId === WORKBENCH_OVERVIEW.id) this.scheduleRefresh(0);
+    }
+    if (!this.refreshFlight && this.refreshTimer === null) this.scheduleClock();
+  }
+  private updateLifeWorkBadge(confirmations?: number): void {
+    const button = this.modeSegments?.buttons[0];
+    if (!button) return;
+    const count = confirmations === undefined ? button.dataset.lifeCount ?? "" : confirmations ? String(confirmations) : "";
+    if (button.dataset.lifeCount !== count) button.dataset.lifeCount = count;
+    const label = this.lifeMode === "life" && count ? this.t(`工作，${count} 项待确认`, `Work, ${count} to confirm`) : null;
+    if (label !== button.getAttribute("aria-label")) {
+      if (label) button.setAttribute("aria-label", label);
+      else button.removeAttribute("aria-label");
+    }
+  }
   private syncNavigationBadges(): void {
+    let changed = false;
     this.field("modules").querySelectorAll<HTMLButtonElement>("button[data-module]").forEach(button => {
       const id = button.dataset.module as WorkbenchPanelId;
       const badge = button.querySelector<HTMLElement>('[data-plugin-edition="pro"]');
       const locked = isProNavigation(id) && !workbenchHasPro(this.plugin);
-      if (locked && !badge) createPluginEditionBadge(button, "pro", this.language);
-      else if (!locked) badge?.remove();
+      if (locked && !badge) { createPluginEditionBadge(button, "pro", this.language); changed = true; }
+      else if (!locked && badge) { badge.remove(); changed = true; }
     });
+    if (changed) this.scheduleNav(true);
   }
 
   private render(now = Date.now()): void {
     this.starControl?.refresh();
     if (this.closed) return;
-    if (!this.active()) { this.refreshPending = true; return; }
+    if (!this.active()) { this.refreshPending = "immediate"; return; }
+    this.clearSignalFrame();
     const actions = this.contentEl.querySelector<HTMLElement>('[data-wb="header-actions"]');
     if (actions && this.plugin.cloudSync && !this.cloudSyncDispose) this.cloudSyncDispose = mountWorkbenchCloudSync(actions, this.plugin, this.language !== "en", () => { if (this.active()) this.renderReminders(); });
     const active = this.contentEl.ownerDocument.activeElement as HTMLElement | null;
@@ -986,13 +1185,15 @@ export class EchoInkWorkbenchView extends ItemView {
     const oldGroup = active?.closest<HTMLElement>("[data-wb-group]")?.dataset.wbGroup;
     const oldScroll = this.contentEl.scrollTop;
     const date = this.field("date");
-    date.textContent = new Intl.DateTimeFormat(this.language, { month: "long", day: "numeric", weekday: "long" }).format(new Date(now));
-    date.setAttribute("datetime", dayKey(now));
+    const today = dayKey(now);
+    if (date.getAttribute("datetime") !== today) {
+      date.textContent = new Intl.DateTimeFormat(this.language, { month: "long", day: "numeric", weekday: "long" }).format(new Date(now));
+      date.setAttribute("datetime", today);
+    }
     // The experts switch can change while open; the row follows settings like a reorder.
     this.refreshNavigation();
     this.syncNavigationBadges();
     this.syncModuleEntry();
-    this.scheduleNav();
     this.syncGuideVisibility();
     this.renderReminders();
     this.renderStatus();
@@ -1009,11 +1210,19 @@ export class EchoInkWorkbenchView extends ItemView {
     const state = this.taskError || this.entries === null ? null : workbenchAgentState(decisionCount ? { ...groups, waiting: [...groups.waiting, ...Array.from({ length: decisionCount })] } : groups, linkingGroup);
     const count = state === "unfinished" ? counts.interrupted : state === "waiting" ? counts.waiting + decisionCount : state === "working" ? counts.running : counts.completed;
     this.weatherStage?.update(state, state === "unfinished" ? this.t(`${count} 项未完成`, `${count} unfinished`) : state === "waiting" ? this.t(`${count} 项待确认`, `${count} to confirm`) : state === "working" ? this.t(`${count} 项进行中`, `${count} in progress`) : state === "done" ? this.t(`今日已完成 ${count} 项`, `${count} completed today`) : this.t("一切安静", "All quiet"));
+    const diary = diaryReviewItems(this.plugin, now);
+    this.updateLifeWorkBadge(groups.waiting.length + decisionCount + Number(linkingGroup === "waiting") + diary.length);
     // A module page is showing: the header stays live, the hidden overview redraws when it returns.
     if (this.panelId !== WORKBENCH_OVERVIEW.id) return;
-    const pending = this.plugin.getConversationRunService().pendingInteractions;
-    groups.waiting.sort((a, b) => (pending.get(a.conversationId)?.createdAt ?? a.updatedAt) - (pending.get(b.conversationId)?.createdAt ?? b.updatedAt));
-    this.renderConfirmations(groups.waiting, now);
+    this.sortWaiting(groups);
+    if (this.lifeMode === "life") {
+      this.syncPanelVisibility();
+      this.workProjectionDirty = true;
+      this.renderLifeFollowups(groups);
+      return;
+    }
+    this.workProjectionDirty = false;
+    this.renderConfirmations(groups.waiting, now, diary);
     this.renderTodos();
     this.taskGroup("running", this.t("正在进行", "In progress"), groups.running, now);
     this.renderProjects();
@@ -1024,21 +1233,38 @@ export class EchoInkWorkbenchView extends ItemView {
     this.updateActionStates();
     this.field("empty").hidden = !this.entries || !this.snapshot || !!this.taskError || !!this.dataError || !!this.snapshot.issues.length || this.field("groups").children.length > 0 || this.guideVisible;
     this.updateSelection();
-    this.contentEl.scrollTop = oldScroll;
+    this.syncTaskCardFeedback();
+    if (oldScroll) this.contentEl.scrollTop = oldScroll;
     if (focus && active && !active.isConnected) {
       const target = Array.from(this.field("groups").querySelectorAll<HTMLElement>("[data-wb-focus]")).find(node => node.dataset.wbFocus === focus);
       const group = Array.from(this.field("groups").children).find(node => (node as HTMLElement).dataset.wbGroup === oldGroup) as HTMLElement | undefined;
       ((target?.matches(":disabled") ? null : target) ?? group?.querySelector<HTMLElement>("button:not(:disabled)") ?? group?.querySelector<HTMLElement>("h2") ?? this.field("groups").querySelector<HTMLElement>("h2") ?? this.contentEl).focus({ preventScroll: true });
     }
   }
+  private sortWaiting(groups: TaskGroups): void {
+    const pending = this.plugin.getConversationRunService().pendingInteractions;
+    groups.waiting.sort((a, b) => (pending.get(a.conversationId)?.createdAt ?? a.updatedAt) - (pending.get(b.conversationId)?.createdAt ?? b.updatedAt));
+  }
+  private renderLifeFollowups(groups: TaskGroups): void {
+    if (!this.lifeOverview || this.lifeOverview.sections.get("followups")?.hidden) return;
+    const tasks = this.entries && (["waiting", "running", "interrupted"] as const).flatMap(status => groups[status].map((entry): FollowupTask => ({
+      entry, status, agent: this.agent(entry),
+      question: status === "waiting" ? workbenchInlineQuestion(entry, this.pending(entry)) : undefined,
+      answering: this.busy.has(`answer-${entry.conversationId}`)
+    })));
+    const todos = this.snapshot?.todayTodos ?? null;
+    this.lifeOverview.followups.render({ tasks, todos, taskError: !!this.taskError,
+      todoError: !!this.dataError || !!this.snapshot?.issues.some(issue => issue.startsWith("待办读取失败")),
+      completing: new Set((todos ?? []).filter(todo => this.busy.has(this.todoKey(todo))).map(followupTodoKey)) });
+  }
   private renderStatus(): void {
     const host = this.field("status");
     const previewErrors = [...this.completedPreviews.values()].flatMap(preview => preview.error ? [preview.error] : []);
-    const signature = JSON.stringify([this.language, !!this.entries, !!this.snapshot, this.taskError, this.dataError, this.memoryError, this.snapshot?.issues, previewErrors]);
+    const signature = JSON.stringify([this.language, !!this.entries, !!(this.snapshot || this.openingTodos), this.taskError, this.dataError, this.memoryError, this.snapshot?.issues, previewErrors]);
     if (host.dataset.signature === signature) return;
     this.disposeControls(host); host.empty(); host.dataset.signature = signature;
     if (!this.entries && !this.taskError) host.createDiv({ text: this.t("正在读取任务…", "Reading tasks…"), attr: { "aria-busy": "true" } });
-    if (!this.snapshot && !this.dataError) host.createDiv({ text: this.t("正在查看本地事项…", "Checking local items…"), attr: { "aria-busy": "true" } });
+    if (!this.snapshot && !this.openingTodos && !this.dataError) host.createDiv({ text: this.t("正在查看本地事项…", "Checking local items…"), attr: { "aria-busy": "true" } });
     if (this.taskError || this.dataError || this.memoryError || this.snapshot?.issues.length || previewErrors.length) {
       const row = host.createDiv({ cls: "wb-error", attr: { role: "status" } });
       const copy = row.createDiv({ cls: "wb-grow" });
@@ -1084,7 +1310,7 @@ export class EchoInkWorkbenchView extends ItemView {
     section.querySelector("h2")!.textContent = title;
     // Projects come from the company store, which is already in memory: no loading or error state.
     const projects = key === "projects" || key === "remote-conversations", taskGroup = !projects && !["signals", "todos"].includes(key);
-    const available = projects || (taskGroup ? this.entries !== null : this.snapshot !== null);
+    const available = projects || (taskGroup ? this.entries !== null : this.snapshot !== null || (key === "todos" && !!this.openingTodos));
     const error = projects ? "" : taskGroup ? this.taskError : this.dataError;
     const uncertain = !taskGroup && !projects && !!this.snapshot?.issues.some(issue => key === "signals" || /待办|工作区仍在加载/u.test(issue));
     const status = error ? "error" : !available ? "loading" : uncertain ? "unconfirmed" : count || key === "signals" && (this.snapshot?.dismissedCount ?? 0) > 0 ? "ready" : "empty";
@@ -1109,27 +1335,48 @@ export class EchoInkWorkbenchView extends ItemView {
     return section;
   }
   private syncRows<T>(host: HTMLElement, items: readonly T[], key: (item: T) => string, signature: (item: T) => string, build: (item: T) => HTMLElement): void {
-    const wanted = new Set(items.map(key));
-    for (const node of Array.from(host.children) as HTMLElement[]) if (!wanted.has(node.dataset.key!)) { this.disposeControls(node); node.remove(); }
+    const keys = items.map(key);
+    const wanted = new Set(keys);
+    const existing = new Map<string, HTMLElement>();
+    for (const node of Array.from(host.children) as HTMLElement[]) {
+      const id = node.dataset.key;
+      if (id === undefined || !wanted.has(id)) { this.disposeControls(node); node.remove(); }
+      else existing.set(id, node);
+    }
+    let next = host.firstElementChild;
     items.forEach((item, index) => {
-      const id = key(item), version = signature(item);
-      let node = Array.from(host.children).find(node => (node as HTMLElement).dataset.key === id) as HTMLElement | undefined;
-      if (!node || node.dataset.signature !== version) {
-        const replacement = build(item); replacement.dataset.key = id; replacement.dataset.signature = version;
-        if (node) { this.disposeControls(node); node.replaceWith(replacement); }
+      const id = keys[index], version = signature(item);
+      let node = existing.get(id);
+      if (!node || this.rowInputs.get(node) !== version) {
+        const replacement = build(item);
+        replacement.dataset.key = id;
+        this.rowInputs.set(replacement, version);
+        if (node) {
+          if (next === node) next = replacement;
+          this.disposeControls(node);
+          node.replaceWith(replacement);
+        }
         node = replacement;
       }
-      if (host.children[index] !== node) host.insertBefore(node, host.children[index] ?? null);
+      if (node !== next) host.insertBefore(node, next);
+      next = node.nextElementSibling;
     });
-    this.syncTaskCardFeedback();
   }
   private syncTaskCardFeedback(): void {
-    if (this.closed) return;
+    if (this.closed || this.lifeMode === "life") return;
     for (const [card, body] of this.taskCardBodies) {
       card.classList.toggle("has-active-task-body", body.matches(":hover") || body.matches(":focus-visible"));
     }
   }
   private disposeControls(root: HTMLElement): void {
+    if (this.completedGroups && root.contains(this.completedGroups.list)) {
+      this.completedGroups.dispose();
+      this.completedGroups = undefined;
+    }
+    if (this.previewCards) {
+      if (root.dataset.task) this.previewCards.forget(root);
+      else root.querySelectorAll<HTMLElement>("[data-task]").forEach(card => this.previewCards?.forget(card));
+    }
     for (const card of this.taskCardBodies.keys()) if (root === card || root.contains(card)) {
       card.classList.remove("has-active-task-body"); this.taskCardBodies.delete(card);
     }
@@ -1141,22 +1388,46 @@ export class EchoInkWorkbenchView extends ItemView {
     if (!section) return;
     this.syncTaskItems(this.groupBody(section), state, entries, linking, now);
   }
+  private taskRowInput(entry: TaskEntry, state: keyof TaskGroups): string {
+    const agent = this.agent(entry), id = entry.conversationId;
+    // Agent prompts and model configuration are never rendered on these rows.
+    const fields = [this.language, entry, this.maintenance.get(id), agent.name, agent.avatar, this.summary(entry), !!this.taskError];
+    if (state === "completed") return JSON.stringify([...fields, this.completedResultType(entry)]);
+    const interruption = this.interruptions.get(id);
+    return JSON.stringify([...fields, this.pending(entry), interruption, this.plugin.taskToolCallRecovery?.(id, interruption), this.interruptionErrors.has(id)]);
+  }
   private syncTaskItems(host: HTMLElement, state: keyof TaskGroups, entries: readonly TaskEntry[], linking: Readonly<KnowledgeLinkingTask> | null, now: number, diary?: readonly DiaryItem[]): void {
-    type Item = { kind: "task"; entry: TaskEntry } | { kind: "linking"; task: Readonly<KnowledgeLinkingTask> } | { kind: "diary"; items: readonly DiaryItem[] };
-    const items: Item[] = entries.map(entry => ({ kind: "task", entry }));
+    const items: TaskRow[] = entries.map(entry => ({ kind: "task", entry }));
     if (linking) items.push({ kind: "linking", task: linking });
     if (diary?.length) items.push({ kind: "diary", items: diary });
-    this.syncRows(host, items, item => item.kind === "linking" ? `system-linking:${item.task.id}` : item.kind === "diary" ? "diary-review" : item.entry.conversationId,
+    const sync = (parent: HTMLElement, rows: readonly TaskRow[]) => this.syncRows(parent, rows, item => item.kind === "linking" ? `system-linking:${item.task.id}` : item.kind === "diary" ? "diary-review" : item.entry.conversationId,
       item => item.kind === "linking" ? JSON.stringify([this.language, item.task]) : item.kind === "diary" ? JSON.stringify([this.language, item.items.map(entry => [entry.id, entry.revision, diaryReviewTitle(entry)]), this.diaryReviewOpen, this.busy.has("diary-confirm-all")])
-        : JSON.stringify([this.language, item.entry, this.maintenance.get(item.entry.conversationId), this.agent(item.entry), this.summary(item.entry), this.pending(item.entry), this.interruptions.get(item.entry.conversationId), this.plugin.taskToolCallRecovery?.(item.entry.conversationId, this.interruptions.get(item.entry.conversationId)), this.interruptionErrors.has(item.entry.conversationId), !!this.taskError]),
+        : this.taskRowInput(item.entry, state),
       item => item.kind === "linking" ? this.linkingRow(item.task) : item.kind === "diary" ? this.diaryCard(item.items) : state === "completed" ? this.completedRow(item.entry) : this.taskCard(item.entry));
+    if (state === "completed") {
+      const grouped = canGroupRows(host, items.length, this.contentEl);
+      const active = host.ownerDocument.activeElement;
+      const focused = host.contains(active) ? active?.closest<HTMLElement>("[data-task]")?.dataset.task : undefined;
+      if (grouped !== !!this.completedGroups) {
+        this.disposeControls(host);
+        host.empty();
+      }
+      if (grouped) {
+        const index = focused ? items.findIndex(item => item.kind === "task" && item.entry.conversationId === focused) : undefined;
+        if (this.completedGroups) this.completedGroups.update(items, index);
+        else this.completedGroups = bindRowGroups(host, items, sync, {
+          viewport: this.contentEl, estimate: 46, release: block => this.disposeControls(block)
+        }, index);
+        return;
+      }
+    }
+    sync(host, items);
     host.querySelectorAll<HTMLElement>("[data-started-at]").forEach(time => { time.textContent = this.elapsed(Number(time.dataset.startedAt), now); });
   }
   /** 待确认: decisions for the company, tasks waiting for an answer, and journal items to check, in that order. */
-  private renderConfirmations(waiting: readonly TaskEntry[], now: number): void {
+  private renderConfirmations(waiting: readonly TaskEntry[], now: number, diary: readonly DiaryItem[]): void {
     const doc = this.companyService?.doc;
     const decisions = doc ? companyApprovals(this.plugin, doc).length + companyDecisions(this.plugin, doc).length : 0;
-    const diary = diaryReviewItems(this.plugin, now);
     if (!diary.length) this.diaryReviewOpen = false;
     const linking = knowledgeLinkingTaskGroup(this.linkingTask) === "waiting" ? this.linkingTask : null;
     const section = this.group("waiting", this.t("待确认", "To confirm"), decisions + waiting.length + (linking ? 1 : 0) + diary.length, "confirm");
@@ -1201,16 +1472,23 @@ export class EchoInkWorkbenchView extends ItemView {
     open.setAttribute("aria-expanded", String(this.diaryReviewOpen)); open.setAttribute("aria-controls", `${this.id}-diary-review`);
     return card;
   }
+  private isRecentInterruption(entry: TaskEntry, now: number): boolean {
+    const at = this.maintenance.get(entry.conversationId)?.updatedAt ?? entry.taskInterruptedAt ?? entry.updatedAt;
+    return now - at <= WORKBENCH_RECENT_UNFINISHED_MS;
+  }
   /** 未完成: the last seven days show; older ones fold under “更早 N 项”. */
   private renderUnfinished(entries: readonly TaskEntry[], now: number): void {
     const linking = knowledgeLinkingTaskGroup(this.linkingTask) === "interrupted" ? this.linkingTask : null;
     const section = this.group("interrupted", this.t("未完成", "Unfinished"), entries.length + (linking ? 1 : 0), "grid");
     if (!section) return;
-    const at = (entry: TaskEntry) => this.maintenance.get(entry.conversationId)?.updatedAt ?? entry.taskInterruptedAt ?? entry.updatedAt;
-    const recent = entries.filter(entry => now - at(entry) <= WORKBENCH_RECENT_UNFINISHED_MS);
+    const recent = entries.filter(entry => this.isRecentInterruption(entry, now));
     const older = entries.length - recent.length;
     if (!older) this.olderUnfinishedExpanded = false;
-    this.headingToggle(section, "unfinished-older", older > 0, this.olderUnfinishedExpanded, this.t(`更早 ${older} 项`, `Show ${older} earlier`), () => { this.olderUnfinishedExpanded = !this.olderUnfinishedExpanded; this.render(); });
+    this.headingToggle(section, "unfinished-older", older > 0, this.olderUnfinishedExpanded, this.t(`更早 ${older} 项`, `Show ${older} earlier`), () => {
+      this.olderUnfinishedExpanded = !this.olderUnfinishedExpanded;
+      this.render();
+      if (this.olderUnfinishedExpanded) this.scheduleRefresh(0);
+    });
     this.syncTaskItems(this.groupBody(section), "interrupted", this.olderUnfinishedExpanded ? entries : recent, linking, now);
   }
   private linkingRow(task: Readonly<KnowledgeLinkingTask>): HTMLElement {
@@ -1240,27 +1518,86 @@ export class EchoInkWorkbenchView extends ItemView {
     return (taskState(entry) === "interrupted" ? this.interruptions.get(entry.conversationId)?.stage : "") || taskSummary(entry, session, this.language, this.pending(entry));
   }
   private completedPreviewRevision(entry: TaskEntry): string { return JSON.stringify([entry.piSessionId, entry.updatedAt, entry.taskCompletedAt, entry.taskMetadataUpdatedAt]); }
-  /** Same read-only projection as P3; retain only today's plain-text summaries. */
-  private async loadCompletedPreviews(entries: readonly TaskEntry[], version: number, now: number): Promise<void> {
-    const missing = entries.filter(entry => !entry.resultSummary && !this.maintenance.has(entry.conversationId) && !this.plugin.settings.sessions.find(session => session.id === entry.conversationId)?.messages.some(item => item.role === "assistant" && item.text.trim())
-      && this.completedPreviews.get(entry.conversationId)?.revision !== this.completedPreviewRevision(entry));
+  private stopPreviewCards(): void {
+    this.previewCards?.dispose();
+    this.previewCards = undefined;
+  }
+
+  /** Do not retain the full projections collected during the onboarding check. */
+  private async loadCompletedPreviews(entries: readonly TaskEntry[], version: number, now: number,
+    projections: ReadonlyMap<string, ReturnType<TaskProjection>>): Promise<void> {
+    if (!entries.length) return;
+    const loaded = new Map(this.plugin.settings.sessions.filter(session => session.messages.length).map(session => [session.id, session]));
+    const missing = entries.filter(entry => !entry.resultSummary && !this.maintenance.has(entry.conversationId)
+      && this.completedPreviews.get(entry.conversationId)?.revision !== this.completedPreviewRevision(entry)
+      && !loaded.get(entry.conversationId)?.messages.some(item => item.role === "assistant" && item.text.trim()));
+    const read: TaskProjection = id => projections.get(id) ?? this.plugin.readPiConversationProjection(id);
+    if (missing.length <= 3 || !this.contentEl.ownerDocument.defaultView?.IntersectionObserver) {
+      return this.readCompletedPreviews(missing, version, now, read);
+    }
+    const ready = missing.filter(entry => projections.has(entry.conversationId));
+    await this.readCompletedPreviews(ready, version, now, read);
+    if (this.isOverviewCurrent(version) && ready.length !== missing.length) {
+      this.observeCompletedPreviews(missing.filter(entry => !projections.has(entry.conversationId)), version);
+    }
+  }
+
+  private isOverviewCurrent(version: number): boolean {
+    return this.active() && version === this.refreshVersion && this.panelId === WORKBENCH_OVERVIEW.id && this.lifeMode === "work";
+  }
+
+  private observeCompletedPreviews(entries: readonly TaskEntry[], version: number): void {
+    const pending = new Map(entries.map(entry => [entry.conversationId, entry]));
+    const list = this.field("groups");
+    const selector = '[data-wb-group="completed"] [data-task]';
+    const cards = Array.from(list.querySelectorAll<HTMLElement>(selector)).filter(card => pending.has(card.dataset.task!));
+    if (!cards.length && !this.completedGroups) return;
+    let busy = false;
+    const pump = async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        while (this.previewCards === observer && this.isOverviewCurrent(version)) {
+          const batch: TaskEntry[] = [];
+          for (const card of observer.current()) {
+            const entry = pending.get(card.dataset.task!);
+            observer.forget(card);
+            if (!entry) continue;
+            pending.delete(entry.conversationId);
+            batch.push(entry);
+            if (batch.length === 3) break;
+          }
+          if (!batch.length) break;
+          await this.readCompletedPreviews(batch, version, Date.now(), id => this.plugin.readPiConversationProjection(id));
+          if (!pending.size && this.previewCards === observer) this.stopPreviewCards();
+        }
+      } finally { busy = false; }
+    };
+    const observer = this.previewCards = new VisibleCards(list, selector, cards, () => {
+      void pump().catch(error => {
+        if (this.previewCards === observer) { this.taskError = rawErrorText(error); this.renderStatus(); }
+      });
+    });
+  }
+
+  private async readCompletedPreviews(missing: readonly TaskEntry[], version: number, now: number, readProjection: TaskProjection): Promise<void> {
     let next = 0;
     const worker = async () => {
-      while (next < missing.length && this.active() && version === this.refreshVersion) {
+      while (next < missing.length && this.isOverviewCurrent(version)) {
         const entry = missing[next++], revision = this.completedPreviewRevision(entry);
         try {
-          const projection = await this.plugin.readPiConversationProjection(entry.conversationId);
-          if (!this.active() || version !== this.refreshVersion) return;
+          const projection = await readProjection(entry.conversationId);
+          if (!this.isOverviewCurrent(version)) return;
           const hasAnswer = projection.messages.some(item => item.role === "assistant" && item.text.trim());
           this.completedPreviews.set(entry.conversationId, { revision, text: hasAnswer ? taskSummary(entry, projection, this.language) : "", type: workbenchResultType(projection.messages, entry.taskStartedAt) });
         } catch (error) {
-          if (!this.active() || version !== this.refreshVersion) return;
+          if (!this.isOverviewCurrent(version)) return;
           this.completedPreviews.set(entry.conversationId, { revision, error: `${entry.title}：${rawErrorText(error)}` });
         }
       }
     };
     await Promise.all(Array.from({ length: Math.min(3, missing.length) }, worker));
-    if (missing.length && this.active() && version === this.refreshVersion) this.render(now);
+    if (missing.length && this.isOverviewCurrent(version)) this.render(now);
   }
   private taskCard(entry: TaskEntry): HTMLElement {
     const card = ownedEl(this.contentEl.ownerDocument, "article"); card.className = "wb-task"; card.dataset.task = entry.conversationId;
@@ -1344,7 +1681,7 @@ export class EchoInkWorkbenchView extends ItemView {
     }
     return card;
   }
-  private interruptionText(entry: TaskEntry, info: TaskInterruptionInfo | null | undefined): string {
+  private interruptionText(entry: TaskEntry, info: TaskInterruptionSummary | null | undefined): string {
     const at = info?.at ?? entry.taskInterruptedAt;
     const time = at === undefined ? "" : `${localDateLabel(at, Date.now(), this.language)} ${localTaskTime(at)} · `;
     if (this.interruptionErrors.has(entry.conversationId)) return `${time}${this.t("暂时无法读取中断记录", "Interruption details are temporarily unavailable")}`;
@@ -1352,7 +1689,7 @@ export class EchoInkWorkbenchView extends ItemView {
     if (!info) return `${time}${this.t("中断原因未记录", "Cause was not recorded")}`;
     const modelFailure = info.reason === "run_failed" ? providerFailureText(info.detail, this.language) : null;
     if (modelFailure) return `${time}${modelFailure}`;
-    const reasons: Record<TaskInterruptionInfo["reason"], [string, string]> = {
+    const reasons: Record<TaskInterruptionSummary["reason"], [string, string]> = {
       app_closed: ["关闭 Obsidian 时中断", "Obsidian closed"], user_stopped: ["被你停止", "Stopped by you"],
       plugin_disabled: ["插件关闭时中断", "Plugin stopped"], run_failed: ["执行失败后中断", "Execution failed"],
       tool_loop_limit: ["工具调用达到上限，已自动停止", "Automatically stopped at the tool limit"],
@@ -1361,13 +1698,16 @@ export class EchoInkWorkbenchView extends ItemView {
     return `${time}${this.t(...reasons[info.reason])}${info.detail ? ` · ${info.detail}` : ""}`;
   }
   private interruptionRevision(entry: TaskEntry): string { return JSON.stringify([entry.updatedAt, entry.taskMetadataUpdatedAt, entry.taskInterruptedAt, entry.taskStage]); }
+  private completedResultType(entry: TaskEntry) {
+    const session = this.plugin.settings.sessions.find(session => session.id === entry.conversationId);
+    return session?.messages.some(message => message.role === "assistant") ? workbenchResultType(session.messages, entry.taskStartedAt) : this.completedPreviews.get(entry.conversationId)?.type ?? "answer";
+  }
   private completedRow(entry: TaskEntry): HTMLElement {
     const row = ownedDiv(this.contentEl.ownerDocument); row.className = "wb-completed"; row.dataset.task = entry.conversationId;
     row.oncontextmenu = event => { void openTaskMenu(this.plugin, event, entry.conversationId, () => this.scheduleRefresh(0)); };
     const button = this.button(row, "", `task-${entry.conversationId}`, () => this.openTask(entry.conversationId), "tertiary"); button.classList.add("wb-completed-body");
     const agent = this.agent(entry), activity = this.maintenance.get(entry.conversationId);
-    const session = this.plugin.settings.sessions.find(session => session.id === entry.conversationId);
-    const type = session?.messages.some(message => message.role === "assistant") ? workbenchResultType(session.messages, entry.taskStartedAt) : this.completedPreviews.get(entry.conversationId)?.type ?? "answer";
+    const type = this.completedResultType(entry);
     const kind = button.createSpan({ cls: "wb-result-kind", attr: { "aria-label": type === "note" ? this.t("存成笔记", "Saved note") : type === "plan" ? this.t("计划", "Plan") : this.t("回答", "Answer") } });
     setIcon(kind, type === "note" ? "file-text" : type === "plan" ? "list-checks" : "message-square-text");
     const title = activity ? maintenanceTaskTitle(activity, this.language === "en") : entry.title;
@@ -1378,6 +1718,8 @@ export class EchoInkWorkbenchView extends ItemView {
     if (entry.unreadAnswerAt !== undefined) { button.createSpan({ cls: "wb-unread", attr: { "aria-hidden": "true" } }); button.setAttribute("aria-label", `${title}，${this.t("有新结果", "New result")}`); }
     const completedAt = activity?.completedAt ?? entry.taskCompletedAt ?? entry.updatedAt;
     button.createEl("time", { cls: "wb-time", text: localTaskTime(completedAt), attr: { datetime: new Date(completedAt).toISOString() } });
+    this.previewCards?.observe(row);
+    this.markSelected(row, button);
     return row;
   }
   private remainingSignals(signals: readonly WorkbenchSignal[]): WorkbenchSignal[] {
@@ -1387,8 +1729,8 @@ export class EchoInkWorkbenchView extends ItemView {
     ].map(task => task.businessKey).filter(Boolean));
     return signals.filter(signal => !busyKeys.has(signal.key));
   }
-  private renderSignals(): void {
-    const signals = this.remainingSignals(this.snapshot?.signals ?? []);
+  private renderSignals(signals = this.remainingSignals(this.snapshot?.signals ?? [])): void {
+    this.renderedSignals = signals;
     const section = this.group("signals", this.t("可以交给 Agent", "Ready for an Agent"), signals.length, "list");
     if (!section) return;
     const heading = section.firstElementChild as HTMLElement;
@@ -1443,7 +1785,7 @@ export class EchoInkWorkbenchView extends ItemView {
       });
   }
   private renderTodos(): void {
-    const todos = this.snapshot?.todayTodos ?? [];
+    const todos = this.snapshot?.todayTodos ?? this.openingTodos ?? [];
     const projects = getTodoProjects(this.plugin);
     const section = this.group("todos", this.t("今日待办", "Today's to-dos"), todos.length, "list");
     if (!section) return;
@@ -1497,7 +1839,15 @@ export class EchoInkWorkbenchView extends ItemView {
     finally { this.busy.delete(key); if (!this.closed) { this.render(); this.scheduleRefresh(0); } }
   }
   private async openTask(id: string): Promise<void> { this.selectedTask = id; this.updateSelection(); await this.plugin.openTaskDetail(id); }
-  private updateSelection(): void { this.field("groups").querySelectorAll<HTMLElement>("[data-task]").forEach(node => { const selected = node.dataset.task === this.selectedTask; node.classList.toggle("is-current", selected); node.querySelector("button")?.setAttribute("aria-current", selected ? "true" : "false"); }); }
+  private updateSelection(): void {
+    this.field("groups").querySelectorAll<HTMLElement>("[data-task]").forEach(node => this.markSelected(node));
+  }
+  private markSelected(node: HTMLElement, button = node.querySelector("button")): void {
+    const selected = node.dataset.task === this.selectedTask;
+    node.classList.toggle("is-current", selected);
+    const value = selected ? "true" : "false";
+    if (button && button.getAttribute("aria-current") !== value) button.setAttribute("aria-current", value);
+  }
   private elapsed(started: number, now: number): string { const minutes = Math.floor(Math.max(0, now - started) / 60_000); return minutes < 1 ? this.t("不足 1 分钟", "<1 min") : this.t(`${minutes} 分钟`, `${minutes} min`); }
 
   private renderSearchShell(parent: HTMLElement): void {

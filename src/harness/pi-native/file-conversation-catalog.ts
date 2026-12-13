@@ -8,7 +8,8 @@ import type {
   PiConversationCatalogStatus,
   PiConversationDiagnostic,
   PiConversationDraftRecord,
-  PiConversationMemoryMode
+  PiConversationMemoryMode,
+  PiConversationSupportState
 } from "./contracts";
 import {
   PI_NATIVE_FILE_SCHEMA_VERSION,
@@ -16,6 +17,9 @@ import {
   atomicWriteJsonFile,
   ensurePiNativeVaultFileLayout,
   piNativeVaultFileLayout,
+  parseStoredJson,
+  publishJsonDocument,
+  readBytesIfPresent,
   readJsonFileIfPresent,
   requireExactKeys,
   requireNonEmptyString,
@@ -77,6 +81,8 @@ export interface FileConversationCatalogOptions {
   now?: () => number;
 }
 
+export type AutoArchiveCandidate = Readonly<Pick<PiConversationCatalogEntry, "conversationId" | "piSessionId">>;
+
 export interface PiConversationCatalogListOptions {
   statuses?: readonly PiConversationCatalogStatus[];
   agentId?: string;
@@ -111,6 +117,7 @@ export class FileConversationCatalog {
   private readonly layout: PiNativeVaultFileLayout;
   private readonly now: () => number;
   private preAgentMetadataBackupReady = false;
+  private lastRead?: WeakRef<{ bytes: Uint8Array; document: ConversationCatalogDocumentV1 }>;
 
   constructor(options: FileConversationCatalogOptions) {
     this.vaultId = requireNonEmptyString(options.vaultId, "vaultId");
@@ -125,17 +132,10 @@ export class FileConversationCatalog {
     this.now = options.now ?? Date.now;
   }
 
-  async initialize(): Promise<void> {
+  async initialize(prepareLayout = ensurePiNativeVaultFileLayout): Promise<void> {
     await serializePiNativeFileWrite(this.storageRootPath, async () => {
-      await ensurePiNativeVaultFileLayout(this.layout);
-      const existing = await readJsonFileIfPresent(
-        this.filePath,
-        "Pi Conversation Catalog"
-      );
-      if (existing !== null) {
-        parseCatalogDocument(existing, this.vaultId, this.layout);
-        return;
-      }
+      await prepareLayout(this.layout);
+      if (await this.readExistingDocument()) return;
       await this.writeDocument(emptyCatalogDocument(this.vaultId));
     });
   }
@@ -157,6 +157,35 @@ export class FileConversationCatalog {
       .map(cloneCatalogEntry);
   }
 
+  async listAutoArchiveCandidates(cutoff: number, batch?: readonly AutoArchiveCandidate[]): Promise<AutoArchiveCandidate[]> {
+    const document = await this.readDocument();
+    return document.entries.filter(inactiveEntry(document, cutoff, batch))
+      .sort((left, right) => right.updatedAt - left.updatedAt || left.conversationId.localeCompare(right.conversationId))
+      .map(({ conversationId, piSessionId }) => ({ conversationId, piSessionId }));
+  }
+
+  /** Publish a bounded group once, preserving unrelated edits, new drafts
+   * and any conversation that has since moved to another session. */
+  async archiveInactive(
+    batch: readonly AutoArchiveCandidate[], cutoff: number, available: (id: string) => boolean
+  ): Promise<string[]> {
+    if (!batch.length) return [];
+    return serializePiNativeFileWrite(this.storageRootPath, async () => {
+      const document = await this.readDocument();
+      const inactive = inactiveEntry(document, cutoff, batch);
+      const archived: string[] = [];
+      const updatedAt = this.now();
+      const entries = document.entries.map(entry => {
+        if (!inactive(entry) || entry.updatedAt > updatedAt || !available(entry.conversationId)) return entry;
+        archived.push(entry.conversationId);
+        return { ...entry, status: "archived" as const, updatedAt };
+      });
+      if (!archived.length) return [];
+      const published = await this.writeDocument({ ...document, entries }, () => archived.every(available));
+      return published ? archived : [];
+    });
+  }
+
   async get(
     conversationId: string
   ): Promise<Readonly<PiConversationCatalogEntry> | null> {
@@ -169,6 +198,19 @@ export class FileConversationCatalog {
       (candidate) => candidate.conversationId === normalizedId
     );
     return entry ? cloneCatalogEntry(entry) : null;
+  }
+
+  /** Read all support data from the same durable catalog revision. */
+  async readSupportState(conversationId: string): Promise<PiConversationSupportState | null> {
+    const id = requireNonEmptyString(conversationId, "conversationId");
+    const document = await this.readDocument();
+    const entry = document.entries.find(candidate => candidate.conversationId === id);
+    if (!entry) return null;
+    return {
+      catalog: cloneCatalogEntry(entry),
+      diagnostics: sortedDiagnostics(document.diagnostics, id),
+      drafts: sortedDrafts(document.drafts, id)
+    };
   }
 
   async upsert(
@@ -226,7 +268,7 @@ export class FileConversationCatalog {
         }
 
         await this.ensureBindingClaims(candidate);
-        const nextDocument = cloneCatalogDocument(document);
+        const nextDocument = copyCatalogLists(document);
         if (existingIndex >= 0) {
           nextDocument.entries[existingIndex] = candidate;
         } else {
@@ -262,7 +304,7 @@ export class FileConversationCatalog {
         entry.conversationId === conversationId
         && entry.piSessionId === piSessionId);
       if (matchingIndex >= 0) {
-        const nextDocument = cloneCatalogDocument(document);
+        const nextDocument = copyCatalogLists(document);
         nextDocument.entries.splice(matchingIndex, 1);
         nextDocument.drafts = nextDocument.drafts.filter((draft) =>
           draft.conversationId !== conversationId
@@ -477,7 +519,7 @@ export class FileConversationCatalog {
           this.vaultId,
           this.layout
         );
-        const nextDocument = cloneCatalogDocument(document);
+        const nextDocument = copyCatalogLists(document);
         nextDocument.entries[index] = candidate;
         const readback = await this.writeDocument(nextDocument);
         return cloneCatalogEntry(requireCatalogEntry(
@@ -530,8 +572,8 @@ export class FileConversationCatalog {
         const normalized = replacement.map((draft) =>
           normalizeDraftRecord(draft, entry)
         );
-        assertUniqueRecordIds(normalized, "draftId", "Draft");
-        const nextDocument = cloneCatalogDocument(document);
+        indexUniqueRecords(normalized, "draftId", "Draft");
+        const nextDocument = copyCatalogLists(document);
         nextDocument.drafts = [
           ...nextDocument.drafts.filter(
             (draft) => draft.conversationId !== normalizedConversationId
@@ -556,7 +598,7 @@ export class FileConversationCatalog {
           input.conversationId
         );
         const candidate = normalizeDraftRecord(input, entry);
-        const nextDocument = cloneCatalogDocument(document);
+        const nextDocument = copyCatalogLists(document);
         const existingIndex = nextDocument.drafts.findIndex(
           (draft) => draft.draftId === candidate.draftId
         );
@@ -593,7 +635,7 @@ export class FileConversationCatalog {
           (draft) => draft.draftId !== normalizedDraftId
         );
         if (nextDrafts.length === document.drafts.length) return false;
-        const nextDocument = cloneCatalogDocument(document);
+        const nextDocument = copyCatalogLists(document);
         nextDocument.drafts = nextDrafts.map(cloneDraftRecord);
         await this.writeDocument(nextDocument);
         return true;
@@ -629,8 +671,8 @@ export class FileConversationCatalog {
         const normalized = replacement.map((diagnostic) =>
           normalizeDiagnostic(diagnostic, entry)
         );
-        assertUniqueRecordIds(normalized, "diagnosticId", "Diagnostic");
-        const nextDocument = cloneCatalogDocument(document);
+        indexUniqueRecords(normalized, "diagnosticId", "Diagnostic");
+        const nextDocument = copyCatalogLists(document);
         nextDocument.diagnostics = [
           ...nextDocument.diagnostics.filter(
             (diagnostic) =>
@@ -667,7 +709,7 @@ export class FileConversationCatalog {
           }
           return cloneDiagnostic(existing);
         }
-        const nextDocument = cloneCatalogDocument(document);
+        const nextDocument = copyCatalogLists(document);
         nextDocument.diagnostics.push(candidate);
         const readback = await this.writeDocument(nextDocument);
         return cloneDiagnostic(readback.diagnostics.find(
@@ -710,7 +752,7 @@ export class FileConversationCatalog {
           this.layout
         );
         assertStableCatalogIdentity(existing, candidate);
-        const nextDocument = cloneCatalogDocument(document);
+        const nextDocument = copyCatalogLists(document);
         nextDocument.entries[index] = candidate;
         const readback = await this.writeDocument(nextDocument);
         return cloneCatalogEntry(requireCatalogEntry(
@@ -722,30 +764,39 @@ export class FileConversationCatalog {
   }
 
   private async readDocument(): Promise<ConversationCatalogDocumentV1> {
-    const value = await readJsonFileIfPresent(
-      this.filePath,
-      "Pi Conversation Catalog"
-    );
-    return value === null
-      ? emptyCatalogDocument(this.vaultId)
-      : parseCatalogDocument(value, this.vaultId, this.layout);
+    return await this.readExistingDocument() ?? emptyCatalogDocument(this.vaultId);
   }
 
+  private async readExistingDocument(): Promise<ConversationCatalogDocumentV1 | null> {
+    // Each lookup sees the actual file, including external rewrites with the
+    // same timestamp and size. Let GC reclaim both snapshots between bursts.
+    const bytes = await readBytesIfPresent(this.filePath);
+    if (bytes === null) return null;
+    const previous = this.lastRead?.deref();
+    if (previous && bytes.equals(previous.bytes)) return previous.document;
+    const value = parseStoredJson(bytes, "Pi Conversation Catalog");
+    if (value === null) return null;
+    const document = parseCatalogDocument(value, this.vaultId, this.layout);
+    this.lastRead = new WeakRef({ bytes, document });
+    return document;
+  }
+
+  private writeDocument(document: ConversationCatalogDocumentV1): Promise<ConversationCatalogDocumentV1>;
+  private writeDocument(document: ConversationCatalogDocumentV1, current: () => boolean): Promise<ConversationCatalogDocumentV1 | null>;
   private async writeDocument(
-    document: ConversationCatalogDocumentV1
-  ): Promise<ConversationCatalogDocumentV1> {
+    document: ConversationCatalogDocumentV1, current?: () => boolean
+  ): Promise<ConversationCatalogDocumentV1 | null> {
     await this.ensurePreAgentMetadataBackup(document);
-    const stored = await atomicWriteJsonFile(
-      this.filePath,
-      document,
-      "Pi Conversation Catalog",
-      (value) => {
-        const normalized = parseCatalogDocument(value, this.vaultId, this.layout);
-        return { ...normalized, entries: normalized.entries.map(entry => entry.sessionFile
-          ? { ...entry, sessionFile: path.relative(this.sessionRootPath, entry.sessionFile).split(path.sep).join("/") } : entry) };
-      }
-    );
-    return parseCatalogDocument(stored, this.vaultId, this.layout);
+    const normalized = parseCatalogDocument(document, this.vaultId, this.layout);
+    // Store relative paths, but keep the already normalized, absolute paths
+    // for callers. Only remember the exact bytes after publication.
+    const bytes = await publishJsonDocument(this.filePath, {
+      ...normalized, entries: normalized.entries.map(entry => entry.sessionFile
+        ? { ...entry, sessionFile: path.relative(this.sessionRootPath, entry.sessionFile).split(path.sep).join("/") } : entry)
+    }, current);
+    if (!bytes) return null;
+    this.lastRead = new WeakRef({ bytes, document: normalized });
+    return normalized;
   }
 
   /** Back up actual old bytes before any writer publishes the new strict-schema fields. */
@@ -820,6 +871,13 @@ export class FileConversationCatalog {
   }
 }
 
+function inactiveEntry(document: ConversationCatalogDocumentV1, cutoff: number, batch?: readonly AutoArchiveCandidate[]) {
+  const sessions = batch && new Map(batch.map(entry => [entry.conversationId, entry.piSessionId]));
+  const drafted = new Set(document.drafts.map(draft => draft.conversationId));
+  return (entry: PiConversationCatalogEntry) => entry.status === "active" && entry.updatedAt < cutoff
+    && !drafted.has(entry.conversationId) && (!sessions || sessions.get(entry.conversationId) === entry.piSessionId);
+}
+
 function emptyCatalogDocument(vaultId: string): ConversationCatalogDocumentV1 {
   return {
     schemaVersion: PI_NATIVE_FILE_SCHEMA_VERSION,
@@ -859,8 +917,8 @@ function parseCatalogDocument(
     const entries = object.entries.map((entry) =>
       normalizeCatalogEntry(entry, expectedVaultId, layout)
     );
-    assertUniqueRecordIds(entries, "conversationId", "Conversation");
-    assertUniqueRecordIds(entries, "piSessionId", "Pi Session");
+    const byConversation = indexUniqueRecords(entries, "conversationId", "Conversation");
+    indexUniqueRecords(entries, "piSessionId", "Pi Session");
     const drafts = object.drafts.map((draft) => {
       const raw = requirePlainObject(draft, "Pi Conversation Draft");
       const conversationId = requireNonEmptyString(
@@ -869,10 +927,10 @@ function parseCatalogDocument(
       );
       return normalizeDraftRecord(
         raw,
-        requireCatalogEntryById(entries, conversationId)
+        requireCatalogEntryById(byConversation, conversationId)
       );
     });
-    assertUniqueRecordIds(drafts, "draftId", "Draft");
+    indexUniqueRecords(drafts, "draftId", "Draft");
     const diagnostics = object.diagnostics.map((diagnostic) => {
       const raw = requirePlainObject(
         diagnostic,
@@ -884,10 +942,10 @@ function parseCatalogDocument(
       );
       return normalizeDiagnostic(
         raw,
-        requireCatalogEntryById(entries, conversationId)
+        requireCatalogEntryById(byConversation, conversationId)
       );
     });
-    assertUniqueRecordIds(diagnostics, "diagnosticId", "Diagnostic");
+    indexUniqueRecords(diagnostics, "diagnosticId", "Diagnostic");
     return {
       schemaVersion: PI_NATIVE_FILE_SCHEMA_VERSION,
       vaultId: expectedVaultId,
@@ -909,28 +967,19 @@ function parseCatalogDocument(
   }
 }
 
+const REQUIRED_ENTRY_KEYS = [
+  "conversationId", "piSessionId", "vaultId", "title", "status", "defaultMemoryMode", "createdAt", "updatedAt"
+];
+// Legacy P3 display metadata is accepted only for reading and omitted from normalized entries.
+const OPTIONAL_ENTRY_KEYS = ["sessionFile", "defaultSkillId", "journalDirectory", "taskTransfers", "titleSource", ...CONVERSATION_TASK_METADATA_KEYS];
+
 function normalizeCatalogEntry(
   value: unknown,
   expectedVaultId: string,
   layout: PiNativeVaultFileLayout
 ): PiConversationCatalogEntry {
   const object = requirePlainObject(value, "Conversation Catalog Entry");
-  requireExactKeys(
-    object,
-    [
-      "conversationId",
-      "piSessionId",
-      "vaultId",
-      "title",
-      "status",
-      "defaultMemoryMode",
-      "createdAt",
-      "updatedAt"
-    ],
-    // Legacy P3 display metadata is accepted only for reading and omitted from normalized entries.
-    ["sessionFile", "defaultSkillId", "journalDirectory", "taskTransfers", "titleSource", ...CONVERSATION_TASK_METADATA_KEYS],
-    "Conversation Catalog Entry"
-  );
+  requireExactKeys(object, REQUIRED_ENTRY_KEYS, OPTIONAL_ENTRY_KEYS, "Conversation Catalog Entry");
   if (object.titleSource !== undefined && (typeof object.titleSource !== "string" || !["pending", "automatic", "fallback", "manual"].includes(object.titleSource))) {
     throw new PiNativeFileStoreError("invalid-input", "entry.titleSource invalid");
   }
@@ -1239,7 +1288,9 @@ function normalizeSessionFilePath(
       "sessionFile 必须位于当前 Vault 的 Pi Session Root 内"
     );
   }
-  return candidate;
+  // The catalog stores paths relative to its root. Match a fresh read even
+  // when a Windows caller supplied different drive or directory casing.
+  return path.sep === "\\" ? path.resolve(layout.sessionRootPath, relative) : candidate;
 }
 
 function requireCatalogEntry(
@@ -1254,12 +1305,10 @@ function requireCatalogEntry(
 }
 
 function requireCatalogEntryById(
-  entries: readonly PiConversationCatalogEntry[],
+  entries: ReadonlyMap<string, PiConversationCatalogEntry>,
   conversationId: string
 ): PiConversationCatalogEntry {
-  const entry = entries.find(
-    (candidate) => candidate.conversationId === conversationId
-  );
+  const entry = entries.get(conversationId);
   if (!entry) {
     throw new PiNativeFileStoreError(
       "store-corrupt",
@@ -1363,12 +1412,12 @@ function requireJournalDirectory(value: unknown, label: string): string {
   return normalized;
 }
 
-function assertUniqueRecordIds<T extends object>(
+function indexUniqueRecords<T extends object, K extends keyof T>(
   records: readonly T[],
-  key: keyof T,
+  key: K,
   label: string
-): void {
-  const seen = new Set<unknown>();
+): ReadonlyMap<T[K], T> {
+  const seen = new Map<T[K], T>();
   for (const record of records) {
     const id = record[key];
     if (seen.has(id)) {
@@ -1377,8 +1426,9 @@ function assertUniqueRecordIds<T extends object>(
         `${label} identity 重复：${String(id)}`
       );
     }
-    seen.add(id);
+    seen.set(id, record);
   }
+  return seen;
 }
 
 function sortedDrafts(
@@ -1407,15 +1457,17 @@ function sortedDiagnostics(
     .map(cloneDiagnostic);
 }
 
-function cloneCatalogDocument(
+function copyCatalogLists(
   document: ConversationCatalogDocumentV1
 ): ConversationCatalogDocumentV1 {
   return {
     schemaVersion: PI_NATIVE_FILE_SCHEMA_VERSION,
     vaultId: document.vaultId,
-    entries: document.entries.map(cloneCatalogEntry),
-    drafts: document.drafts.map(cloneDraftRecord),
-    diagnostics: document.diagnostics.map(cloneDiagnostic)
+    // Writers replace entire records. Copy only the lists; getters still
+    // return independent values and publication normalizes every record.
+    entries: document.entries.slice(),
+    drafts: document.drafts.slice(),
+    diagnostics: document.diagnostics.slice()
   };
 }
 

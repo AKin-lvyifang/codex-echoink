@@ -58,9 +58,13 @@ function assertStrictCorrectionPreviewParsing(): void {
     content: "修正内容",
     recallWhen: "需要这个事实时"
   });
+  const correction = { title: "修正标题", content: "修正内容", recallWhen: "需要这个事实时" };
+  const wrapped = ["结果如下。", "", "```JSON", JSON.stringify(correction), "```", "", "完成。"].join("\n");
+  assert.deepEqual(parsePersonalMemoryCorrectionPreview(wrapped), correction);
   for (const invalid of [
     "```json\n{}\n```",
     "not json",
+    `${wrapped}\n${wrapped}`,
     JSON.stringify({ title: "标题", content: "内容" }),
     JSON.stringify({
       title: "标题",

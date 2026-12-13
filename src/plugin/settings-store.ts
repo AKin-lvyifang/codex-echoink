@@ -51,7 +51,7 @@ export function snapshotApiProviderSettings(
   return {
     providerMode: settings.providerMode,
     activeApiProviderId: settings.activeApiProviderId,
-    apiProviders: cloneSettings(settings).apiProviders,
+    apiProviders: cloneJsonValue(settings.apiProviders) as ApiProviderConfig[],
     defaultModel: settings.defaultModel
   };
 }
@@ -533,9 +533,10 @@ export class EchoInkSettingsStore {
 }
 
 export function settingsForDataSave(settings: CodexForObsidianSettings): CodexForObsidianSettings {
-  const data = JSON.parse(JSON.stringify(settings)) as CodexForObsidianSettings;
+  // Pi owns each transcript. Drop it before the deep copy, including on the
+  // retries used when an unrelated setting changes while a write is pending.
+  const data = cloneSettings({ ...settings, sessions: settings.sessions.map(sessionForDataSave) });
   sanitizeCredentialSettingsForDataSave(data);
-  data.sessions = data.sessions.map(sessionForDataSave);
   return data;
 }
 

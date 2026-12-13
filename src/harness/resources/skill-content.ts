@@ -94,7 +94,9 @@ export class SkillContentResolver {
     for (const listener of this.listeners) listener();
   }
   async isUserCopy(id: string, contentPath = skillLocalPath(id)): Promise<boolean> {
-    const content = await this.read(contentPath);
+    return await this.classifyLocalCopy(id, contentPath, await this.read(contentPath));
+  }
+  private async classifyLocalCopy(id: string, contentPath: string, content: string | null): Promise<boolean> {
     if (content === null) return false;
     const definition = getBuiltinSkillDefinition(id);
     if (!definition) return true;
@@ -107,15 +109,17 @@ export class SkillContentResolver {
   async migrateOfficialCopies(): Promise<void> {
     for (const id of REMOTE_ONLY_SKILL_IDS) {
       const target = skillLocalPath(id), raw = await this.read(target);
-      if (raw === null || await this.isUserCopy(id)) continue;
+      if (raw === null) continue;
       const pointer = renderOfficialSkillPointer(getBuiltinSkillDefinition(id)!);
-      if (raw !== pointer) await this.options.files.write(target, pointer);
+      if (raw !== pointer && !await this.isUserCopy(id)) await this.options.files.write(target, pointer);
     }
   }
   async resolve(id: string, local?: { path?: string; content?: string }): Promise<ResolvedSkillContent> {
     const definition = getBuiltinSkillDefinition(id), localPath = local?.path || skillLocalPath(id);
     const raw = local?.content ?? await this.read(localPath);
-    const userCopy = definition ? await this.isUserCopy(id, localPath) : true;
+    const userCopy = !definition || (local?.content === undefined
+      ? await this.classifyLocalCopy(id, localPath, raw)
+      : await this.isUserCopy(id, localPath));
     const remote = isRemoteOnlySkill(id) || id === "knowledge-review" && this.hasRemoteAccess();
     if (remote && !userCopy) {
       const account = this.options.account(), auth = account?.skillAuthorization();
@@ -127,7 +131,7 @@ export class SkillContentResolver {
         this.setDeliveryState(id, auth, error instanceof MembershipNetworkError ? { kind: "refresh" } : { kind: "error", message: userFacingErrorText(error, "技能暂时不可用。请联网后重试。") });
         if (id !== "knowledge-review" || !(error instanceof MembershipNetworkError)) throw error;
         this.assertAuthorization(account, auth);
-        const content = raw ?? renderBuiltinSkill(definition!);
+        const content = raw ?? renderBuiltinSkill(definition);
         return { id, source: "builtin", content, path: localPath, revision: sha256Hex(content), version: "1.0.0", assertAvailable() {} };
       }).finally(() => { if (this.resolutions.get(key) === promise) this.resolutions.delete(key); });
       this.resolutions.set(key, promise);

@@ -9,7 +9,7 @@ import { memoryAssociationGraph } from "../harness/memory/memory-association";
 import { mergeInjectedMemorySources } from "../harness/pi-native/pi-memory-sources";
 import { memoryRecallReason } from "../home/memory/memory-panel";
 import { buildMemoryNavigation } from "../harness/memory/memory-navigation";
-import { prepareMemoryCatalog, normalizeMemoryDirectoryNames } from "../harness/memory/memory-catalog";
+import { prepareMemoryCatalog, selectDecisionCatalog, normalizeMemoryDirectoryNames } from "../harness/memory/memory-catalog";
 import { prepareDreamAssociationBatch, parseDreamAssociationBatch } from "../harness/memory/dream-association-batch";
 import { RELATED_MEMORY_SELECTION_RULES } from "../harness/memory/dream-engine";
 
@@ -138,6 +138,14 @@ export async function runMemoryAssociationTests() {
     const options = { rules: RELATED_MEMORY_SELECTION_RULES, tokenBudget: 20_000, inputTokenBudget: 32_000, maxInputChars: 2_000 };
     const full = await prepareDreamAssociationBatch(records, directory, options);
     assert.equal(full!.records.length, 8);
+    for (const size of [3, 5, 7]) {
+      const prefix = await prepareDreamAssociationBatch(records.slice(0, size), directory, options);
+      const exact = prefix!.inputTokens + prefix!.maxTokens;
+      const fit = await prepareDreamAssociationBatch(records, directory, { ...options, tokenBudget: exact });
+      assert.equal(fit?.records.length, size, "a prompt that fits exactly must not be split early");
+      assert.equal(fit?.userPrompt, prefix!.userPrompt);
+      assert.equal(fit!.inputTokens + fit!.maxTokens, exact);
+    }
     const budget = full!.inputTokens + full!.maxTokens - 1;
     const split = await prepareDreamAssociationBatch(records, directory, { ...options, tokenBudget: budget });
     assert.ok(split!.records.length > 0 && split!.records.length < 8, "actual prompt plus complete response reserve splits the batch");
@@ -211,6 +219,12 @@ export async function runMemoryAssociationTests() {
   assert.equal(normalizeMemoryDirectoryNames("US us OtherBrand MyEchoInk `EchoInk` /tmp/EchoInk https://x/EchoInk",names),"US us OtherBrand MyEchoInk `EchoInk` /tmp/EchoInk https://x/EchoInk");
   assert.equal(normalizeMemoryDirectoryNames("May may IPHONE ```\nEchoInk\n```",names),"May may iphone ```\nEchoInk\n```");
   const entries = Array.from({ length: 80 }, (_, i) => ({ id: `entry-${i}`, title: `完整标题${i}`, recallWhen: "场景", summary: "内容", kind: "fact" as const, date: "2026-11-14", activity: i, score: i === 79 ? 2 : 0 }));
+  assert.deepEqual(selectDecisionCatalog(entries), entries, "complete judgment preserves the original order");
+  const limited = selectDecisionCatalog(entries, 10);
+  assert.equal(limited.length, 10);
+  assert.equal(limited[0].id, "entry-79");
+  assert.deepEqual(limited, (await prepareMemoryCatalog(entries, { tokenBudget: Infinity, maxEntries: 10 })).entries,
+    "a protocol-only limit retains the same ranking without building the model prompt");
   const full = await prepareMemoryCatalog(entries, { tokenBudget: 30_000 }); assert.equal(full.entries.length, 80); assert.equal(full.prefiltered, false);
   const screened = await prepareMemoryCatalog(entries, { tokenBudget: 500 }); assert.equal(screened.prefiltered, true); assert.ok(screened.entries.some(entry => entry.id === "entry-79"));
   const navigation = await buildMemoryNavigation(entries, new Set(["entry-0"]), 300); assert.ok(navigation.tokens <= 300); assert.equal(navigation.total, 79); assert.equal(navigation.truncated, true);

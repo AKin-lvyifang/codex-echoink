@@ -1,3 +1,4 @@
+import { diaryLifeEvidence, isDiaryMood, type DiaryMood } from "./life-extraction";
 import { CAUSE } from "../core/error-copy";
 import { diaryFingerprint, matchDiaryItem, sameCandidate } from "./identity";
 import { dedupePrompt, DIARY_ORGANIZER_SYSTEM, extractionPrompt } from "./prompts";
@@ -8,7 +9,7 @@ import type {
   DiaryFinanceSnapshot, DiaryItem, DiaryOrganizerOptions, DiaryOrganizerPorts, DiaryOrganizerState, DiaryOrganizerSummary, DiaryTodoSnapshotEntry,
   DiarySource, DiaryWrittenRecord, DiaryWriteInput,
 } from "./types";
-import { dayDistance, diaryCandidateContext, financeDuplicateCandidates, localDate, parseDiaryCandidates, parseDiaryJson, validDiaryDate, validateDiaryCandidate, type DiaryEntryReview } from "./validation";
+import { dayDistance, diaryCandidateContext, financeDuplicateCandidates, localDate, validateDiaryExtraction, parseDiaryJson, validDiaryDate, validateDiaryCandidate, type DiaryEntryReview } from "./validation";
 
 export const DIARY_ORGANIZER_DEFAULTS = {
   stableMs: 60 * 60 * 1000,
@@ -28,6 +29,7 @@ const yuan = (cents: number) => (cents / 100).toFixed(2).replace(/\.00$/u, "");
 export class DiaryOrganizerEngine {
   private state: DiaryOrganizerState = emptyDiaryOrganizerState();
   private initialization: Promise<void> | null = null;
+  private initialized = false;
   private queue: Promise<unknown> = Promise.resolve();
   private active = false;
   private disposed = false;
@@ -39,9 +41,11 @@ export class DiaryOrganizerEngine {
   }
 
   get running(): boolean { return this.active; }
+  get enabled(): boolean { return !this.disposed && this.ports.isEnabled(); }
+  get mayHaveHistory(): boolean { return !this.initialized || this.state.enabledAt !== null || this.state.documents.length > 0; }
 
   async initialize(): Promise<void> {
-    this.initialization ??= this.ports.loadState().then(raw => { this.state = readDiaryOrganizerState(raw); });
+    this.initialization ??= this.ports.loadState().then(raw => { this.state = readDiaryOrganizerState(raw); this.initialized = true; });
     await this.initialization;
   }
 
@@ -65,6 +69,21 @@ export class DiaryOrganizerEngine {
   }
 
   getState(): DiaryOrganizerState { return structuredClone(this.state); }
+
+  getLifeEvidence(since: string, until: string) {
+    return this.state.documents.flatMap(doc => doc.life && doc.date >= since && doc.date <= until
+      ? [{ id: doc.id, path: doc.path, date: doc.date, life: structuredClone(doc.life) }] : []);
+  }
+
+  correctMood(id: string, kind: DiaryMood): Promise<void> {
+    return this.exclusive(async () => {
+      const doc = this.state.documents.find(value => value.id === id);
+      const previous = doc?.life;
+      if (!this.ports.isEnabled() || !doc || !previous?.mood || !isDiaryMood(kind)) throw new Error("情绪记录已不可用。");
+      doc.life = { ...previous, mood: { ...previous.mood, kind, corrected: true } };
+      try { await this.save(); } catch (error) { doc.life = previous; throw error; }
+    });
+  }
 
   getSummary(): DiaryOrganizerSummary {
     const items = structuredClone(this.state.items);
@@ -114,6 +133,7 @@ export class DiaryOrganizerEngine {
         .sort((a, b) => a.date.localeCompare(b.date) || a.path.localeCompare(b.path));
       const availablePaths = new Set(sources.map(source => source.path));
       const ready: Array<{ doc: DiaryDocumentState; content: string }> = [];
+      const limit = Math.max(0, Math.trunc(this.options.maxPerRun));
       for (const source of sources) {
         const content = await this.ports.readDiary(source.path);
         if (content === null) continue;
@@ -122,10 +142,10 @@ export class DiaryOrganizerEngine {
         if (doc.observations < 2 || this.now() - doc.stableSince < this.options.stableMs) continue;
         if (doc.lastFailureAt !== undefined && this.now() - doc.lastFailureAt < this.options.retryMs) continue;
         if (doc.processedFingerprint === fingerprint && !(doc.financePending && this.ports.hasFinanceAccess())) continue;
-        ready.push({ doc, content });
+        if (ready.length < limit) ready.push({ doc, content });
       }
       await this.save();
-      for (const { doc, content } of ready.slice(0, this.options.maxPerRun)) {
+      for (const { doc, content } of ready) {
         if (!this.ports.isEnabled() || this.ports.isBusy() || this.disposed) break;
         try {
           await this.processDocument(doc, content);
@@ -194,8 +214,10 @@ export class DiaryOrganizerEngine {
     const todos = await this.ports.readTodoSnapshot();
     doc.truncated = content.length > this.options.maxDiaryChars;
     const modelContent = content.slice(0, this.options.maxDiaryChars);
-    const candidates = parseDiaryCandidates(await this.model("extract", extractionPrompt({ content: modelContent, date: doc.date, truncated: doc.truncated, financeEnabled, finance })))
-      .filter(candidate => financeEnabled || candidate.type === "todo");
+    const response = parseDiaryJson(await this.model("extract", extractionPrompt({ content: modelContent, date: doc.date, truncated: doc.truncated, financeEnabled, finance })));
+    const life = diaryLifeEvidence(response, modelContent);
+    const extraction = validateDiaryExtraction(response);
+    const candidates = extraction.candidates.filter(candidate => financeEnabled || candidate.type === "todo");
     if (!await this.sourceUnchanged(doc, content)) return;
 
     const judgment = await this.judgeDiary(candidates, content, finance, todos, doc.date);
@@ -242,9 +264,10 @@ export class DiaryOrganizerEngine {
       else current.push(item);
     }
     // Never delete/replace a written record because its source sentence disappeared.
-    if (!doc.truncated) for (const item of existing) {
+    if (!doc.truncated && !extraction.incomplete) for (const item of existing) {
+      const quote = typeof item.candidate.quote === "string" ? item.candidate.quote.trim() : "";
       if (!used.has(item.id) && item.written && item.status !== "undone" && item.status !== "ignored"
-        && (financeEnabled || item.candidate.type !== "finance")) {
+        && quote && !content.includes(quote) && (financeEnabled || item.candidate.type !== "finance")) {
         item.status = "review";
         item.reasons = ["原日记已找不到这条已写入内容，现有记录保持不变"];
         item.sourceFingerprint = doc.fingerprint;
@@ -258,7 +281,8 @@ export class DiaryOrganizerEngine {
     // Every Todo receives the complete eligible snapshot, so paraphrased tasks are
     // compared semantically instead of being lost to a text-similarity prefilter.
     if (judgment?.dedupe) this.applyJudgedDedupe(judgment.dedupe, current, candidateIndex, dedupeInputs);
-    else if (dedupeInputs.some(input => input.financeMatches.length || input.todoMatches.length) || dedupeInputs.length > 1) {
+    else if (dedupeInputs.some(input => input.financeMatches.length || input.todoMatches.length)
+      || current.length > new Set(current.map(item => item.candidate.type)).size) {
       await this.applyDedupe(modelContent, dedupeInputs, current);
     }
     await this.save();
@@ -277,9 +301,19 @@ export class DiaryOrganizerEngine {
       }
       await this.writeItem(item, doc);
     }
-    doc.processedFingerprint = doc.fingerprint;
+    if (!await this.sourceUnchanged(doc, content)) return;
+    if (doc.life?.mood?.corrected) life.mood = doc.life.mood;
+    doc.life = life;
     doc.financePending = !financeEnabled;
-    doc.lastFailureAt = undefined;
+    if (extraction.incomplete) {
+      // Keep successful writes and review entries. Unreadable candidates retry
+      // through the same persisted backoff as other incomplete extraction results.
+      if (doc.processedFingerprint === doc.fingerprint) doc.processedFingerprint = undefined;
+      doc.lastFailureAt = this.now();
+    } else {
+      doc.processedFingerprint = doc.fingerprint;
+      doc.lastFailureAt = undefined;
+    }
     await this.save();
   }
 
@@ -294,6 +328,7 @@ export class DiaryOrganizerEngine {
     const pairOwner = new Map<string, { index: number; match: string }>();
     for (const [index, candidate] of candidates.entries()) {
       if (candidate.type === "finance") {
+        if (!Number.isSafeInteger(candidate.amountCents) || candidate.amountCents <= 0 || !validDiaryDate(candidate.date) || typeof candidate.merchant !== "string") continue;
         const context = diaryCandidateContext(candidate, content) || candidate.quote;
         // 日记日期和抽出的这笔一起给，判断模型才能对上“昨晚打车 35”和已有的“11-07 23:40”。
         const facts = { date: diaryDate, candidate: `${candidate.merchant} ${yuan(candidate.amountCents)} 元 · ${candidate.date}` };
@@ -311,13 +346,14 @@ export class DiaryOrganizerEngine {
           expenses.push({ id, text: context, ...facts, existing: `${earlier.merchant} ${yuan(earlier.amountCents)} 元 · ${earlier.date} · ${earlier.quote}` });
         }
       } else {
+        if (typeof candidate.text !== "string" || !candidate.text.trim()) continue;
         for (const todo of todos) {
           const id = `t${todoPairs.length}`;
           pairOwner.set(id, { index, match: todo.id });
           todoPairs.push({ id, a: candidate.text, b: todo.text });
         }
         for (const [earlierIndex, earlier] of candidates.slice(0, index).entries()) {
-          if (earlier.type !== "todo") continue;
+          if (earlier.type !== "todo" || typeof earlier.text !== "string" || !earlier.text.trim()) continue;
           const id = `t${todoPairs.length}`;
           pairOwner.set(id, { index, match: `#${earlierIndex}` });
           todoPairs.push({ id, a: candidate.text, b: earlier.text });

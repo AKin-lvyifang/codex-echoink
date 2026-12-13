@@ -48,8 +48,9 @@ export function observeUsageStream(
   const now = options.now ?? Date.now;
   const recordedAt = now();
   const additionalInputTokens = Promise.resolve(options.additionalInputTokens).then(count => Number.isSafeInteger(count) ? Math.max(0, count!) : 0);
-  const inputTokens = Promise.all([estimateUsageInputTokensAsync(options.context), additionalInputTokens]).then(([count, additional]) => count + additional);
-  let settled = false;
+  const inputTokens = Promise.all([estimateUsageInputTokensAsync(options.context), additionalInputTokens])
+    .then(([count, additional]) => count + additional, () => undefined);
+  let terminal = false;
   let partial: AssistantMessage | undefined;
   const interrupted = (): AssistantMessage => ({ role: "assistant", api: partial?.api ?? "openai-completions",
     provider: options.provider, model: options.model, timestamp: now(), content: partial?.content ?? [],
@@ -57,14 +58,18 @@ export function observeUsageStream(
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
     stopReason: "error", errorMessage: "provider_stream_interrupted" });
   const record = async (message: AssistantMessage, status: UsageRequestEvent["status"]) => {
-    if (settled) return;
-    settled = true;
-    const outputTokens = await (options.estimateOutputTokens?.(message) ?? estimateUsageOutputTokensAsync(message));
-    // A local admission error or rejected request is not evidence of inference.
-    if (status !== "completed" && outputTokens === 0) return;
     try {
+      let outputTokens = await (options.estimateOutputTokens?.(message) ?? estimateUsageOutputTokensAsync(message));
+      if (status !== "completed" && outputTokens === 0 && partial && partial.content !== message.content) {
+        message = partial;
+        outputTokens = await (options.estimateOutputTokens?.(message) ?? estimateUsageOutputTokensAsync(message));
+      }
+      // A local admission error or rejected request is not evidence of inference.
+      if (status !== "completed" && outputTokens === 0) return;
+      const measuredInput = await inputTokens;
+      if (measuredInput === undefined) throw new Error("usage_input_count_failed");
       await options.recordUsage({ requestId, recordedAt, provider: options.provider, model: options.model,
-        source: options.source, inputTokens: await inputTokens, outputTokens, status, standard: USAGE_TOKEN_STANDARD,
+        source: options.source, inputTokens: measuredInput, outputTokens, status, standard: USAGE_TOKEN_STANDARD,
         ...(options.provider === "xiaoecho" && options.model !== "auto" && message.model === "auto" ? { xiaoechoFallback: true } : {}) });
     } catch {
       try { options.onRecordError?.(); } catch { /* Statistics never fail inference. */ }
@@ -74,23 +79,22 @@ export function observeUsageStream(
     try {
       for await (const event of upstream) {
         if ("partial" in event) partial = event.partial;
-        if (event.type === "done") await record(event.message, "completed");
-        else if (event.type === "error") {
-          const message = await estimateUsageOutputTokensAsync(event.error) > 0 ? event.error : partial ?? event.error;
-          await record(message, event.reason === "aborted" ? "cancelled" : "failed");
+        if (event.type === "done" || event.type === "error") {
+          terminal = true;
+          if (event.type === "done") await record(event.message, "completed");
+          else await record(event.error, event.reason === "aborted" ? "cancelled" : "failed");
         }
         output.push(event);
+        if (terminal) break;
       }
-      if (!settled) {
+    } catch {
+      // A transport can throw or close without sending a terminal event.
+    } finally {
+      if (!terminal) {
         const error = interrupted();
         await record(error, "failed");
         output.push({ type: "error", reason: "error", error });
       }
-      output.end();
-    } catch {
-      const error = interrupted();
-      await record(error, "failed");
-      output.push({ type: "error", reason: "error", error });
       output.end();
     }
   })();

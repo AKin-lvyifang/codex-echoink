@@ -1,3 +1,4 @@
+import { mapBatches } from "../../core/map-batches";
 import { planMemoryAssociations } from './memory-association-plan';
 import { planControlledProjectionSources, planDreamCorrections, planUndoDreamCorrection } from './dream-mutation-plan';
 import { PersonalMemoryAccessError } from './personal-memory-error';
@@ -58,6 +59,17 @@ const { createHash, randomUUID } = getDesktopCrypto();
 const { watch } = getDesktopFs();
 const { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, rm, unlink, writeFile } = getDesktopFsPromises();
 const path = getDesktopPath();
+
+const MEMORY_IO_BATCH = 12;
+type MemoryRecordSnapshot = {
+  readonly stamps: ReadonlyMap<string, string>;
+  readonly records: ReadonlyMap<string, PersonalMemoryRecord>;
+};
+
+function recordStamp(stat: import("node:fs").Stats): string | undefined {
+  // A missing file identity on a virtual drive means we read the source again.
+  return stat.isFile() && stat.ino ? [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":") : undefined;
+}
 
 const MAX_OVERVIEW_CHARS = 20_000;
 const MAX_RECORD_CONTENT_CHARS = 24_000;
@@ -403,6 +415,11 @@ export class PersonalMemoryRepository {
   /** Recover existing storage transactions before identity inventory, without creating memory or reconciling it. */
   async recoverStorageTransactions(): Promise<void> {
     if (!await pathExists(this.layout.root)) return;
+    const mobile = path.join(this.layout.runtime, "mobile-transactions");
+    const desktop = this.layout.transactions;
+    await this.assertManagedPathsSafe([desktop, mobile]);
+    const pending = async (directory: string) => await pathExists(directory) && (await readdir(directory)).length > 0;
+    if (!await pending(desktop) && !await pending(mobile)) return;
     await this.assertManagedTreeSafe();
     await this.assertNoMobileTransactions();
     if (await pathExists(this.layout.transactions)) await this.recoverPendingTransactions();
@@ -410,40 +427,33 @@ export class PersonalMemoryRepository {
 
   private async initializeOnce(): Promise<Readonly<PersonalMemoryLayout>> {
     await mkdir(this.vaultPath, { recursive: true });
-    for (const component of [
-      this.layout.root,
-      this.layout.sharedUser,
-      this.layout.history,
-      this.layout.runtime
-    ]) {
-      await this.assertNotSymlink(component);
+    for (const parent of [this.layout.root, this.layout.sharedUser, this.layout.history, this.layout.runtime]) {
+      await this.prepareDirectory(parent);
     }
-    for (const directory of [
-      this.layout.sharedUser,
-      this.layout.facts,
-      this.layout.views,
-      this.layout.decisions,
-      this.layout.active,
-      this.layout.episodes,
-      this.layout.secondary,
-      this.layout.runtime,
-      this.layout.transactions,
-      this.layout.backups
-    ]) {
-      await this.assertNotSymlink(directory);
-      await mkdir(directory, { recursive: true });
-    }
-    await this.assertManagedTreeSafe();
-    await this.recoverPendingTransactions();
-    await writeIfMissing(this.layout.user, defaultUserProfile());
-    await writeIfMissing(this.layout.memory, defaultMemoryOverview());
-    await writeIfMissing(this.layout.audit, "");
+    await mapBatches([
+      this.layout.facts, this.layout.views, this.layout.decisions, this.layout.active,
+      this.layout.episodes, this.layout.secondary, this.layout.transactions, this.layout.backups
+    ], MEMORY_IO_BATCH, directory => this.prepareDirectory(directory));
+
+    // Scope the inventory to this initialization only. Recovery, first setup
+    // and external callbacks can change the tree before reconciliation.
+    const stamps = new Map<string, string>();
+    await this.assertManagedTreeSafe(stamps);
+    const recovered = await this.recoverPendingTransactions();
+    const created = await Promise.all([
+      writeIfMissing(this.layout.user, defaultUserProfile()),
+      writeIfMissing(this.layout.memory, defaultMemoryOverview()),
+      writeIfMissing(this.layout.audit, "")
+    ]);
     if (this.secondaryRecordsProvider) {
       this.secondaryCache = [...(await this.secondaryRecordsProvider())];
     }
-    await this.assertManagedTreeSafe();
-    await this.reconcileMarkdownTruth();
-    await this.hydrateCachesFromDisk();
+    if (recovered || created.some(Boolean) || this.secondaryRecordsProvider) {
+      stamps.clear();
+      await this.assertManagedTreeSafe(stamps);
+    }
+    const records = await this.reconcileMarkdownTruth();
+    await this.hydrateCachesFromDisk(records ? { stamps, records: new Map(records.map(item => [item.file, item])) } : undefined);
     if (this.watchExternalChanges) this.startExternalWatchers();
     return this.layout;
   }
@@ -2475,9 +2485,9 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
     });
   }
 
-  private async hydrateCachesFromDisk(): Promise<void> {
+  private async hydrateCachesFromDisk(snapshot?: MemoryRecordSnapshot): Promise<void> {
     const manifest = await this.readManifestFromDisk();
-    const records = await this.readAllRecordsFromDisk(manifest);
+    const records = await this.readAllRecordsFromDisk(manifest, snapshot);
     const agent = "";
     const [user, memory] = await Promise.all([
       readUtf8Bounded(this.layout.user, USER_MD_HARD_MAX_BYTES, "USER.md"),
@@ -2692,8 +2702,7 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
     );
   }
 
-  private async reconcileMarkdownTruth(): Promise<void> {
-    await this.assertManagedTreeSafe();
+  private async reconcileMarkdownTruth(): Promise<PersonalMemoryRecord[] | undefined> {
     const [user, markdownRecords, current] = await Promise.all([
       readUtf8Bounded(this.layout.user, USER_MD_HARD_MAX_BYTES, "USER.md"),
       this.readMarkdownRecords(),
@@ -2791,7 +2800,7 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
         await atomicWrite(this.layout.manifest, jsonText(upgraded));
       }
       await this.repairDerivedFiles(upgraded, markdownRecords);
-      return;
+      return markdownRecords;
     }
 
     const targetRevision = current.revision + 1;
@@ -2966,14 +2975,19 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
       this.layout.episodes
     ]) {
       const entries = await readdir(directory, { withFileTypes: true });
-      for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
-        const target = path.join(directory, entry.name);
+      const files = entries.filter(entry => {
         if (entry.isSymbolicLink()) {
-          throw new PersonalMemoryAccessError("unsafe_path", `Memory record must not be a symlink: ${target}`);
+          throw new PersonalMemoryAccessError("unsafe_path", `Memory record must not be a symlink: ${path.join(directory, entry.name)}`);
         }
-        if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+        return entry.isFile() && entry.name.endsWith(".md");
+      }).sort((left, right) => left.name.localeCompare(right.name));
+      const parsedFiles = await mapBatches(files, MEMORY_IO_BATCH, async entry => {
+        const target = path.join(directory, entry.name);
         const relativePath = path.relative(this.layout.root, target).split(path.sep).join(path.posix.sep);
-        const parsed = parseRecord(await readFile(target, "utf8"), relativePath);
+        return parseRecord(await readFile(target, "utf8"), relativePath);
+      });
+      for (const parsed of parsedFiles) {
+        const relativePath = parsed.file;
         if (recordRelativePath(parsed.kind, parsed.id) !== relativePath) {
           throw new PersonalMemoryAccessError(
             "invalid_request",
@@ -2990,7 +3004,7 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
     return records.sort((left, right) => left.id.localeCompare(right.id));
   }
 
-  private async assertManagedPathsSafe(targets: readonly string[]): Promise<void> {
+  private async assertManagedPathsSafe(targets: readonly string[]): Promise<string> {
     const vaultStat = await lstat(this.vaultPath);
     if (vaultStat.isSymbolicLink()) {
       throw new PersonalMemoryAccessError("unsafe_path", "Active Vault root must not be a symlink");
@@ -3008,25 +3022,33 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
     for (const target of [...paths].sort((a, b) => a.length - b.length)) {
       await inspectManagedTreeNodeSafety(target, vaultRealPath, { allowMissing: true });
     }
+    return vaultRealPath;
   }
 
-  private async assertManagedTreeSafe(): Promise<void> {
+  private async assertManagedTreeSafe(stamps?: Map<string, string>): Promise<void> {
     const vaultStat = await lstat(this.vaultPath);
     if (vaultStat.isSymbolicLink()) {
       throw new PersonalMemoryAccessError("unsafe_path", "Active Vault root must not be a symlink");
     }
     const vaultRealPath = await realpath(this.vaultPath);
-    const visit = async (target: string, allowMissing: boolean): Promise<void> => {
-      const stat = await inspectManagedTreeNodeSafety(target, vaultRealPath, { allowMissing });
-      if (!stat || !stat.isDirectory()) return;
-      const entries = await readdir(target, { withFileTypes: true });
-      for (const entry of entries) await visit(path.join(target, entry.name), true);
+    if (await pathExists(this.layout.root)) await inspectManagedTreeNodeSafety(this.layout.root, vaultRealPath);
+    if (!await pathExists(this.layout.sharedUser)) return;
+    // One bounded queue for the whole tree, including deeply nested backups.
+    const queue = [this.layout.sharedUser];
+    const visit = async (target: string) => {
+      const stat = await inspectManagedTreeNodeSafety(target, vaultRealPath, { allowMissing: target !== this.layout.sharedUser });
+      if (!stat) return;
+      if (stat.isDirectory()) {
+        for (const entry of await readdir(target, { withFileTypes: true })) queue.push(path.join(target, entry.name));
+      } else if (stamps && target.startsWith(this.layout.history + path.sep) && target.endsWith(".md")) {
+        const stamp = recordStamp(stat);
+        if (stamp) stamps.set(target, stamp);
+      }
     };
-    for (const parent of [this.layout.root]) {
-      if (await pathExists(parent)) await inspectManagedTreeNodeSafety(parent, vaultRealPath);
-    }
-    for (const managedRoot of [this.layout.sharedUser]) {
-      if (await pathExists(managedRoot)) await visit(managedRoot, false);
+    for (let start = 0; start < queue.length;) {
+      const batch = queue.slice(start, start + MEMORY_IO_BATCH);
+      start += batch.length;
+      await Promise.all(batch.map(visit));
     }
   }
 
@@ -3185,8 +3207,8 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
     if (fixed) this.fixedContextCache = Object.freeze(fixed);
   }
 
-  private async recoverPendingTransactions(): Promise<void> {
-    if (!(await pathExists(this.layout.transactions))) return;
+  private async recoverPendingTransactions(): Promise<boolean> {
+    if (!(await pathExists(this.layout.transactions))) return false;
     const entries = await readdir(this.layout.transactions, { withFileTypes: true });
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
@@ -3207,6 +3229,7 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
         await this.rollbackTransaction(transactionRoot, plan);
       }
     }
+    return entries.some(entry => entry.isDirectory());
   }
 
   private async rollbackTransaction(transactionRoot: string, plan: TransactionPlan): Promise<void> {
@@ -3336,10 +3359,12 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
     return [...this.recordsCache];
   }
 
-  private async readAllRecordsFromDisk(manifest: PersonalMemoryManifest): Promise<PersonalMemoryRecord[]> {
-    const records = await Promise.all(
-      manifest.records.map(async (record) => await this.readRecordFromDisk(record))
-    );
+  private async readAllRecordsFromDisk(manifest: PersonalMemoryManifest, snapshot?: MemoryRecordSnapshot): Promise<PersonalMemoryRecord[]> {
+    if (!manifest.records.length) return [];
+    const directories = new Set(manifest.records.map(record => path.dirname(this.absoluteFromRelative(record.file))));
+    const vaultRealPath = await this.assertManagedPathsSafe([...directories]);
+    const records = await mapBatches(manifest.records, MEMORY_IO_BATCH, record =>
+      this.readRecordFromDisk(record, vaultRealPath, snapshot));
     records.sort((a, b) => a.id.localeCompare(b.id));
     return records;
   }
@@ -3358,10 +3383,13 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
     return await this.readRecordFromDisk(metadata);
   }
 
-  private async readRecordFromDisk(metadata: ManifestRecord): Promise<PersonalMemoryRecord> {
+  private async readRecordFromDisk(metadata: ManifestRecord, verifiedRoot?: string, snapshot?: MemoryRecordSnapshot): Promise<PersonalMemoryRecord> {
     const target = this.absoluteFromRelative(metadata.file);
-    await this.assertManagedPathsSafe([target]);
-    const parsed = parseRecord(await readFile(target, "utf8"), metadata.file);
+    const root = verifiedRoot ?? await this.assertManagedPathsSafe([path.dirname(target)]);
+    const stat = await inspectManagedTreeNodeSafety(target, root, { allowMissing: true });
+    const stamp = stat && recordStamp(stat);
+    const previous = stamp && snapshot?.stamps.get(target) === stamp ? snapshot.records.get(metadata.file) : undefined;
+    const parsed = previous ?? parseRecord(await readFile(target, "utf8"), metadata.file);
     if (stableJson(recordMetadata(parsed)) !== stableJson(metadata)) {
       throw new PersonalMemoryAccessError("invalid_request", `Memory metadata drift detected for ${metadata.id}`);
     }
@@ -3438,11 +3466,15 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
     return target;
   }
 
-  private async assertNotSymlink(target: string): Promise<void> {
-    if (!(await pathExists(target))) return;
-    if ((await lstat(target)).isSymbolicLink()) {
+  private async prepareDirectory(target: string): Promise<void> {
+    const stat = await lstat(target).catch((error: unknown) => {
+      if (isFileSystemErrorCode(error, "ENOENT")) return undefined;
+      throw error;
+    });
+    if (stat?.isSymbolicLink()) {
       throw new PersonalMemoryAccessError("unsafe_path", `Managed Memory directory must not be a symlink: ${target}`);
     }
+    if (!stat?.isDirectory()) await mkdir(target, { recursive: true });
   }
 
   private async assertNoMobileTransactions(): Promise<void> {
@@ -3981,8 +4013,10 @@ async function atomicWrite(target: string, content: string): Promise<void> {
   await rename(temporary, target);
 }
 
-async function writeIfMissing(target: string, content: string): Promise<void> {
-  if (!(await pathExists(target))) await atomicWrite(target, content);
+async function writeIfMissing(target: string, content: string): Promise<boolean> {
+  if (await pathExists(target)) return false;
+  await atomicWrite(target, content);
+  return true;
 }
 
 async function pathExists(target: string): Promise<boolean> {

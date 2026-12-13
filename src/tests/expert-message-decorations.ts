@@ -178,6 +178,28 @@ export async function runExpertMessageDecorationsTests(): Promise<void> {
     assert.equal([...virtualListEl.querySelectorAll<HTMLElement>("[data-message-id]")].some(node => node.dataset.messageId === toolMessageId), false);
     assert.equal(virtualListEl.querySelectorAll(".echoink-expert-event").length, 0, "an offscreen old event must not be appended at the visible conversation end");
     assert([...virtualListEl.children].every(row => row.classList.contains("codex-virtual-row")));
+
+    const beforeScroll = [...virtualListEl.children] as HTMLElement[];
+    const retained = beforeScroll[Math.floor(beforeScroll.length / 2)]!;
+    const disclosure = retained.querySelector("details")!;
+    disclosure.open = true;
+    const message = disclosure.querySelector<HTMLElement>("[data-message-id]")!;
+    const text = document.createTextNode("selected");
+    message.appendChild(text);
+    const selection = document.getSelection()!;
+    selection.setBaseAndExtent(text, 1, text, 4);
+    messagesEl.scrollTop -= 360;
+    renderMessages(host, { fromScroll: true, viewportOnly: true }); flushFrames();
+    const afterScroll = [...virtualListEl.children] as HTMLElement[];
+    assert.ok(afterScroll.some(node => !beforeScroll.includes(node)) && beforeScroll.some(node => !afterScroll.includes(node)));
+    assert.ok(afterScroll.includes(retained) && disclosure.open, "an overlapping row retains its open state");
+    assert.equal(selection.anchorNode, text);
+    assert.equal(selection.toString(), "ele");
+    const indexes = afterScroll.map(row => Number(row.dataset.index));
+    assert.ok(indexes.every((index, i) => index === indexes[0] + i), "scrolling upward prepends new rows in order");
+    session.messages = session.messages.map(item => item.id === message.dataset.messageId ? { ...item, text: "Edited" } : item);
+    renderMessages(host, { fromScroll: true, viewportOnly: true }); flushFrames();
+    assert.equal(retained.isConnected, false, "a changed visible message is rebuilt even when the scroll window is unchanged");
     messagesEl.scrollTop = 0; renderer.resetVirtualWindow();
     renderMessages(host, { preserveScroll: true }); flushFrames(); assertDecorations();
 

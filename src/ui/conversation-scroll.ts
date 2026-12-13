@@ -26,6 +26,8 @@ export interface MessageRenderScheduleOptions {
   forceBottom?: boolean;
   fromScroll?: boolean;
   preserveScroll?: boolean;
+  /** Only moving through existing content. A queued content update always wins. */
+  viewportOnly?: boolean;
 }
 
 export type AnimationFrameScheduler = (callback: () => void) => number;
@@ -34,6 +36,7 @@ export class MessageScrollFollowController {
   paused = false;
   private pendingRenderForceBottom = false;
   private pendingRenderFromScroll = false;
+  private pendingViewportOnly = false;
   private pendingMeasureForceBottom = false;
   private frameScheduled = false;
   private renderWork: ((options: MessageRenderScheduleOptions) => void) | null = null;
@@ -75,6 +78,7 @@ export class MessageScrollFollowController {
     this.pendingRenderForceBottom = this.pendingRenderForceBottom || (Boolean(options.forceBottom) && !this.paused);
     if (options.fromScroll && !this.pendingRenderForceBottom) this.pendingRenderFromScroll = true;
     else if (!options.fromScroll) this.pendingRenderFromScroll = false;
+    this.pendingViewportOnly = !!options.viewportOnly && (!this.renderWork || this.pendingViewportOnly);
     this.renderWork = render;
     this.scheduleFrame(scheduleFrame);
   }
@@ -91,11 +95,13 @@ export class MessageScrollFollowController {
       this.pendingMeasureForceBottom = false;
       const forceBottom = (this.pendingRenderForceBottom || shouldMeasure) && !this.paused && !this.animating;
       const fromScroll = this.pendingRenderFromScroll && !forceBottom;
+      const viewportOnly = this.pendingViewportOnly && !forceBottom;
+      this.pendingViewportOnly = false;
       this.pendingRenderForceBottom = false;
       this.pendingRenderFromScroll = false;
       // Rendering measures the newly mounted rows itself. A queued measure is
       // only needed when this frame contains incremental content updates.
-      if (render) render({ forceBottom, fromScroll, preserveScroll: (this.paused || this.animating) && !forceBottom });
+      if (render) render({ forceBottom, fromScroll, preserveScroll: (this.paused || this.animating) && !forceBottom, ...(viewportOnly ? { viewportOnly } : {}) });
       else measure?.(shouldMeasure);
     };
     scheduleFrame(() => {
@@ -139,7 +145,7 @@ export class MessageScrollFollowController {
       messages.scrollTop = start + (target - start) * conversationScrollProgress(now - startedAt);
       if (now - startedAt < CONVERSATION_SCROLL_DURATION_MS) {
         this.scrollAnimation = win.requestAnimationFrame(step);
-        render({ fromScroll: true, preserveScroll: true });
+        render({ fromScroll: true, preserveScroll: true, viewportOnly: true });
       } else {
         this.scrollAnimation = 0;
         this.animationWindow = null;

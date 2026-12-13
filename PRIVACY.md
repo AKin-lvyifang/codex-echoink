@@ -14,6 +14,8 @@ The complete disclosures for the EchoInk Agent plugin. A short summary is in the
 
 - **Conversations and work records from other devices.** Share data with other devices is on by default on desktop, phone, and tablet. It writes device names and activity times, work projects and their progress, conversation titles and message text, and brief tool steps to `EchoInk/同步数据` in the current vault. The first pass mirrors conversations updated in the last 30 days. Later passes update a conversation when it produces a new result. Creating the mirror and opening received records require no EchoInk account. If you enable EchoInk Cloud Sync, these records are encrypted and transferred as described below. If you include this folder in Obsidian Sync or another tool, that service stores its copies under its own privacy and retention terms. Turning off mirroring stops future writes. Files already created stay in the vault and can still be transferred by a sync service you have enabled. On desktop, continuing a chat can create a new local conversation with the received messages. On mobile, the received text is first added to the draft. When you send it, the selected model service's policy applies.
 
+- **Desktop workbench Life mode.** Birth date, expected lifespan, retirement age, important dates, writing activity, and mood and health records extracted from journal entries are stored locally. With Sync data to other devices on, EchoInk also writes the birth date, the two ages, and important dates to `EchoInk/同步数据` in the vault. Those files can be sent by the vault sync service you enable.
+
 - **Knowledge organization on phones and tablets.** When you start organizing sources, the plugin stores source paths, drafts, and write progress for the current batch in Obsidian’s local IndexedDB storage so you can resume after an interruption. Recent organization keeps the latest 20 batch records. Those records do not sync with the vault. Organization uses the selected model service. Notes written to the vault follow the settings and policies of any sync service you use.
 
 - **To-dos and finance.** Tasks, subtasks, categories, and financial records are stored in the current vault. Text entered for a quick task or transaction is parsed on your device. With finance AI enabled, importing bills for a completed month can generate a closing report. Report generation sends that month's financial summary, dates, merchants, categories and amounts for selected transactions, and relevant journal excerpts to the selected model. When a model or smart judgment is used, the corresponding service terms below apply.
@@ -67,6 +69,8 @@ The complete disclosures for the EchoInk Agent plugin. A short summary is in the
 ## Data sent to third-party services
 
 - **Model requests:** Your selected model service receives the prompts, notes, attachments, memory, and tool results needed for the current AI request. Model services may require their own account and charge separately; image input requires a vision-capable model.
+
+- **Automatic journal organization.** When enabled, EchoInk sends journal entries being organized to the current model to extract to-dos and, on desktop, mood and health records. The selected model’s privacy and billing terms apply.
 
 - **OpenCode Go.** Choosing this plan for a request or running a connection test sends your OpenCode Go API key, the content needed for that request, a session identifier, and the EchoInk client identifier to `https://opencode.ai/inference/go/v1`. OpenCode's terms govern plans, usage, and data retention.
 

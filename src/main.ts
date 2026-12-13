@@ -16,6 +16,8 @@ import type { MemoryPagePort, MemoryPageRequest, MemoryReceipt } from "./home/me
 import { loadNativeJournalSettings } from "./home/native-journal";
 import { getExcalidrawService } from "./excalidraw/service";
 import { getDesktopCrypto } from "./platform/desktop-crypto";
+import { subscribeVaultFileChanges } from "./platform/vault-events";
+import { releaseReactHostEvents } from "./ui/react-host-events";
 import { DesktopExpertController } from "./plugin/expert-controller";
 import { applyExpertIdentityOverrides, isExpertAgent, isAgentHired, assertExpertAgentLocks } from "./agents/persona";
 import type { AgentRegistry } from "./agents/types";
@@ -24,7 +26,7 @@ import { embeddedWorkbenchViews } from "./home/workbench-module-panel";
 import { createObsidianWorkspaceService, type WorkspaceService } from "./workspace/service";
 import { createDesktopWorkspacePathGuard } from "./workspace/desktop-safety";
 import { WORKSPACE_PREVIEW_VIEW_TYPE } from "./workspace/view";
-import { EchoInkMcpController } from "./mcp-server/plugin-service";
+import type { EchoInkMcpController } from "./mcp-server/plugin-service";
 import { stopTaskSideWork } from "./plugin/task-management";
 import { enableTargetToolCalling, toolCallFailureInfo, toolCallRecoveryGuidance, toolCallRecoveryTarget, TOOL_CALL_RESUME_PROMPT } from "./agents/tool-call-recovery";
 import { agentCapabilityErrorText, knownAgentCapabilityDenial } from "./agents/capability-denial";
@@ -57,7 +59,7 @@ import { readNativeJournalContext, readNativeJournalSettings } from "./home/nati
 import { journalDateFromPath } from "./home/home-workbench-model";
 import { normalizeEnglishDiarySourcePath } from "./english-diary/task-context";
 import { workbenchModuleOwner, prefillWorkbenchModule } from "./home/module-navigation";
-import { latestTaskRun, type TaskInterruptionInfo, type TaskInterruptionReason, type TaskResumeContext } from "./agents/task-resume";
+import { latestTaskRun, type TaskInterruptionSummary, type TaskInterruptionInfo, type TaskInterruptionReason, type TaskResumeContext } from "./agents/task-resume";
 import { prepareTaskResumeSafety, readTaskResumeSafety } from "./plugin/task-resume-safety";
 import { assertTaskResumeCapabilities } from "./plugin/pi-production-runtime-composition";
 import { cloneQueuedTurnItem, type QueuedTurnItem } from "./ui/turn-queue";
@@ -65,7 +67,7 @@ import { frozenTurnReasoningSelectionIsValid } from "./ui/codex-view/turn-runner
 import { resolveComposerReasoningState } from "./ui/composer-reasoning";
 import { resolveAgentModelSelection } from "./agents/agent-model";
 import { readDurableTaskInterruptionStage } from "./harness/pi-native/pi-native-conversation-runtime";
-import { consumeAcceptedTaskDraft } from "./agents/task-workspace";
+import { consumeAcceptedTaskDraft, hasTaskDraftContent } from "./agents/task-workspace";
 import { ConversationRunService } from "./plugin/conversation-run-service";
 import type { CompanyService } from "./company/service";
 import { startCompanyService } from "./company/plugin-host";
@@ -94,6 +96,7 @@ import { EchoInkAppearance } from "./ui/appearance-theme";
 import { knowledgePathRole } from "./knowledge-base/root-paths";
 import { HomeActivityService } from "./home/home-activity-service";
 import { EchoInkWorkbenchView } from "./home/workbench-view";
+import type { LifeDeviceMirror } from "./home/life/sync";
 import { LifestyleService } from "./lifestyle/service";
 import type { LifestyleKind } from "./lifestyle/settings";
 import type { CodexSettingTab } from "./settings/settings-tab";
@@ -113,7 +116,7 @@ import { enabledSkillResources } from "./resources/registry";
 import type { ReviewManager } from "./review/manager";
 import {
   xiaoechoProviderModelConfig, getApiProviderModel, validateApiProvider, newId, apiProviderModelSupportsImage, apiProviderHasUsableCredential,
-  setEchoInkAccountCredentialProbe, ensureXiaoechoProvider, getActiveApiProvider, getActiveApiProviderModel, getEnglishDiaryApiProviderModel, getNoteCommentApiProviderModel, type ChatMessage, type CodexForObsidianSettings, type ResourceManagementTab } from "./settings/settings";
+  setEchoInkAccountCredentialProbe, ensureXiaoechoProvider, getActiveApiProvider, getActiveApiProviderModel, getEnglishDiaryApiProviderModel, getNoteCommentApiProviderModel, type ChatMessage, type CodexForObsidianSettings, type ResourceManagementTab, type StoredSession } from "./settings/settings";
 import { CodexView, VIEW_TYPE_CODEX } from "./ui/codex-view";
 import { registerEchoInkPluginFeatures, registerEchoInkStartupTasks } from "./plugin/bootstrap";
 import { EnglishDiaryController } from "./english-diary/controller";
@@ -220,6 +223,7 @@ import { MobileMemoryQuoteReader } from "./mobile/memory-quotes";
 import { MemoryOriginalQuoteReader } from "./harness/memory/memory-original-quote";
 import {
   SkillRuntimeCoordinator,
+  type SkillCatalogUse,
   type BuiltinSkillRuntimeSnapshot
 } from "./harness/resources/skill-runtime";
 import type { BuiltinSkillId } from "./harness/resources/builtin-skills";
@@ -237,6 +241,7 @@ import {
 const { homedir: reportHome } = getDesktopOs();
 const fsp = getDesktopFsPromises();
 const path = getDesktopPath();
+declare const require: (id: string) => unknown;
 
 interface PiConversationActivationTask {
   readonly generation: number;
@@ -357,7 +362,30 @@ export default class CodexForObsidianPlugin extends Plugin {
   async openWorkspacePreview(path: string): Promise<void> {
     const leaf = this.app.workspace.getLeaf("tab"); await leaf.setViewState({ type: WORKSPACE_PREVIEW_VIEW_TYPE, active: true, state: { file: path } }); await this.app.workspace.revealLeaf(leaf);
   }
-  echoInkMcp: EchoInkMcpController | null = null;
+  private echoInkMcpController: EchoInkMcpController | null = null;
+  private echoInkMcpDisposed = false;
+  get echoInkMcp(): EchoInkMcpController | null {
+    if (!Platform.isDesktopApp || this.echoInkMcpDisposed || !this.accountService) return null;
+    if (!this.echoInkMcpController) {
+      // The settings page reads this controller synchronously. A local require
+      // keeps the server SDK unevaluated until startup needs it or that page opens.
+      const { EchoInkMcpController } = require("./mcp-server/plugin-service") as typeof import("./mcp-server/plugin-service");
+      this.echoInkMcpController = new EchoInkMcpController(this);
+    }
+    return this.echoInkMcpController;
+  }
+
+  private async syncEchoInkMcp(): Promise<void> {
+    const controller = this.echoInkMcpController ?? (this.settings.mcpServer.enabled ? this.echoInkMcp : null);
+    await controller?.sync();
+  }
+
+  private disposeEchoInkMcp(): void {
+    this.echoInkMcpDisposed = true;
+    const controller = this.echoInkMcpController;
+    this.echoInkMcpController = null;
+    controller?.dispose();
+  }
   usageStore: UsageStore | null = null;
   /** One-person company: router dispatch, projects and reports. Desktop only; null until loaded. */
   companyService: CompanyService | null = null;
@@ -377,6 +405,7 @@ export default class CodexForObsidianPlugin extends Plugin {
   syncRequests: SyncRequestService | null = null;
   /** EchoInk cloud sync (Max/PRO); null until the company service starts or when the device id is unavailable. */
   cloudSync: CloudSyncController | null = null;
+  lifeDeviceMirror: LifeDeviceMirror | null = null;
   private personalMemoryCorrection: PersonalMemoryCorrectionService | null = null;
   private readonly productActivity = new ProductActivityGate();
   private developerMemoryChanging = false;
@@ -404,6 +433,7 @@ export default class CodexForObsidianPlugin extends Plugin {
     return this.journalFormatService;
   }
   async onload(): Promise<void> {
+    this.echoInkMcpDisposed = false;
     runErrors.reset(() => ({ secrets: configuredReportSecrets(this.settings ?? {}), vaultPath: this.getVaultPath(), homePath: reportHome() }));
     this.registerEvent(this.app.workspace.on("quit", tasks => {
       this.applicationQuitObserved = true;
@@ -485,20 +515,23 @@ export default class CodexForObsidianPlugin extends Plugin {
     this.app.workspace.onLayoutReady(() => { void this.ensureXiaoechoAfterSignIn(); });
     this.register(this.accountService.subscribe(() => { for (const view of [...this.app.workspace.getLeavesOfType(EXPERT_HALL_VIEW_TYPE).map(leaf => leaf.view as unknown), ...embeddedWorkbenchViews()]) { if (view instanceof ExpertHallView) void view.refresh().catch(() => {}); } }));
     if (Platform.isDesktopApp) {
-      this.echoInkMcp = new EchoInkMcpController(this);
-      this.register(() => { this.echoInkMcp?.dispose(); this.echoInkMcp = null; });
-      void this.echoInkMcp.sync().catch(error => console.error("EchoInk MCP startup failed", error));
+      this.register(() => this.disposeEchoInkMcp());
+      void this.syncEchoInkMcp().catch(error => console.error("EchoInk MCP startup failed", error));
     }
     this.lifestyle = new LifestyleService(this);
     await this.lifestyle.initialize();
     this.app.workspace.onLayoutReady(() => {
       const activity = this.homeActivity;
       if (!activity) return;
-      this.registerEvent(this.app.vault.on("create", (file) => activity.record(file.path, "created")));
-      this.registerEvent(this.app.vault.on("modify", (file) => activity.record(file.path, "modified")));
-      this.registerEvent(this.app.vault.on("rename", (file, oldPath) => activity.rename(oldPath, file.path)));
-      this.registerEvent(this.app.vault.on("delete", (file) => activity.delete(file.path)));
+      this.register(subscribeVaultFileChanges(this.app.vault, event => {
+        if (event.kind === "rename") activity.rename(event.oldPath, event.path, event.isFile);
+        else if (event.kind === "delete") activity.delete(event.path, event.isFile);
+        else if (event.isFile) activity.record(event.path, event.kind === "create" ? "created" : "modified");
+      }));
       this.registerEvent(this.app.workspace.on("file-open", (file) => activity.open(file?.path ?? null)));
+      this.registerEvent(this.app.workspace.on("editor-change", (_editor, context) => {
+        if (context.file) activity.touch(context.file.path);
+      }));
       activity.restoreOpen(this.app.workspace.getActiveFile()?.path ?? null);
     });
     await this.initializePiLocalData();
@@ -555,9 +588,9 @@ export default class CodexForObsidianPlugin extends Plugin {
   }
 
   onunload(): void {
+    releaseReactHostEvents();
     this.reportLogin.dispose();
-    disposeUsageTokenWorker();
-    this.echoInkMcp?.dispose();
+    this.disposeEchoInkMcp();
     this.diaryOrganizer?.dispose();
     this.diaryOrganizer = null;
     // Stop notifications synchronously, before the async service shutdown.
@@ -565,7 +598,7 @@ export default class CodexForObsidianPlugin extends Plugin {
     this.todoReminderService = null;
     this.todoStore?.dispose();
     this.todoStore = null;
-    void this.performUnload();
+    void this.performUnload().finally(disposeUsageTokenWorker);
   }
 
   private async performUnload(): Promise<void> {
@@ -1332,12 +1365,14 @@ export default class CodexForObsidianPlugin extends Plugin {
     statuses?: readonly PiConversationCatalogStatus[]
   ): Promise<Readonly<PiConversationCatalogEntry>[]> {
     const localData = await this.ensurePiLocalData();
+    let entries: Readonly<PiConversationCatalogEntry>[];
     try {
-      await this.syncPiConversationTaskMetadata();
+      entries = await this.readAndSyncPiConversationTaskMetadata(localData);
     } catch (error) {
       console.warn("EchoInk task metadata could not sync; loading the existing conversation list.", error);
+      entries = await localData.listConversations(statuses);
     }
-    return (await localData.listConversations(statuses)).filter(entry => !entry.conversationId.startsWith("knowledge-linking-"));
+    return entries.filter(entry => (!statuses || statuses.includes(entry.status)) && !entry.conversationId.startsWith("knowledge-linking-"));
   }
   async openRunReport(conversationId = this.getViewService().getCodexView()?.openReportConversationId()): Promise<void> {
     const snapshot = await this.captureRunReport(conversationId);
@@ -1386,7 +1421,7 @@ export default class CodexForObsidianPlugin extends Plugin {
     const raw = this.conversationRunService?.getResumeError(taskId);
     return raw ? userFacingErrorText(raw, "", this.settings.settingsLanguage === "en" ? "en" : "zh") || undefined : undefined;
   }
-  taskToolCallRecovery(taskId: string, info?: TaskInterruptionInfo | null) {
+  taskToolCallRecovery(taskId: string, info?: TaskInterruptionSummary | null) {
     const draft = this.settings.taskWorkspace?.replyDrafts[taskId];
     const selected = draft?.selectedProviderSettingsId && draft.selectedModel ? { providerSettingsId: draft.selectedProviderSettingsId, modelId: draft.selectedModel } : undefined;
     return toolCallRecoveryGuidance(info ?? undefined, this.settings.apiProviders, "desktop", selected);
@@ -1400,16 +1435,39 @@ export default class CodexForObsidianPlugin extends Plugin {
     if (resumed.status === "rejected") throw resumed.reason;
     return resumed.value;
   }
-  async readTaskInterruption(taskId: string): Promise<TaskInterruptionInfo | null> {
+  /** Workbench cards only show the last stop. Opening details or resuming
+   * still inspects the current operations, approvals and file versions. */
+  async readTaskInterruptionSummary(entry: Readonly<PiConversationCatalogEntry>): Promise<TaskInterruptionSummary | null> {
+    return (await this.taskInterruptionHistory(entry.conversationId, entry))?.summary ?? null;
+  }
+
+  private async taskInterruptionHistory(taskId: string, listed?: Readonly<PiConversationCatalogEntry>) {
     const local = await this.ensurePiLocalData();
-    const entry = await local.catalog.get(taskId);
+    const entry = listed ?? await local.catalog.get(taskId);
     if (!entry || entry.status === "deleted" || entry.taskStatus !== "interrupted") return null;
     const runs = await local.productRuns.listReadOnly(taskId);
     const last = latestTaskRun(runs);
-    const safety = last ? await readTaskResumeSafety({ ...local, conversationId: taskId, vaultRootPath: this.getVaultPath(), interruptedRunId: last.productRunId }) : null;
     const stage = last?.interruption?.stage?.trim() || entry.taskStage?.trim()
       || (last ? readDurableTaskInterruptionStage({ catalogStore: local.catalog, catalog: entry, runs, productRunId: last.productRunId }) : "");
-    const detail = last?.interruption?.detail ?? last?.error;
+    const summary: TaskInterruptionSummary = {
+      taskId, at: last?.interruption?.at ?? entry.taskInterruptedAt ?? last?.settledAt ?? last?.updatedAt ?? entry.updatedAt,
+      reason: last?.interruption?.reason ?? (last?.terminalState === "failed" ? "run_failed" : "process_unknown"),
+      ...(last?.interruption?.retryAttempts ? { retryAttempts: last.interruption.retryAttempts } : {}),
+      ...toolCallFailureInfo(last?.interruption, last?.error),
+      stage,
+      ...(last?.interruption?.detail ? { detail: last.interruption.detail } : last?.error ? { detail: last.error } : {}),
+    };
+    return { local, entry, runs, last, summary };
+  }
+
+  async readTaskInterruption(taskId: string): Promise<TaskInterruptionInfo | null> {
+    const history = await this.taskInterruptionHistory(taskId);
+    if (!history) return null;
+    const { local, entry, runs, last, summary } = history;
+    const safety = last ? await readTaskResumeSafety(
+      { ...local, conversationId: taskId, vaultRootPath: this.getVaultPath(), interruptedRunId: last.productRunId }, { catalog: entry, runs }
+    ) : null;
+    const detail = summary.detail;
     const recordedDenial = knownAgentCapabilityDenial(detail);
     const maintenanceResume = !!safety?.maintenanceContext || last?.knowledge?.workflow === "maintain";
     const requiredCapabilities = maintenanceResume ? ["knowledge", "vault-notes"]
@@ -1435,13 +1493,8 @@ export default class CodexForObsidianPlugin extends Plugin {
       }
     }
     return {
+      ...summary,
       ...(failureMessage ? { failureMessage, resumeBlocked } : {}),
-      taskId, at: last?.interruption?.at ?? entry.taskInterruptedAt ?? last?.settledAt ?? last?.updatedAt ?? entry.updatedAt,
-      reason: last?.interruption?.reason ?? (last?.terminalState === "failed" ? "run_failed" : "process_unknown"),
-      ...(last?.interruption?.retryAttempts ? { retryAttempts: last.interruption.retryAttempts } : {}),
-      ...toolCallFailureInfo(last?.interruption, last?.error),
-      stage,
-      ...(last?.interruption?.detail ? { detail: last.interruption.detail } : last?.error ? { detail: last.error } : {}),
       uncertainOperations: (safety?.operations ?? []).filter(operation => operation.status === "uncertain").map(operation => ({ id: operation.operationIdentity, label: operation.label }))
     };
   }
@@ -1545,23 +1598,46 @@ export default class CodexForObsidianPlugin extends Plugin {
   }
   /** Import unstamped P1 projections once. Afterwards Catalog only hydrates settings. */
   async syncPiConversationTaskMetadata(): Promise<void> {
+    if (this.piLocalData && this.settings.sessions.length) await this.readAndSyncPiConversationTaskMetadata(this.piLocalData);
+  }
+  private async readAndSyncPiConversationTaskMetadata(localData: PiLocalDataService): Promise<Readonly<PiConversationCatalogEntry>[]> {
     const sync = this.piTaskMetadataSyncTail.then(async () => {
-      const localData = this.piLocalData;
-      if (!localData) return;
+      // A catalog get() parses and validates the entire file. Hydrate the usual
+      // stamped projections from one snapshot without awaiting between rows.
+      const writesAtRead = new Set(this.piTaskMetadataWriteTails.keys());
+      const snapshot = await localData.catalog.list();
+      if (!this.settings.sessions.length) return snapshot;
+      const entries = new Map(snapshot.map(entry => [entry.conversationId, entry]));
+      const hydrateTaskMetadata = (shell: StoredSession, entry: Readonly<PiConversationCatalogEntry> | null | undefined): boolean => {
+        if (!entry || entry.status === "deleted" || (shell.piSessionId && shell.piSessionId !== entry.piSessionId)) return false;
+        if (entry.taskMetadataUpdatedAt === undefined) return true;
+        if ((shell.taskMetadataUpdatedAt ?? -1) <= entry.taskMetadataUpdatedAt) applyConversationTaskMetadata(shell, entry);
+        return false;
+      };
+      const needsLookup: StoredSession[] = [];
       for (const shell of this.settings.sessions) {
-        await this.piTaskMetadataWriteTails.get(shell.id)?.catch(() => undefined);
-        const entry = await localData.catalog.get(shell.id);
-        if (!entry || entry.status === "deleted" || (shell.piSessionId && shell.piSessionId !== entry.piSessionId)) continue;
-        if (entry.taskMetadataUpdatedAt === undefined) {
-          const { taskMetadataUpdatedAt: _revision, ...metadata } = normalizeConversationTaskMetadata(shell);
-          await this.setPiConversationTaskMetadata(shell.id, metadata, { importOnlyIfUnstamped: true });
-        } else if ((shell.taskMetadataUpdatedAt ?? -1) <= entry.taskMetadataUpdatedAt) {
-          applyConversationTaskMetadata(shell, entry);
+        const hasWrite = writesAtRead.has(shell.id) || this.piTaskMetadataWriteTails.has(shell.id);
+        if (hasWrite || hydrateTaskMetadata(shell, entries.get(shell.id))) {
+          needsLookup.push(shell);
         }
       }
+      for (const shell of needsLookup) {
+        // Recheck identity and state before importing or hydrating from a write.
+        await this.piTaskMetadataWriteTails.get(shell.id)?.catch(() => undefined);
+        const entry = await localData.catalog.get(shell.id);
+        if (entry) entries.set(shell.id, entry);
+        else entries.delete(shell.id);
+        if (hydrateTaskMetadata(shell, entry)) {
+          const { taskMetadataUpdatedAt: _revision, ...metadata } = normalizeConversationTaskMetadata(shell);
+          const imported = await this.setPiConversationTaskMetadata(shell.id, metadata, { importOnlyIfUnstamped: true });
+          entries.set(shell.id, imported);
+        }
+      }
+      return needsLookup.length ? [...entries.values()].sort((left, right) =>
+        right.updatedAt - left.updatedAt || left.conversationId.localeCompare(right.conversationId)) : snapshot;
     });
-    this.piTaskMetadataSyncTail = sync.catch(() => undefined);
-    await sync;
+    this.piTaskMetadataSyncTail = sync.then(() => undefined, () => undefined);
+    return await sync;
   }
   async setPiConversationTaskMetadata(
     conversationId: string,
@@ -1670,8 +1746,8 @@ export default class CodexForObsidianPlugin extends Plugin {
     }
     return { available: true };
   }
-  async listAgentTaskEntries(includeDeleted = false): Promise<Readonly<PiConversationCatalogEntry>[]> {
-    const entries = (await this.listPiConversations()).filter(entry => includeDeleted || entry.status !== "deleted");
+  async listAgentTaskEntries(includeDeleted = false, source?: Promise<readonly Readonly<PiConversationCatalogEntry>[]>): Promise<Readonly<PiConversationCatalogEntry>[]> {
+    const entries = (await (source ?? this.listPiConversations())).filter(entry => includeDeleted || entry.status !== "deleted");
     const localData = await this.ensurePiLocalData();
     const visible: Readonly<PiConversationCatalogEntry>[] = [];
     for (const entry of entries) {
@@ -1870,34 +1946,56 @@ export default class CodexForObsidianPlugin extends Plugin {
     return () => { this.conversationCatalogListeners.delete(listener); };
   }
   private isAutoArchiveProtected(id: string): boolean {
-    if (this.piSubmittingConversations.has(id)
-      || this.piConversationActivationTasks.has(id) || [...this.piRunConversations.values()].includes(id)) return true;
-    return this.app.workspace.getLeavesOfType(VIEW_TYPE_CODEX).some(leaf =>
-      leaf.view instanceof CodexView && leaf.view.isConversationInUse(id));
+    const drafts = this.settings.taskWorkspace.replyDrafts;
+    if (Object.hasOwn(drafts, id) && hasTaskDraftContent(drafts[id])) return true;
+    const knowledge = this.knowledgeSystemService?.forConversation(id);
+    if (knowledge && !["completed", "deferred", "interrupted"].includes(knowledge.phase)) return true;
+    if (this.knowledgeBase?.linking.usesOrigin(id) || this.knowledgeBase?.upgrade?.ownsTask(id) && this.knowledgeBase.upgrade.running
+      || this.piRuntimeBundle?.runtime.isConversationBusy(id)
+      || this.conversationRunService?.usesConversationBody(id) || this.piSubmittingConversations.has(id)
+      || this.piConversationActivationTasks.has(id)) return true;
+    for (const active of this.piRunConversations.values()) if (active === id) return true;
+    return this.settings.activeSessionId === id && this.app.workspace.getLeavesOfType(VIEW_TYPE_CODEX)
+      .some(leaf => leaf.view instanceof CodexView);
   }
   private initializeAutoArchive(): void {
     if (this.autoArchive || !this.piLocalData) return;
     const data = this.piLocalData;
     this.autoArchive = new ConversationAutoArchive({
       days: () => this.settings.autoArchiveDays,
-      list: () => data.listConversations(["active"]),
-      activity: async id => {
-        const [entry, runs, drafts] = await Promise.all([data.catalog.get(id), data.productRuns.list(id), data.catalog.drafts(id)]);
-        return { updatedAt: runs.reduce((latest, run) => Math.max(latest, run.updatedAt), entry?.updatedAt ?? 0), hasDrafts: drafts.length > 0 || entry?.status !== "active" };
-      },
+      catalog: data.catalog,
+      runs: data.productRuns,
       isProtected: id => this.isAutoArchiveProtected(id),
-      archive: async id => {
-        if (this.isAutoArchiveProtected(id) || !this.settings.autoArchiveDays) return;
-        await this.setPiConversationStatus(id, "archived");
-        this.settings.sessions = this.settings.sessions.filter(session => session.id !== id);
-        if (this.settings.activeSessionId === id) this.settings.activeSessionId = this.settings.sessions[0]?.id ?? "";
+      sync: async () => {
+        await this.syncPiConversationTaskMetadata();
+        await this.getKnowledgeSystemService().ready;
+        await this.knowledgeBase?.linking.ready;
+      },
+      // Automatic maintenance only releases idle sessions. Never stop a
+      // live task or persist an unrelated knowledge-linking job here.
+      prepare: async (id, current) => {
+        if (await this.piRuntimeBundle?.runtime.releaseConversationIfIdle(id, current)
+          && this.piActivatedConversationId === id) this.piActivatedConversationId = null;
+      },
+      archived: async ids => {
+        const archived = new Set(ids);
+        this.settings.sessions = this.settings.sessions.filter(session => !archived.has(session.id));
+        if (archived.has(this.settings.activeSessionId)) this.settings.activeSessionId = this.settings.sessions[0]?.id ?? "";
+        if (this.piActivatedConversationId && archived.has(this.piActivatedConversationId)) this.piActivatedConversationId = null;
+        const service = this.getConversationRunService();
+        const results = await Promise.allSettled(ids.map(id => service.detachTask(id)));
+        const failed = results.find(result => result.status === "rejected");
+        if (failed) throw failed.reason;
       },
       changed: async () => {
-        await this.saveSettings(true, { flushConversationStore: false });
-        for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_CODEX)) {
-          if (leaf.view instanceof CodexView) leaf.view.refreshAfterAutomaticArchive();
+        try { await this.saveSettings(true, { flushConversationStore: false }); }
+        finally {
+          // The catalog has already changed, even if saving the active tab failed.
+          for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_CODEX)) {
+            if (leaf.view instanceof CodexView) leaf.view.refreshAfterAutomaticArchive();
+          }
+          for (const listener of this.conversationCatalogListeners) listener();
         }
-        for (const listener of this.conversationCatalogListeners) listener();
       },
       onError: () => console.warn("EchoInk automatic archive could not complete; it will retry next hour.")
     });
@@ -2010,7 +2108,7 @@ export default class CodexForObsidianPlugin extends Plugin {
         || this.piActivatedConversationId === conversationId
       ) return;
       released = await this.piRuntimeBundle?.runtime
-        .releaseConversationIfIdle(conversationId) ?? false;
+        .releaseConversationIfIdle(conversationId, isStillInactive) ?? false;
     });
     this.piConversationActivationLane = release.then(
       () => undefined,
@@ -2351,10 +2449,12 @@ export default class CodexForObsidianPlugin extends Plugin {
       expectedRevision
     });
   }
-  async buildRuntimeEchoInkResourceCatalog(): Promise<EchoInkResource[]> { return await this.getResourceCatalogService().buildRuntimeCatalog(); }
-  async requireAvailableEchoInkSkill(skillId: string): Promise<Readonly<EchoInkResource>> {
+  async buildRuntimeEchoInkResourceCatalog(use?: SkillCatalogUse): Promise<EchoInkResource[]> {
+    return await this.getResourceCatalogService().buildRuntimeCatalog(use);
+  }
+  async requireAvailableEchoInkSkill(skillId: string, currentCatalog?: readonly EchoInkResource[]): Promise<Readonly<EchoInkResource>> {
     return requireAvailableEchoInkSkillResource(
-      await this.buildRuntimeEchoInkResourceCatalog(),
+      currentCatalog ?? await this.buildRuntimeEchoInkResourceCatalog("execution"),
       skillId
     );
   }
@@ -2430,7 +2530,7 @@ export default class CodexForObsidianPlugin extends Plugin {
     this.selectionAskController?.refresh();
     this.noteComments?.refresh();
     this.autoArchive?.configure();
-    await this.echoInkMcp?.sync();
+    await this.syncEchoInkMcp();
   }
   async persistPiNativeSettings(): Promise<void> {
     await this.getSettingsStore().saveSettings(true, {
@@ -2449,8 +2549,7 @@ export default class CodexForObsidianPlugin extends Plugin {
   async readKnowledgeInitialActivities(): Promise<import("./knowledge-base/maintenance-activity").MaintenanceActivity[]> {
     const local = await this.ensurePiLocalData();
     const visible = new Set((await local.catalog.list({ statuses: ["active"] })).map(entry => entry.conversationId));
-    return (await local.productRuns.list()).filter(run => visible.has(run.conversationId) && run.maintenanceActivity && !run.maintenanceActivity.recordId
-      && (run.maintenanceActivity.progress.status !== "completed" || (run.maintenanceActivity.progress.batch?.total ?? 1) > 1))
+    return (await local.productRuns.listInitialMaintenanceRuns(visible))
       .map(run => projectMaintenanceInitialActivity(run.maintenanceActivity!, run.conversationId, run.productRunId));
   }
   private initializeKnowledgeActivityStatusBar(): void {

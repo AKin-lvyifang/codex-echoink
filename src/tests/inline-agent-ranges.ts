@@ -104,9 +104,11 @@ check("range protocol rejects unknown, reversed, equal, insertion, mixed and ext
   assert.deepEqual(parseInlineModelOutput(JSON.stringify(clarification), f.model), clarification);
 });
 
-check("truncated, repaired, fenced or concatenated JSON never becomes a proposal", () => {
+check("a wrapped range is usable but truncated, repaired or concatenated JSON never becomes a proposal", () => {
   const f = fixture(`${ownCommand}\n\n甲。\n\n乙。`), output = rangeOutput(candidate(f, "甲。"), candidate(f, "乙。")), raw = JSON.stringify(output);
-  for (const invalid of [raw.slice(0, -1), `\`\`\`json\n${raw}\n\`\`\``, `${raw}\n${raw}`, raw + "说明", raw.slice(0, -1) + ",}"]) {
+  const wrapped = `\`\`\`json\n${raw}\n\`\`\``;
+  assert.deepEqual(parseInlineModelOutput(wrapped, f.model), output);
+  for (const invalid of [raw.slice(0, -1), `${wrapped}\n${wrapped}`, `${raw}\n${raw}`, raw + "说明", raw.slice(0, -1) + ",}"]) {
     assert.throws(() => parseInlineModelOutput(invalid, f.model), InlineModelProtocolError);
   }
   for (const reason of ["length", "aborted", "error", "toolUse"]) {

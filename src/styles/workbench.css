@@ -12,6 +12,7 @@
   --wb-on-accent: var(--echoink-control-on-fill);
   padding: 0;
   overflow: auto;
+  scrollbar-gutter: stable;
   background: var(--wb-bg);
   color: var(--wb-text);
   font-family: var(--font-interface);
@@ -88,6 +89,7 @@
 .codex-interaction-body > .codex-interaction-question { overflow: visible; }
 .echoink-workbench .wb-rows { border: 1px solid var(--wb-line); border-radius: 12px; overflow: clip; }
 .echoink-workbench .wb-row { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 9px 14px; }
+.echoink-workbench .echoink-row-block + .echoink-row-block > .wb-completed:first-child,
 .echoink-workbench .wb-row + .wb-row, .echoink-workbench .wb-completed + .wb-completed { border-top: 1px solid var(--wb-line); }
 .echoink-workbench .wb-grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .echoink-workbench .wb-row > button.wb-button { flex-shrink: 0; }
@@ -239,26 +241,21 @@
 
 /* Home refresh: the content page owns its own breakpoints. */
 .echoink-workbench .wb-page { width: min(1200px, 80cqi, calc(100cqi - 32px)); max-width: none; padding: 28px 0 40px; container: wb-page / inline-size; }
-.echoink-workbench .wb-header { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-rows: auto 30px; align-items: end; gap: normal 16px; row-gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--wb-line); margin-bottom: 24px; }
-.echoink-workbench .wb-heading { grid-column: 1; grid-row: 1; display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; min-width: 0; }
+.echoink-workbench .wb-header { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; grid-template-rows: auto 30px 30px; align-items: end; gap: 12px 16px; padding-bottom: 16px; border-bottom: 1px solid var(--wb-line); margin-bottom: 24px; }
+.echoink-workbench .wb-heading { grid-column: 1 / -1; grid-row: 1; display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; min-width: 0; }
 .echoink-workbench .wb-date { margin: 0; white-space: nowrap; }
 .echoink-workbench .wb-header-actions { width: auto; grid-column: 3; grid-row: 2; flex-wrap: nowrap; gap: 6px; margin: 0; }
 .echoink-workbench .wb-header-actions button.wb-button { white-space: nowrap; min-height: 30px; height: 30px; padding-top: 0; padding-bottom: 0; }
-.echoink-workbench .wb-modules { grid-column: 1; grid-row: 2; display: flex; flex-wrap: nowrap; min-width: 0; overflow: hidden; padding: 0; border: 0; margin: 0; }
+.echoink-workbench .wb-modules { grid-column: 1 / -1; grid-row: 3; display: flex; flex-wrap: nowrap; min-width: 0; overflow: hidden; padding: 0; border: 0; margin: 0; }
 .echoink-workbench .wb-modules button.wb-button { flex: 0 0 auto; max-width: none; white-space: nowrap; height: 30px; }
-.echoink-workbench .wb-sky { grid-column: 2; grid-row: 1 / 3; display: flex; align-items: flex-end; justify-self: center; position: relative; gap: 4px; min-width: 0; --bg: var(--wb-bg); }
-.echoink-workbench .wb-weather-details { display: flex; flex-direction: column; align-items: flex-start; }
+.echoink-workbench .wb-sky { grid-column: 2; grid-row: 1 / 3; display: flex; align-items: flex-end; justify-self: end; position: relative; gap: 4px; min-width: 0; max-width: 100%; --bg: var(--wb-bg); }
+.echoink-workbench .wb-weather-details { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
 .echoink-workbench .wb-header { position: relative; }
 .echoink-workbench .wb-weather-copy { display: flex; flex-direction: column; gap: 3px; padding: 6px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--wb-secondary); font: inherit; text-align: left; white-space: nowrap; cursor: pointer; box-shadow: none; }
-.echoink-workbench .wb-header.is-weather-condensed .wb-weather-copy, .echoink-workbench .wb-header.is-weather-condensed .wb-weather-count-button { display: none; }
-.echoink-workbench .wb-header.is-weather-condensed .wb-weather-details { width: 0; }
-.echoink-workbench .wb-header.is-weather-condensed .wb-sky { position: static; gap: 0; }
-.echoink-workbench .wb-header.is-weather-condensed.has-weather-feedback.has-weather-feedback { padding-bottom: 54px; }
-.echoink-workbench .wb-header.is-weather-condensed .wb-sky-feedback { position: absolute; right: 0; bottom: 8px; max-width: 100%; padding: 0; }
 .echoink-workbench .wb-weather-copy:disabled { cursor: default; opacity: 1; }
 .echoink-workbench .wb-weather-name { display: flex; align-items: baseline; gap: 6px; font-size: calc(var(--font-text-size, 16px) * .75); }
 .echoink-workbench .wb-weather-count { font-size: calc(var(--font-text-size, 16px) * .75); font-variant-numeric: tabular-nums; }
-.echoink-workbench .wb-weather-stage { display: block; flex: 0 0 auto; width: 180px; height: 85px; padding: 0; border: 0; border-radius: 8px; color: var(--wb-text); background: transparent; cursor: grab; touch-action: none; box-shadow: none; overflow: visible; }
+.echoink-workbench .wb-weather-stage { display: block; flex: 0 0 auto; width: 180px; max-width: 100%; height: 85px; padding: 0; border: 0; border-radius: 8px; color: var(--wb-text); background: transparent; cursor: grab; touch-action: none; box-shadow: none; overflow: visible; }
 .echoink-workbench .wb-weather-stage:active { cursor: grabbing; }
 .echoink-workbench .wb-weather-stage > svg { display: block; width: 100%; height: 100%; overflow: visible; }
 .echoink-workbench .is-checkin-disabled .wb-weather-stage { width: 148px; cursor: default; touch-action: auto; }
@@ -283,15 +280,16 @@
 @container wb-page (max-width: 819px) {
   .echoink-workbench .wb-weather-copy, .echoink-workbench .wb-weather-count-button { display: none; }
   .echoink-workbench .wb-weather-details { width: 0; }
-  .echoink-workbench .wb-sky { position: static; gap: 0; }
+  /* Compact headers keep the whole check-in stage above the toolbar. */
+  .echoink-workbench .wb-heading { grid-column: 1 / 3; align-self: center; }
+  .echoink-workbench .wb-sky { grid-column: 3; grid-row: 1; align-self: center; position: static; gap: 0; max-width: none; }
+  .echoink-workbench .wb-weather-stage { max-width: none; }
   .echoink-workbench .wb-header.has-weather-feedback.has-weather-feedback { padding-bottom: 54px; }
   .echoink-workbench .wb-sky-feedback { position: absolute; right: 0; bottom: 8px; max-width: 100%; padding: 0; }
 }
 @container wb-page (max-width: 559px) {
-  .echoink-workbench .wb-header { gap: 12px 8px; grid-template-rows: auto auto; }
+  .echoink-workbench .wb-header { gap: 12px 8px; }
   .echoink-workbench .wb-header-actions { gap: 0; }
-  .echoink-workbench .wb-heading { grid-column: 1 / 4; }
-  .echoink-workbench .wb-sky { grid-row: 2; }
   .echoink-workbench .wb-weather-stage { width: 130px; height: 62px; }
   .echoink-workbench .is-checkin-disabled .wb-weather-stage { width: 107px; }
 }

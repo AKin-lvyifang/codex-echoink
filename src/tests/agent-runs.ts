@@ -340,7 +340,12 @@ async function viewLifetimeAndConcurrency(f: Fixture, createView: (plugin: any, 
   await f.plugin.setPiConversationTaskMetadata("A", { taskStage: "waiting-fixture" });
   assert.equal((await f.catalog.get("A"))!.taskStatus, "waiting");
   assert.equal((await f.catalog.get("A"))!.pendingResponse!.questionId, "question-A");
-  await createView(f.plugin, detach).onClose();
+  const closing = createView(f.plugin, detach);
+  const preview = closing.taskPreviewController, disposePreviews = preview.dispose.bind(preview);
+  let previewDisposals = 0;
+  preview.dispose = () => { previewDisposals++; disposePreviews(); };
+  await closing.onClose();
+  assert.equal(previewDisposals, 1, "closing the view disposes the pending preview controller");
   const reopened = createView(f.plugin, () => undefined);
   assert.equal(reopened.pendingInteractionsBySession.get("A").questions[0].prompt, "确认本任务范围？");
   assert.equal(reopened.pendingInteractionsBySession.get("A").questions[0].options[0].optionId, "yes", "Closing a real View lifecycle cannot clear plugin-owned pending questions");

@@ -239,9 +239,14 @@ export class PiContextLedgerRecorder {
     return input ? this.persistLedger(buildPiContextLedger(input)) : null;
   }
 
-  async recordProviderRequestAsync(context: Readonly<Context>, execution: Readonly<PiContextLedgerExecutionIdentity>, additionalInputTokens = 0): Promise<PiContextLedger | null> {
-    const input = this.providerLedgerInput(context, execution, additionalInputTokens);
-    return input ? this.persistLedger(input.tokenCounter ? buildPiContextLedger(input) : await buildPiContextLedgerAsync(input)) : null;
+  async recordProviderRequestAsync(context: Readonly<Context>, execution: Readonly<PiContextLedgerExecutionIdentity>, additionalInputTokens = 0, checkInput?: (tokens: number) => void, signal?: AbortSignal): Promise<PiContextLedger | null> {
+    signal?.throwIfAborted();
+    const input = this.providerLedgerInput(context, execution, additionalInputTokens, false);
+    if (!input) return null;
+    const ledger = await buildPiContextLedgerAsync(input, checkInput, signal);
+    signal?.throwIfAborted();
+    const requestSequence = ++this.requestSequence;
+    return this.persistLedger(requestSequence === ledger.requestSequence ? ledger : Object.freeze({ ...ledger, requestSequence }));
   }
 
   async estimateProviderInputAsync(context: Readonly<Context>, execution: Readonly<PiContextLedgerExecutionIdentity>, additionalInputTokens: number): Promise<number> {
@@ -444,19 +449,33 @@ export function buildPiContextLedger(
 
 /** Discover the pure ledger's exact counting inputs, then measure them off-thread.
  * The prepared counter is request-local; concurrent requests cannot overwrite it. */
-export async function buildPiContextLedgerAsync(input: Readonly<BuildPiContextLedgerInput>): Promise<PiContextLedger> {
-  if (input.tokenCounter) return buildPiContextLedger(input);
+export async function buildPiContextLedgerAsync(input: Readonly<BuildPiContextLedgerInput>, checkInput?: (tokens: number) => void, signal?: AbortSignal): Promise<PiContextLedger> {
+  signal?.throwIfAborted();
+  if (input.tokenCounter) {
+    checkInput?.(measuredProviderTokens(input, input.tokenCounter));
+    return buildPiContextLedger(input);
+  }
   const values = new Map<string, unknown>();
   buildPiContextLedger({ ...input, tokenCounter: value => {
     values.set(tokenEstimateKey(value), value); return { tokens: 0, accuracy: "estimated" };
   } });
   const measured = new Map(await Promise.all([...values].map(async ([key, value]) =>
-    [key, { tokens: await estimateTokenValueAsync(value), accuracy: "estimated" as const }] as const)));
-  return buildPiContextLedger({ ...input, tokenCounter: value => {
+    [key, { tokens: await estimateTokenValueAsync(value, signal), accuracy: "estimated" as const }] as const)));
+  signal?.throwIfAborted();
+  const tokenCounter: PiContextTokenCounter = value => {
     const measurement = measured.get(tokenEstimateKey(value));
     if (!measurement) throw new Error("context_token_measurement_missing");
     return measurement;
-  } });
+  };
+  checkInput?.(measuredProviderTokens(input, tokenCounter));
+  return buildPiContextLedger({ ...input, tokenCounter });
+}
+
+function measuredProviderTokens(input: Readonly<BuildPiContextLedgerInput>, counter: PiContextTokenCounter): number {
+  const context = input.context;
+  return (input.additionalInputTokens ?? 0)
+    + (context.systemPrompt ? counter(context.systemPrompt).tokens : 0)
+    + [...(context.tools ?? []), ...context.messages].reduce((sum, value) => sum + counter(value).tokens, 0);
 }
 
 export function estimatePiContextTokens(

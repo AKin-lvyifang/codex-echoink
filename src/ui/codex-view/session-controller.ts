@@ -17,7 +17,7 @@ import type { EchoInkResource } from "../../resources/types";
 import {
   copyPiImageAttachmentsForProjection,
   piComposerImageAttachmentsForEntry,
-  projectPiImageAttachments,
+  projectOwnedPiImageAttachments,
   refreshPiConversationSupport,
   rememberPiConversationProjection
 } from "./pi-conversation-support";
@@ -145,10 +145,10 @@ export async function resetSessionNativeCache(host: CodexSessionHost, session: S
 
 export async function refreshPiConversationShells(
   host: CodexSessionHost,
-  options: { createIfEmpty?: boolean } = {}
+  options: { createIfEmpty?: boolean; catalogEntries?: readonly Readonly<PiConversationCatalogEntry>[] } = {}
 ): Promise<void> {
   const before = conversationShellFingerprint(host);
-  let catalogEntries = await host.plugin.listPiConversations(["active"]);
+  let catalogEntries = options.catalogEntries?.filter(entry => entry.status === "active") ?? await host.plugin.listPiConversations(["active"]);
   if (catalogEntries.length === 0 && options.createIfEmpty !== false) {
     catalogEntries = [await host.plugin.createPiConversation({
       conversationId: newId("conversation"),
@@ -690,7 +690,7 @@ function renderConversationShellChange(
  * Keep only the currently open shell and in-flight runs resident so a long
  * history cannot retain every projected message array in the UI process.
  */
-function releaseInactiveConversationBodies(host: CodexSessionHost): void {
+export function releaseInactiveConversationBodies(host: CodexSessionHost, retain?: (session: StoredSession) => boolean): void {
   const retainedSessionIds = new Set<string>();
   if (host.plugin.settings.activeSessionId) {
     retainedSessionIds.add(host.plugin.settings.activeSessionId);
@@ -699,7 +699,7 @@ function releaseInactiveConversationBodies(host: CodexSessionHost): void {
     retainedSessionIds.add(sessionId);
   }
   for (const session of host.plugin.settings.sessions) {
-    if (!retainedSessionIds.has(session.id) && session.messages.length > 0) {
+    if (!retainedSessionIds.has(session.id) && session.messages.length > 0 && !retain?.(session)) {
       session.messages = [];
     }
   }
@@ -951,7 +951,7 @@ export function applyPiConversationProjectionToShell(
 ): void {
   rememberPiConversationProjection(host.plugin, projection);
   applyPiCatalogEntryToShell(shell, projection.catalog);
-  shell.messages = projectPiImageAttachments(
+  shell.messages = projectOwnedPiImageAttachments(
     shell,
     structuredClone(projection.messages)
   );

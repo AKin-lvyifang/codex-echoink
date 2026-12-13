@@ -1,5 +1,5 @@
 import { isUnknownArray } from "../utils/unknown-array";
-import { readMaintenanceFrontmatterProperty } from "./maintenance-source-frontmatter";
+import { readMaintenanceFrontmatterProperty, type MaintenanceFrontmatterPropertyReader } from "./maintenance-source-frontmatter";
 import { throwMaintenanceDiagnostics } from "./maintenance-diagnostics";
 import { appendMaintenanceBlock, appendMaintenanceManagedBlock, createMaintenanceSectionSnapshot } from "./maintenance-section-patch";
 import type { MaintenanceWritingItem } from "./maintenance-p1-contract";
@@ -10,8 +10,8 @@ export const MAINTENANCE_REVERSE_RELATION = { 上位: "下位", 下位: "上位"
 import { assertMaintenanceShortTarget } from "./maintenance-title";
 
 /** Current unambiguous, valid visible properties win field by field. */
-export function maintenanceVisibleClassification(content: string): { type?: MaintenanceKnowledgeType; domain?: string; typePresent?: boolean; domainPresent?: boolean; issues?: string[] } {
-  const type = readMaintenanceFrontmatterProperty(content, "类型"), domain = readMaintenanceFrontmatterProperty(content, "领域");
+export function maintenanceVisibleClassification(content: string, readProperty: MaintenanceFrontmatterPropertyReader = key => readMaintenanceFrontmatterProperty(content, key)): { type?: MaintenanceKnowledgeType; domain?: string; typePresent?: boolean; domainPresent?: boolean; issues?: string[] } {
+  const type = readProperty("类型"), domain = readProperty("领域");
   const validType = !type.error && MAINTENANCE_KNOWLEDGE_TYPES.includes(type.value as never);
   const validDomain = !domain.error && typeof domain.value === "string" && !!domain.value.trim();
   const issues = [type.present && !validType ? "类型属性不兼容，保留原值" : "", domain.present && !validDomain ? "领域属性不兼容，保留原值" : ""].filter(Boolean);

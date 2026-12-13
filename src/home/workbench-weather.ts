@@ -18,6 +18,7 @@ export class WorkbenchWeatherStage {
   private readonly text: HTMLButtonElement;
   private readonly count: HTMLButtonElement;
   private weatherTooltip?: NativeTooltipHandle;
+  private renderedWeatherLabel?: string;
   private readonly stage: HTMLButtonElement | HTMLDivElement;
   private readonly svg: SVGSVGElement;
   private readonly feedback: HTMLElement;
@@ -47,7 +48,7 @@ export class WorkbenchWeatherStage {
   private idlePaused = false;
   private idleTimer?: number;
   private lastActivityAt = 0;
-  private readonly idlePauseMs = 10_000;
+  private idlePauseMs = 10_000;
   private reduced = false;
   private dragging: { pointer: number; y: number; dy: number } | null = null;
   private signing = false;
@@ -84,7 +85,7 @@ export class WorkbenchWeatherStage {
     this.media = this.win.matchMedia?.("(prefers-reduced-motion: reduce)"); this.reduced = this.media?.matches ?? false;
     const reduce = () => { this.reduced = this.media?.matches ?? false; this.restart(); };
     this.media?.addEventListener("change", reduce); this.cleanups.push(() => this.media?.removeEventListener("change", reduce));
-    this.listen(this.text, "click", () => { void this.plugin.openWorkbenchSetup("weather").catch(() => { this.text.textContent = this.t("设置未打开，请重试", "Settings did not open. Try again"); }); });
+    this.listen(this.text, "click", () => { void this.plugin.openWorkbenchSetup("weather").catch(() => { this.renderedWeatherLabel = undefined; this.text.textContent = this.t("设置未打开，请重试", "Settings did not open. Try again"); this.layoutChanged(); }); });
     this.listen(this.count, "click", () => { if (this.agent && this.agent !== "idle") this.jump(this.agent); });
     this.listen(this.win, "online", () => { void this.refreshWeather(true); });
     this.listen(this.win, "offline", () => { void this.refreshWeather(true); });
@@ -96,6 +97,7 @@ export class WorkbenchWeatherStage {
       this.listen(this.element.ownerDocument, name, () => this.noteActivity(), { capture: true, passive: true });
     }
     if (WORKBENCH_CHECKIN_ENABLED) this.bindCheckin();
+    this.paintWeather();
     this.update(null, "");
     this.cleanups.push(this.checkins.subscribe(() => this.checkinChanged()));
     this.checkinChanged();
@@ -158,7 +160,7 @@ export class WorkbenchWeatherStage {
   }
   update(agent: WorkbenchAgentState | null, line: string): void {
     this.line = line; const changed = agent !== this.agent; this.agent = agent;
-    this.element.dataset.agentState = agent ?? "unknown";
+    if (this.element.dataset.agentState !== (agent ?? "unknown")) this.element.dataset.agentState = agent ?? "unknown";
     this.renderWeatherText(); if (!this.signing) this.paintTag(); this.renderPopover();
     if (changed) this.restart();
     this.refreshCheckin(); void this.refreshWeather();
@@ -193,12 +195,21 @@ export class WorkbenchWeatherStage {
       : this.weatherStatus === "missing" ? this.t("请重新选择城市", "Choose another city")
       : this.weatherStatus !== "ready" || !weather ? this.t("拿不到天气", "Weather unavailable")
       : `${weather.city.name} · ${weather.stale ? this.t("稍早 · ", "Earlier · ") : ""}${en ? descriptions[weather.description] ?? categories[weather.category] : weather.description} ${Math.round(weather.temperature)}°`;
-    this.text.replaceChildren(); this.text.createSpan({ cls: "wb-weather-name", text: label });
-    this.weatherTooltip?.dispose();
-    this.text.setAttribute("aria-label", label);
-    this.weatherTooltip = attachNativeTooltip(this.text, label, { preserveLabel: false });
-    this.count.textContent = this.line; this.count.hidden = !this.line || this.agent === null; this.count.disabled = this.agent === "idle" || this.agent === null;
-    this.layoutChanged();
+    let changed = false;
+    if (this.renderedWeatherLabel !== label) {
+      this.renderedWeatherLabel = label;
+      this.text.replaceChildren(); this.text.createSpan({ cls: "wb-weather-name", text: label });
+      this.weatherTooltip?.dispose();
+      this.text.setAttribute("aria-label", label);
+      this.weatherTooltip = attachNativeTooltip(this.text, label, { preserveLabel: false });
+      changed = true;
+    }
+    const hidden = !this.line || this.agent === null;
+    if (this.count.textContent !== this.line) { this.count.textContent = this.line; changed = true; }
+    if (this.count.hidden !== hidden) { this.count.hidden = hidden; changed = true; }
+    const disabled = this.agent === "idle" || this.agent === null;
+    if (this.count.disabled !== disabled) this.count.disabled = disabled;
+    if (changed) this.layoutChanged();
   }
   private scheduleWeather(): void {
     if (this.weatherTimer !== undefined) this.win.clearTimeout(this.weatherTimer); this.weatherTimer = undefined;
@@ -211,7 +222,7 @@ export class WorkbenchWeatherStage {
       this.currentWeather = null; this.weatherStatus = city ? "loading" : "none"; this.weatherAttemptAt = 0;
       this.weather = "still"; this.paintWeather(); this.renderWeatherText(); this.restart();
     }
-    if (!city) { const changed = this.weather !== "still"; this.weatherStatus = "none"; this.weather = "still"; this.renderWeatherText(); this.scheduleWeather(); this.paintWeather(); if (changed) this.restart(); return Promise.resolve(); }
+    if (!city) { this.scheduleWeather(); return Promise.resolve(); }
     if (!this.visible()) return Promise.resolve();
     if (this.win.navigator.onLine === false) {
       const changed = this.weather !== "unknown" || this.weatherStatus !== "unavailable";
@@ -235,6 +246,12 @@ export class WorkbenchWeatherStage {
   }
   setActive(active: boolean): void {
     if (active !== this.active) { this.active = active; if (active) this.noteActivity(); else this.clearIdleTimer(); this.closePopover(); this.syncMotionVisibility(); this.scheduleWeather(); if (active) { this.refreshCheckin(true); void this.refreshWeather(); } }
+  }
+  setLifeMode(life: boolean): void {
+    const delay = life ? 2_000 : 10_000;
+    if (delay === this.idlePauseMs) return;
+    this.idlePauseMs = delay;
+    if (this.visible() && !this.idlePaused) this.scheduleIdlePause();
   }
   private paintTag(): void {
     this.layerAttribute("tag", "display", WORKBENCH_CHECKIN_ENABLED ? "inline" : "none");

@@ -3,6 +3,7 @@ import { TestDocument } from "./lifestyle-finance-ui";
 import { confirmAllDiaryReviews, diaryOrganizerInvitation, diaryReviewItems, diaryReviewTitle, renderDiaryReviewList } from "../home/diary-organizer-banner";
 import type CodexForObsidianPlugin from "../main";
 import type { DiaryActionOptions, DiaryFinanceCandidate, DiaryItem } from "../diary-organizer/types";
+import { parseDiaryExtraction } from "../diary-organizer/validation";
 import { DIARY_HOME_RECENT_MS } from "../home/diary-organizer-summary";
 import { diaryReviewFinanceAmount, diaryReviewFinanceTitle, diaryReviewReason } from "../home/diary-review-presentation";
 
@@ -70,6 +71,8 @@ export async function runDiaryOrganizerBannerTests(): Promise<void> {
     assert.equal(diaryReviewFinanceTitle({ ...finance, description: "", quote: "我付了20元。" }), "");
     assert.equal(diaryReviewFinanceAmount(finance), "¥20.00");
     assert.equal(diaryReviewFinanceAmount({ ...finance, amountCents: 123456, currency: "USD" }), "USD 1,234.56");
+    assert.equal(diaryReviewFinanceAmount({ ...finance, amountCents: 0 }), "");
+    assert.equal(diaryReviewFinanceAmount({ ...finance, amountCents: NaN }), "");
 
     items = [{ ...item, id: "parking", status: "review", reasons, candidate: finance, revision: 4 }];
     const original = JSON.stringify(items);
@@ -113,6 +116,32 @@ export async function runDiaryOrganizerBannerTests(): Promise<void> {
     row.querySelectorAll("button").find(button => button.textContent === "修改")!.click();
     assert.deepEqual(row.querySelectorAll("input").map(input => input.getAttribute("aria-label")), ["待办", "截止日期"]);
     assert.deepEqual(row.querySelectorAll(".diary-organizer-field").map(field => field.children[0].textContent), ["待办", "截止日期"], "the todo editor uses the same field structure");
+
+    const partial = parseDiaryExtraction(JSON.stringify({ candidates: [{ type: "finance", quote: "买了杂志，金额忘了。", amountCents: "几十" }] })).candidates[0];
+    const legacy = { ...finance, merchant: null, description: undefined, quote: "我付了停车费20元。", currency: null, amountCents: null, date: null } as unknown as DiaryFinanceCandidate;
+    items = [
+      { ...item, id: "partial-finance", status: "review", reasons: ["金额必须是正整数分"], candidate: partial, updatedAt: now + 2 },
+      { ...item, id: "old-finance", status: "review", reasons: ["币种无效"], candidate: legacy, updatedAt: now + 1 },
+      { ...item, id: "complete-todo", status: "review" }
+    ];
+    assert.equal(diaryReviewTitle(items[0]), partial.quote, "the workbench summary can display an unfinished candidate");
+    assert.equal(diaryReviewTitle(items[1]), "停车费", "the original quote can supply a title for old incomplete data");
+    render();
+    const reviews = host.querySelectorAll(".diary-organizer-review");
+    assert.equal(reviews.length, 3, "unknown finance details don't prevent the rest of the review list from rendering");
+    assert.doesNotMatch(host.textContent, /undefined|NaN|null|0\.00/u);
+    for (const incomplete of reviews.slice(0, 2)) {
+      assert.equal(incomplete.querySelector(".diary-organizer-amount"), null);
+      incomplete.querySelectorAll("button").find(button => button.textContent === "修改")!.click();
+      assert.deepEqual(incomplete.querySelectorAll("input").map(input => input.value), ["", "", "", ""]);
+    }
+    const partialAmount = reviews[0].querySelectorAll("input").find(input => input.getAttribute("aria-label") === "金额")!;
+    partialAmount.value = ""; partialAmount.dispatchEvent({ type: "input" });
+    const previousAttempts = confirmedIds.length;
+    reviews[0].querySelectorAll("button").find(button => button.textContent === "确认")!.click(); await Promise.resolve();
+    assert.equal(confirmedIds.length, previousAttempts, "an empty amount edit never reaches confirm as zero");
+    reviews[2].querySelectorAll("button").find(button => button.textContent === "确认")!.click(); await Promise.resolve();
+    assert.equal(confirmedIds.at(-1), "complete-todo", "the other review remains independently actionable");
     console.log("Diary home UI: PASS (opt-in offer, review-only list, confirm-all stop + reason priority, title/amount, compact defaults, source link, lazy finance/todo editors, retained drafts, confirm/ignore forwarding and immutable data)");
   } finally { globalThis.document = previous; }
 }

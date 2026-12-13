@@ -6,7 +6,8 @@ import { getDesktopPath } from "../platform/desktop-paths";
 import type { DomainOperationJournal, FileDomainReceiptStore } from "../harness/pi-native/domain-receipt-store";
 import type { FileConversationCatalog } from "../harness/pi-native/file-conversation-catalog";
 import type { FileProductRunStore } from "../harness/pi-native/file-product-run-store";
-import { inspectPiSessionJsonl } from "../harness/pi-native/pi-session-durability";
+import type { PiConversationCatalogEntry, PiProductRunRecord } from "../harness/pi-native/contracts";
+import { inspectPiSessionJsonl, type ValidPiSessionJsonlInspection } from "../harness/pi-native/pi-session-durability";
 import type { PiPdfResumeOperation } from "../harness/pi-native/pi-pdf-reading-tools";
 import { canonicalJsonStringify, type FileApprovalTicketStore, type JsonValue } from "../harness/pi-native/tool-authorization";
 import { normalizeVaultRelativePath } from "../harness/pi-native/vault-target-resolver";
@@ -70,10 +71,14 @@ export interface TaskResumeSafetyInput {
 }
 
 /** No initialization, expiration, recovery, Provider, or external Tool calls. */
-export async function readTaskResumeSafety(input: TaskResumeSafetyInput): Promise<TaskResumeSafetySnapshot> {
-  const catalog = await input.catalog.get(input.conversationId);
-  if (!catalog || catalog.status === "deleted") throw new Error("task_resume_conversation_unavailable");
-  const runs = (await input.productRuns.listReadOnly(input.conversationId)).filter(run => run.piSessionId === catalog.piSessionId);
+export async function readTaskResumeSafety(input: TaskResumeSafetyInput, snapshot?: {
+  readonly catalog: Readonly<PiConversationCatalogEntry>;
+  readonly runs: readonly Readonly<PiProductRunRecord>[];
+}): Promise<TaskResumeSafetySnapshot> {
+  const catalog = snapshot?.catalog ?? await input.catalog.get(input.conversationId);
+  if (!catalog || catalog.conversationId !== input.conversationId || catalog.status === "deleted") throw new Error("task_resume_conversation_unavailable");
+  const runs = (snapshot?.runs ?? await input.productRuns.listReadOnly(input.conversationId))
+    .filter(run => run.conversationId === catalog.conversationId && run.piSessionId === catalog.piSessionId);
   const interrupted = input.interruptedRunId
     ? runs.find(run => run.productRunId === input.interruptedRunId)
     : runs.at(-1);
@@ -127,16 +132,17 @@ export async function readTaskResumeSafety(input: TaskResumeSafetyInput): Promis
   operations.sort((left, right) => left.recordedAt - right.recordedAt || left.operationIdentity.localeCompare(right.operationIdentity));
   const fileVersions = [...files.values()];
   const fileConflicts = await inspectFileConflicts(input.vaultRootPath, fileVersions);
-  const pdfOperations = catalog.sessionFile ? readPdfOperations(input.catalog.sessionRootPath, catalog.sessionFile, catalog.piSessionId,
-    catalog.conversationId, runs.slice(start, end + 1).map(run => run.userEntryId)) : [];
+  let pdfOperations: PiPdfResumeOperation[] = [];
   let maintenanceContext: Readonly<MaintenanceScopeContext> | null = null;
   if (catalog.sessionFile) {
     const inspection = inspectPiSessionJsonl({ sessionRoot: input.catalog.sessionRootPath, sessionFile: catalog.sessionFile });
     if (!inspection.valid || inspection.header.id !== catalog.piSessionId) throw new Error("task_resume_session_unverified");
     const entries = new Map(inspection.entries.map(entry => [entry.id, entry]));
+    pdfOperations = readPdfOperations(entries, catalog.conversationId, runs.slice(start, end + 1).map(run => run.userEntryId));
     const branch: typeof inspection.entries[number][] = [];
     let cursor = (interrupted.activeLeafId ? entries.get(interrupted.activeLeafId) : undefined) ?? entries.get(interrupted.userEntryId);
-    while (cursor) { branch.unshift(cursor); cursor = cursor.parentId ? entries.get(cursor.parentId) : undefined; }
+    while (cursor) { branch.push(cursor); cursor = cursor.parentId ? entries.get(cursor.parentId) : undefined; }
+    branch.reverse();
     maintenanceContext = maintenanceScopeContextFromEntries(branch, runs, { throughProductRunId: interrupted.productRunId, vaultRootPath: input.vaultRootPath });
   }
   for (const operation of operations) {
@@ -458,14 +464,14 @@ function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
-function readPdfOperations(sessionRoot: string, sessionFile: string, piSessionId: string, conversationId: string, userEntryIds: readonly string[]): PiPdfResumeOperation[] {
-  const inspection = inspectPiSessionJsonl({ sessionRoot, sessionFile });
-  if (!inspection.valid || inspection.header.id !== piSessionId) throw new Error("task_resume_session_unverified");
-  const entries = new Map(inspection.entries.map(entry => [entry.id, entry]));
+function readPdfOperations(
+  entries: ReadonlyMap<string, ValidPiSessionJsonlInspection["entries"][number]>, conversationId: string, userEntryIds: readonly string[]
+): PiPdfResumeOperation[] {
   const users = new Set(userEntryIds);
   const operations: PiPdfResumeOperation[] = [];
-  for (const entry of inspection.entries) {
-    if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+  for (const entry of entries.values()) {
+    if (entry.type !== "message" || entry.message.role !== "assistant"
+      || !entry.message.content.some(part => part.type === "toolCall" && part.name === "pdf_reading_process")) continue;
     let ancestor = entry.parentId ? entries.get(entry.parentId) : undefined;
     while (ancestor && !(ancestor.type === "message" && ancestor.message.role === "user")) ancestor = ancestor.parentId ? entries.get(ancestor.parentId) : undefined;
     if (!ancestor || !users.has(ancestor.id)) continue;

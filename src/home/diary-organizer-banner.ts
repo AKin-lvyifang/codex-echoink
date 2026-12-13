@@ -2,13 +2,14 @@ import { NEXT, failureText } from "../core/error-copy";
 import { Notice, setIcon } from "obsidian";
 import type CodexForObsidianPlugin from "../main";
 import type { DiaryActionOptions, DiaryActionResult, DiaryCandidate, DiaryItem } from "../diary-organizer/types";
+import { parseYuan } from "../lifestyle/finance-domain";
 import { createOriginButton, createOriginInput, createOriginSelect, disposeOriginControls } from "../settings/origin-controls";
 import { applyAmicroButton, setAmicroButtonPending } from "../settings/amicro-buttons";
 import { diaryHomeSummary } from "./diary-organizer-summary";
-import { diaryReviewFinanceAmount, diaryReviewFinanceTitle, diaryReviewReason } from "./diary-review-presentation";
+import { diaryReviewFinanceAmount, diaryReviewFinanceAmountInput, diaryReviewFinanceTitle, diaryReviewReason } from "./diary-review-presentation";
 
 let nextDiaryListId = 0;
-const reviewDrafts = new WeakMap<HTMLElement, Map<string, { revision: number; candidate: DiaryCandidate; expanded: boolean }>>();
+const reviewDrafts = new WeakMap<HTMLElement, Map<string, { revision: number; candidate: DiaryCandidate; expanded: boolean; amountInput?: string }>>();
 
 export interface DiaryOrganizerInvitation {
   readonly text: string;
@@ -40,7 +41,8 @@ export function diaryReviewItems(plugin: CodexForObsidianPlugin, now = Date.now(
 /** One-line title of a review item, as its row shows it. */
 export function diaryReviewTitle(item: DiaryItem): string {
   const candidate = item.candidate;
-  return candidate.type === "todo" ? candidate.text : [diaryReviewFinanceTitle(candidate), diaryReviewFinanceAmount(candidate)].filter(Boolean).join(" ");
+  const title = candidate.type === "todo" ? candidate.text : [diaryReviewFinanceTitle(candidate), diaryReviewFinanceAmount(candidate)].filter(Boolean).join(" ");
+  return title || candidate.quote || "";
 }
 
 /**
@@ -113,7 +115,8 @@ export function renderDiaryReviewList(host: HTMLElement, plugin: CodexForObsidia
     row.addClass("diary-organizer-review"); copy.addClass("diary-organizer-review-copy");
     const title = candidate.type === "todo" ? candidate.text : diaryReviewFinanceTitle(candidate);
     if (title) copy.createSpan({ text: title, cls: "diary-organizer-title" });
-    if (candidate.type === "finance") copy.createSpan({ text: diaryReviewFinanceAmount(candidate), cls: "diary-organizer-amount" });
+    const amount = candidate.type === "finance" ? diaryReviewFinanceAmount(candidate) : "";
+    if (amount) copy.createSpan({ text: amount, cls: "diary-organizer-amount" });
     copy.createSpan({ text: diaryReviewReason(item.reasons, zh), cls: "diary-organizer-reason" });
     const quote = copy.createEl(document ? "a" : "span", { text: candidate.quote, cls: "diary-organizer-quote" });
     if (document) {
@@ -133,24 +136,26 @@ export function renderDiaryReviewList(host: HTMLElement, plugin: CodexForObsidia
         const row = fields!.createEl("label", { cls: "diary-organizer-field" }); row.createSpan({ text: label });
         return row;
       };
-      const field = (label: string, value: string, type = "text") => {
-        return createOriginInput(fieldContainer(label), { type, value, attr: { "aria-label": label } });
+      const field = (label: string, value: unknown, type = "text") => {
+        return createOriginInput(fieldContainer(label), { type, value: typeof value === "string" ? value : "", attr: { "aria-label": label } });
       };
       if (reviewed.type === "finance") {
         const merchant = field(t("交易对象", "Counterparty"), reviewed.merchant);
         merchant.oninput = () => { if (reviewed.type === "finance") reviewed.merchant = merchant.value; };
-        const amount = field(t("金额", "Amount"), (reviewed.amountCents / 100).toFixed(2), "number");
+        const amount = field(t("金额", "Amount"), draft.amountInput ?? diaryReviewFinanceAmountInput(reviewed), "number");
         amount.min = "0.01"; amount.step = "0.01";
-        amount.oninput = () => { if (reviewed.type === "finance") reviewed.amountCents = Math.round(Number(amount.value) * 100); };
+        amount.oninput = () => { draft.amountInput = amount.value; };
         const currency = field(t("币种", "Currency"), reviewed.currency);
         currency.oninput = () => { if (reviewed.type === "finance") reviewed.currency = currency.value.trim().toUpperCase(); };
         const date = field(t("日期", "Date"), reviewed.date, "date");
         date.oninput = () => { if (reviewed.type === "finance") reviewed.date = date.value; };
+        const kinds = [ ["expense",t("支出","Expense")], ["income",t("收入","Income")], ["refund",t("退款","Refund")], ["transfer",t("转账","Transfer")] ].map(([value,label])=>({value,label}));
+        const hasKind = kinds.some(kind => kind.value === reviewed.kind);
         const kind = createOriginSelect(fieldContainer(t("类型", "Type")), { attr: { "aria-label": t("收支类型", "Transaction type") } },
-          [ ["expense",t("支出","Expense")], ["income",t("收入","Income")], ["refund",t("退款","Refund")], ["transfer",t("转账","Transfer")] ].map(([value,label])=>({value,label})), reviewed.kind, plugin.app).element;
+          hasKind ? kinds : [{ value: "", label: t("选择类型", "Choose type") }, ...kinds], hasKind ? reviewed.kind : "", plugin.app).element;
         kind.onchange = () => { if (reviewed.type === "finance") reviewed.kind = kind.value as typeof reviewed.kind; };
         const categories = plugin.settings.lifestyle.finance.categories.filter(category => category.active);
-        const select = createOriginSelect(fieldContainer(t("分类", "Category")), { attr: { "aria-label": t("分类", "Category") } }, [{ value: "", label: t("选择分类", "Choose category") }, ...categories.map(category => ({ value: category.name, label: category.name }))], reviewed.category, plugin.app).element;
+        const select = createOriginSelect(fieldContainer(t("分类", "Category")), { attr: { "aria-label": t("分类", "Category") } }, [{ value: "", label: t("选择分类", "Choose category") }, ...categories.map(category => ({ value: category.name, label: category.name }))], categories.some(category => category.name === reviewed.category) ? reviewed.category : "", plugin.app).element;
         select.onchange = () => { if (reviewed.type === "finance") reviewed.category = select.value; };
       } else {
         const title = field(t("待办", "To-do"), reviewed.text);
@@ -170,6 +175,16 @@ export function renderDiaryReviewList(host: HTMLElement, plugin: CodexForObsidia
     };
     setEditing(draft.expanded); edit.onclick = () => setEditing(!draft.expanded);
     button(actions, t("忽略", "Ignore"), () => runAction(row, item, "ignore", { expectedRevision: item.revision }));
-    button(actions, t("确认", "Confirm"), () => runAction(row, item, "confirm", { expectedRevision: item.revision, candidate: reviewed }), true);
+    button(actions, t("确认", "Confirm"), async () => {
+      let candidate = reviewed;
+      if (reviewed.type === "finance" && draft.amountInput !== undefined) {
+        try { candidate = { ...reviewed, amountCents: parseYuan(draft.amountInput) }; }
+        catch {
+          new Notice(t("请填写大于 0 的金额，最多两位小数。", "Enter an amount above zero with up to two decimal places."));
+          return;
+        }
+      }
+      await runAction(row, item, "confirm", { expectedRevision: item.revision, candidate });
+    }, true);
   }
 }

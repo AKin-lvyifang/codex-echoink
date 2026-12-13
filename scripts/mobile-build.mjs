@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import esbuild from "esbuild";
 import { usageTokenWorkerPlugin } from "./usage-token-worker.mjs";
 import { poolDesktopStrings, assertDesktopMarkersPreserved } from "./desktop-string-pool.mjs";
-import { financeBrandsPlugin, agentAvatarAssetsPlugin, profileStringsPlugin, profileModulesPlugin, sharedAssetsBundle } from "./bundle-shared-assets.mjs";
+import { financeBrandsPlugin, agentAvatarAssetsPlugin, profileStringsPlugin, profileModulesPlugin, sharedAssetsBundle, sharedTokenRanksPlugin } from "./bundle-shared-assets.mjs";
 
 export const membershipBuildDefines = {
   __ECHOINK_MEMBERSHIP_API_URL__: JSON.stringify(process.env.ECHOINK_MEMBERSHIP_API_URL || "https://echoink.cn"),
@@ -34,7 +34,7 @@ export function mobileBuildOptions(entry = "src/mobile/plugin.ts") {
 }
 export async function assemblePlatformBundle(desktopCode, minify) {
   const mobile = await esbuild.build({ ...mobileBuildOptions(), define: membershipBuildDefines,
-    plugins: [usageTokenWorkerPlugin, profileModulesPlugin(), mobilePiPlugin, financeBrandsPlugin(true), agentAvatarAssetsPlugin(true), profileStringsPlugin(true)], metafile: true, minify });
+    plugins: [usageTokenWorkerPlugin, profileModulesPlugin(), mobilePiPlugin, financeBrandsPlugin(true), agentAvatarAssetsPlugin(true), profileStringsPlugin(true), sharedTokenRanksPlugin], metafile: true, minify });
   const selector = await esbuild.build({ ...mobileBuildOptions("src/platform-entry.ts"), minify });
   const wrap = (name, code) => `function ${name}(){var module={exports:{}};var exports=module.exports;\n${code}\nreturn module.exports;}\n`;
   const desktop = minify ? poolDesktopStrings(desktopCode).code : desktopCode;

@@ -1,5 +1,49 @@
 # Changelog
 
+## 2.10.0 - 2026-12-13
+<!-- release-type: feat -->
+### 2.10.0 · 工作台新增 Life 模式
+
+![EchoInk 2.10.0 工作台新增 Life 模式](https://raw.githubusercontent.com/AKin-lvyifang/codex-echoink/2.10.0/assets/releases/echoink-agent-2.10.0-release.png)
+
+### 中文
+
+类型：新功能
+
+#### 更新内容
+
+- **在桌面工作台切换到 Life。** 查看人生刻度、重要日子、日记里的情绪和身体记录、写作时段与年度足迹。也可以在这里勾掉今天到期的待办，打开等你回答的会话。
+- **大库打开和长列表浏览更轻。** 工作台先显示任务和已经读到的待办，知识提醒随后补齐。编辑长笔记、浏览历史对话或滚动任务时，插件减少重复读盘和画面更新。
+- **任务能保留更多可用结果。** 日记和待办整理会保留输出里有效的条目。日记整理能识别明确的中文日期。对话被打断后，重新打开可以看到已经收到的内容。
+
+#### 如何使用
+
+打开桌面「工作台」，点标题下方的「Life」。想每次打开都进 Life，到「设置 → 通用 → 工作台 Life 模式 → 启动首页」更改。情绪和身体记录随日记整理生成，可在「设置 → 模块 → 日记」开启。
+
+#### 下载与升级
+
+在 Obsidian 的第三方插件页检查更新。手动升级时，从本页下载同一版本的 `main.js`、`manifest.json` 和 `styles.css`，替换插件目录里的同名文件，保留 `data.json`。需要 Obsidian 1.11.4 或更新版本。
+
+### English
+
+**2.10.0 · Life mode comes to the workbench**
+
+Type: New
+
+#### What's new
+
+- **Switch to Life in the desktop workbench.** See your lifespan, important dates, mood and health records from your journal, writing rhythm, and yearly activity. You can also check off to-dos due today or open conversations waiting for your answer.
+- **Less overhead in large vaults and long lists.** The workbench shows tasks and loaded to-dos first, then fills in Knowledge Base reminders. EchoInk does less repeated reading and rendering as you edit long notes, browse past conversations, or scroll through tasks.
+- **Keep more of the useful work a task produces.** Journal and to-do organization keeps valid items in the output. Journal organization recognizes explicit dates written in Chinese. Reopen an interrupted conversation to see the reply text that already arrived.
+
+#### How to use
+
+Open the desktop Workbench and select Life under its title. To open in Life by default, go to Settings → General → Workbench Life mode → Startup. Mood and health records are created during journal organization, which you can enable under Settings → Modules → Journal.
+
+#### Download and upgrade
+
+Check for updates in Obsidian's Community plugins settings. For a manual update, download `main.js`, `manifest.json`, and `styles.css` from this release, replace the matching files in the plugin folder, and keep `data.json`. Requires Obsidian 1.11.4 or later.
+
 ## 2.9.8 - 2026-12-09
 <!-- release-type: fix -->
 ### 2.9.8 · 改密码后可恢复云同步

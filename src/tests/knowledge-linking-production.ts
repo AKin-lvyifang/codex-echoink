@@ -213,7 +213,9 @@ export async function runKnowledgeLinkingProductionTests(): Promise<void> {
   {
     const harness = memoryHarness({ "wiki/A.md": "---\naliases: [Alpha]\n---\n# A\nB", "wiki/B.md": "---\naliases: [Beta]\n---\n# B" });
     const manual = await harness.service.start(); await harness.service.waitForIdle();
-    const queued = await harness.service.start("automatic", ["wiki/B.md"], undefined, ["wiki/A.md"]);
+    const queued = await harness.service.start("automatic", ["wiki/B.md"], undefined, ["wiki/A.md"], "pending-origin");
+    assert.equal(harness.service.usesOrigin("pending-origin"), true, "auto-archive leaves queued linking work alone");
+    assert.equal(harness.service.usesOrigin("unrelated"), false);
     assert.notEqual(queued.id, manual.id); assert.equal(queued.phase, "queued");
     assert.equal((await harness.service.readTask(queued.id))?.phase, "queued");
     assert.deepEqual((await harness.service.readTask(queued.id))?.sourcePaths, ["wiki/A.md"]);
@@ -223,6 +225,7 @@ export async function runKnowledgeLinkingProductionTests(): Promise<void> {
     for (let count = 0; count < 40; count++) { await new Promise(resolve => setTimeout(resolve, 5)); await harness.service.waitForIdle(); if (harness.service.snapshot()?.id === queued.id && harness.service.snapshot()?.phase === "completed") break; }
     assert.equal(harness.service.snapshot()?.id, queued.id); assert.equal(harness.service.snapshot()?.phase, "completed");
     assert.deepEqual(harness.service.snapshot()?.sourcePaths, ["wiki/A.md"], "queue dispatch keeps the outbound scope");
+    assert.equal(harness.service.usesOrigin("pending-origin"), false, "completed linking does not pin an old task");
     assert.equal(harness.writes.length, 1, "queued automatic job does not duplicate manual links");
     await harness.service.dispose(); groups++;
   }

@@ -1,5 +1,6 @@
 import type { KnowledgeMaintenancePreferenceSnapshot } from "./knowledge-maintenance-preferences";
 import { createMaintenanceSectionSnapshot } from "./maintenance-section-patch";
+import { parseModelJson } from "../core/model-json";
 
 export const KNOWLEDGE_PURPOSES = [
   { id: "study", zh: "学习备考", en: "Study and exams" },
@@ -47,12 +48,7 @@ export async function proposeKnowledgePreferences(
   ].join("\n");
   const output = await host.generate(prompt, signal);
   if (signal.aborted) throw new Error("已取消生成。");
-  const value = JSON.parse(
-    output
-      .trim()
-      .replace(/^```(?:json)?\s*/u, "")
-      .replace(/\s*```$/u, ""),
-  ) as Record<string, unknown>;
+  const value = parseModelJson(output) as Record<string, unknown>;
   const eol = baseline.content.match(/\r\n|\n/u)?.[0] ?? "\n";
   const sections = [
     ["granularity", "颗粒度与组织"],

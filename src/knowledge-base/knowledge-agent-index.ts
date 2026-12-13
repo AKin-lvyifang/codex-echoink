@@ -12,7 +12,7 @@ import { isMissingPathError, writeFileAtomic } from "./utils";
 import { readKnowledgeLinkingDocument } from "./knowledge-linking";
 import type { KnowledgeLinkingDocument } from "./knowledge-linking-types";
 import type { KnowledgeSearchKind } from "./search/contracts";
-import type { KnowledgeBodySearchPort } from "./vault-body-search";
+import type { KnowledgeBodySearchPort, VaultSearchEventEntry } from "./vault-body-search";
 import type { MaintenanceWikiCandidateSnapshot, MaintenanceWikiIdentity } from "./maintenance-p2-contract";
 import { yieldSearchTask } from "./search/scheduling";
 
@@ -230,13 +230,14 @@ export class KnowledgeAgentIndex {
   }
 
   /** Hosts call this for create/modify/rename/delete and committed local writes. */
-  invalidate(relativePath?: string): void {
-    this.bodySearch?.invalidate(relativePath);
+  invalidate(relativePath?: string, entry?: VaultSearchEventEntry): boolean {
+    const changed = this.bodySearch?.invalidate(relativePath, entry) === true;
     if (relativePath !== undefined) {
       const root = knowledgePathRole(this.vaultPath, relativePath);
-      if (!(KNOWLEDGE_ROOTS as readonly string[]).includes(root as string)) return;
+      if (!(KNOWLEDGE_ROOTS as readonly string[]).includes(root as string)) return changed;
     }
     this.invalidateMaintenance();
+    return changed;
   }
 
   /** Mark only the maintenance index stale without invalidating body-search snapshots. */

@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 export const REACT_DOM_VERSION = "19.1.1";
@@ -54,7 +55,7 @@ export function patchReactDomScriptResources(source, fileName, version) {
   const functions = new Map();
   visit(file, (node) => {
     if (ts.isFunctionDeclaration(node) && node.name
-      && ["preinitScript", "preinitModuleScript", "acquireResource"].includes(node.name.text)) {
+      && ["preinitScript", "preinitModuleScript", "acquireResource", "addTrappedEventListener"].includes(node.name.text)) {
       functions.set(node.name.text, [...(functions.get(node.name.text) ?? []), node]);
     }
     if (isDevelopment && ts.isPropertyAssignment(node) && ts.isFunctionExpression(node.initializer)
@@ -70,6 +71,21 @@ export function patchReactDomScriptResources(source, fileName, version) {
   if (creations.length !== 3) throw new Error(`Expected 3 React DOM script loaders; found ${creations.length}: ${fileName}`);
   const rejection = `throw Error(${JSON.stringify(SCRIPT_RESOURCE_DISABLED)});`;
   const edits = [];
+  // The upstream renderer leaves document and body delegates installed after
+  // root.unmount(). Both pinned builds reassign eventSystemFlags to the
+  // bound listener before passing it to addEventListener. Preserve that exact
+  // identity and capture flag without changing registration or dispatch.
+  const trapped = functions.get("addTrappedEventListener")?.[0];
+  if (trapped?.parameters.map(p => p.name.getText(file)).join(",") !== "targetContainer,domEventName,eventSystemFlags,isCapturePhaseListener") {
+    throw new Error(`React DOM listener signature changed: ${fileName}`);
+  }
+  const helper = fileURLToPath(new URL("../src/ui/react-host-events.ts", import.meta.url));
+  const at = trapped.body.end - 1;
+  edits.push({ start: at, end: at, text: `
+    if (targetContainer.nodeType === 9 || targetContainer === targetContainer.ownerDocument?.body) {
+      require(${JSON.stringify(helper)}).rememberReactHostEvent(targetContainer, listeningMarker, domEventName, eventSystemFlags, isCapturePhaseListener);
+    }
+  ` });
   for (const name of ["preinitScript", "preinitModuleScript"]) {
     const fn = functions.get(name)[0];
     const owned = creations.filter((node) => node.pos >= fn.body.pos && node.end <= fn.body.end);

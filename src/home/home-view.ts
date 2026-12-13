@@ -112,7 +112,7 @@ export class EchoInkHomeView extends ItemView {
   private el(selector: string): HTMLElement { return this.contentEl.querySelector<HTMLElement>(selector)!; }
   private field(name: string): HTMLElement { return this.el(`[data-home="${name}"]`); }
   private get events(): readonly HomeActivityEvent[] {
-    return (this.plugin.homeActivity?.snapshot().events ?? []).filter((event) => isHomeNotePath(event.path, this.plugin.settings.englishDiary));
+    return (this.plugin.homeActivity?.snapshot(false).events ?? []).filter((event) => isHomeNotePath(event.path, this.plugin.settings.englishDiary));
   }
   private kind(kind: HomeActivityKind): string { return this.t({ created: "新建", modified: "修改", reopened: "重读" }[kind], { created: "Created", modified: "Modified", reopened: "Reopened" }[kind]); }
 
@@ -601,7 +601,7 @@ export class EchoInkHomeView extends ItemView {
     markup(this.field("trace-count"), `${events.length}<span>${this.t("次积累", "activities")}</span>`);
     markup(this.el(".trace-legend"), (["created", "modified", "reopened"] as const).map((kind, i) => `<span><b class="mark ${["new", "edit", "revisit"][i]}"></b>${this.kind(kind)} <em>${events.filter((e) => e.kind === kind).length}</em></span>`).join(""));
     markup(this.field("week-spines"), dates.map((d) => { const daily = events.filter((e) => e.date === d); return `<button class="day-spines ${d === this.selectedDate ? "selected" : ""} ${d === dateKey(new Date()) ? "is-today" : ""}" data-date="${d}" aria-pressed="${d === this.selectedDate}" aria-label="${esc(this.shortDate(d))} · ${daily.length}"><span class="spine-books">${daily.slice(0, 9).map((e) => `<b class="spine ${{created:"new",modified:"edit",reopened:"revisit"}[e.kind]}"></b>`).join("")}</span><span class="day-label">${d === dateKey(new Date()) ? this.t("今天", "Today") : new Intl.DateTimeFormat(this.language, { weekday: "narrow" }).format(parseDate(d))}</span></button>`; }).join(""));
-    const activity = this.plugin.homeActivity?.snapshot();
+    const activity = this.plugin.homeActivity?.snapshot(false);
     this.field("trace-caption").setText(activity?.error ? this.t("足迹读取或保存失败，记录可能不完整", "Activity could not be read or saved; records may be incomplete") : activity ? this.t(`自 ${this.shortDate(dateKey(new Date(activity.startedAt)))} 起记录，之前没有足迹历史`, `Recording since ${this.shortDate(dateKey(new Date(activity.startedAt)))}; earlier history is unavailable`) : this.t("足迹记录暂不可用", "Activity is unavailable"));
   }
   private renderCalendar(): void {

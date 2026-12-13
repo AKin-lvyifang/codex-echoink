@@ -1,4 +1,4 @@
-import { ownedDiv } from "./owned-dom";
+import { ownedDiv, workspaceDocuments } from "./owned-dom";
 import { bindCssParentStates } from "./css-parent-states";
 import { galleryComparison } from "../gallery/comparison";
 import type { App } from "obsidian";
@@ -25,9 +25,85 @@ export function normalizeEchoInkColorTheme(value: unknown): EchoInkColorTheme {
   return value === "highlighter" || value === "manifesto" ? value : "minimal";
 }
 
-export function readCompanionTheme(doc: Document): { active: boolean; gallery: boolean } {
+interface CompanionThemeState { readonly active: boolean; readonly gallery: boolean }
+interface CompanionThemeObserver {
+  state: CompanionThemeState;
+  readonly listeners: Set<(state: CompanionThemeState) => void>;
+  readonly read: () => CompanionThemeState;
+  readonly schedule: () => void;
+  dispose(): void;
+}
+const companionThemeObservers = new WeakMap<Document, CompanionThemeObserver>();
+
+export function readCompanionTheme(doc: Document): CompanionThemeState {
   const style = doc.defaultView?.getComputedStyle(doc.documentElement);
   return { active: style?.getPropertyValue("--echoink-companion-theme").trim() === "1", gallery: style?.getPropertyValue("--echoink-gallery").trim() === "1" };
+}
+
+function styleElement(node: EventTarget | null): Element | null {
+  return node && "nodeType" in node && node.nodeType === 1 ? node as Element : null;
+}
+
+/** Appearance and gallery share one theme observer per owning document. */
+export function observeCompanionTheme(doc: Document, listener: (state: CompanionThemeState) => void): {
+  current(): CompanionThemeState; read(): CompanionThemeState; schedule(): void; release(): void;
+} {
+  let existing = companionThemeObservers.get(doc);
+  if (!existing) {
+    const win = doc.defaultView;
+    const listeners = new Set<(state: CompanionThemeState) => void>();
+    let timer: number | undefined;
+    const read = () => {
+      const next = readCompanionTheme(doc);
+      if (next.active !== observer.state.active || next.gallery !== observer.state.gallery) {
+        observer.state = next;
+        for (const notify of listeners) notify(next);
+      }
+      return observer.state;
+    };
+    const schedule = () => {
+      if (!win || timer !== undefined) return;
+      timer = win.setTimeout(() => { timer = undefined; read(); }, 0);
+    };
+    const observer: CompanionThemeObserver = { state: readCompanionTheme(doc), listeners, read, schedule, dispose: () => {
+      styles?.disconnect();
+      if (timer !== undefined) win?.clearTimeout(timer);
+      doc.removeEventListener("load", loaded, true);
+      doc.removeEventListener("visibilitychange", visible);
+      win?.removeEventListener("pageshow", visible);
+    } };
+    const visible = () => { if (doc.visibilityState !== "hidden") schedule(); };
+    const loaded = (event: Event) => {
+      if (styleElement(event.target)?.matches('link[rel~="stylesheet"]')) schedule();
+    };
+    const styles = win ? new win.MutationObserver(records => {
+      if (records.some(record => record.target === doc.documentElement
+        || (styleElement(record.target) ?? record.target.parentElement)?.matches("style,link")
+        || Array.from(record.addedNodes).concat(Array.from(record.removedNodes)).some(node => styleElement(node)?.matches("style,link")))) schedule();
+    }) : null;
+    if (doc.head) styles?.observe(doc.head, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["href", "rel", "media", "disabled"] });
+    styles?.observe(doc.documentElement, { attributes: true, attributeFilter: ["style", "class"] });
+    doc.addEventListener("load", loaded, true);
+    doc.addEventListener("visibilitychange", visible);
+    win?.addEventListener("pageshow", visible);
+    companionThemeObservers.set(doc, observer);
+    observer.schedule();
+    existing = observer;
+  }
+  const observer = existing;
+  observer.listeners.add(listener);
+  return {
+    current: () => observer.state,
+    read: observer.read,
+    schedule: observer.schedule,
+    release() {
+      observer.listeners.delete(listener);
+      if (!observer.listeners.size && companionThemeObservers.get(doc) === observer) {
+        observer.dispose();
+        companionThemeObservers.delete(doc);
+      }
+    }
+  };
 }
 
 export function documentEchoInkColorTheme(doc: Document, value: unknown, access: CapabilityAccess | null | undefined): EchoInkColorTheme | "host" {
@@ -35,9 +111,8 @@ export function documentEchoInkColorTheme(doc: Document, value: unknown, access:
 }
 
 /** Read the companion stylesheet actually loaded in this document, without private APIs. */
-export function refreshCompanionThemeRecommendations(doc: Document): void {
-  const active = readCompanionTheme(doc).active;
-  doc.querySelectorAll<HTMLElement>("[data-echoink-theme-recommendation]").forEach(node => { node.hidden = active; });
+export function refreshCompanionThemeRecommendations(doc: Document, active = readCompanionTheme(doc).active): void {
+  doc.querySelectorAll<HTMLElement>("[data-echoink-theme-recommendation]").forEach(node => { if (node.hidden !== active) node.hidden = active; });
 }
 
 export function renderCompanionThemeRecommendation(container: HTMLElement, zh: boolean, configDir: string): void {
@@ -63,13 +138,12 @@ export function renderCompanionThemeRecommendation(container: HTMLElement, zh: b
   comparison.className = "echoink-gallery-comparison";
   const usage = details.createEl("p"); usage.textContent = zh ? "启用新版配套主题后，在笔记编辑器的命令面板中选择“插入图片组”，或选中连续的 2–3 张图片后选择“把选中的图片排成图片组”。手写时以 > [!gallery] 开头，推荐每行一张 > ![[图片.png]]；高度写在开头，如 [!gallery|row|300]。" : "With the current companion theme active, use Insert image gallery in the editor, or select 2–3 consecutive image embeds and run Group selected images. For handwriting, start with > [!gallery] and put each > ![[image.png]] on its own line. Set height in the header, e.g. [!gallery|row|300].";
   container.append(note);
-  refreshCompanionThemeRecommendations(doc);
 }
 
 /** Theme metadata is window-wide; the companion theme also consumes this attribute. */
 export class EchoInkAppearance {
-  private readonly documents = new Set<Document>();
-  private readonly bindings = new Map<Document, { release(): void; schedule(): void }>();
+  private readonly bindings = new Map<Document, { release(): void; theme: ReturnType<typeof observeCompanionTheme> }>();
+  private readonly presentation = new WeakMap<Document, string>();
   private disposed = false;
 
   constructor(private readonly app: App, private readonly theme: () => EchoInkColorTheme,
@@ -77,10 +151,19 @@ export class EchoInkAppearance {
 
   applyToDocument(doc: Document): void {
     if (this.disposed || doc.defaultView?.closed || !doc.body) return;
-    this.documents.add(doc);
-    if (!this.bindings.has(doc)) this.bindDocument(doc);
-    refreshCompanionThemeRecommendations(doc);
-    const effective = documentEchoInkColorTheme(doc, this.theme(), this.access());
+    const existing = this.bindings.get(doc);
+    const theme = existing?.theme.read() ?? this.bindDocument(doc).current();
+    this.applyTheme(doc, theme);
+  }
+
+  private applyTheme(doc: Document, theme: CompanionThemeState): void {
+    if (this.disposed || !doc.body) return;
+    const access = this.access();
+    const effective = theme.active ? effectiveEchoInkColorTheme(this.theme(), access) : "host";
+    const presentation = `${effective}:${hasProPluginAccess(access ?? unavailableCapabilityAccess)}`;
+    if (this.presentation.get(doc) === presentation && doc.body.getAttribute(ECHOINK_THEME_ATTRIBUTE) === effective) return;
+    this.presentation.set(doc, presentation);
+    refreshCompanionThemeRecommendations(doc, theme.active);
     if (doc.body.getAttribute(ECHOINK_THEME_ATTRIBUTE) !== effective) doc.body.setAttribute(ECHOINK_THEME_ATTRIBUTE, effective);
     doc.querySelectorAll("[data-echoink-appearance-picker]").forEach(picker => {
       const EventConstructor = doc.defaultView?.Event ?? window.Event;
@@ -88,47 +171,30 @@ export class EchoInkAppearance {
     });
   }
 
-  private bindDocument(doc: Document): void {
+  private bindDocument(doc: Document): ReturnType<typeof observeCompanionTheme> {
     const win = doc.defaultView, stopStates = bindCssParentStates(doc);
-    let timer: number | undefined;
-    const schedule = () => {
-      if (this.disposed || timer !== undefined || !win) return;
-      // Recheck after CSS insertion/load has entered the document's cascade.
-      timer = win.setTimeout(() => { timer = undefined; this.applyToDocument(doc); }, 0);
-    };
-    const visible = () => { if (doc.visibilityState !== "hidden") schedule(); };
-    const loaded = (event: Event) => { if ((event.target as Element | null)?.tagName === "LINK") schedule(); };
-    const observer = win ? new win.MutationObserver(schedule) : null;
-    if (doc.head) observer?.observe(doc.head, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["href", "media", "disabled"] });
-    observer?.observe(doc.documentElement, { attributes: true, attributeFilter: ["style"] });
-    doc.addEventListener("load", loaded, true);
-    doc.addEventListener("visibilitychange", visible);
-    win?.addEventListener("pageshow", visible);
+    const theme = observeCompanionTheme(doc, state => this.applyTheme(doc, state));
     const release = () => {
-      observer?.disconnect(); stopStates();
-      if (timer !== undefined) win?.clearTimeout(timer);
-      doc.removeEventListener("load", loaded, true);
-      doc.removeEventListener("visibilitychange", visible);
-      win?.removeEventListener("pageshow", visible);
+      theme.release(); stopStates();
       win?.removeEventListener("pagehide", release);
-      doc.body.removeAttribute(ECHOINK_THEME_ATTRIBUTE);
-      this.bindings.delete(doc); this.documents.delete(doc);
+      doc.body?.removeAttribute(ECHOINK_THEME_ATTRIBUTE);
+      this.bindings.delete(doc); this.presentation.delete(doc);
     };
-    this.bindings.set(doc, { release, schedule });
+    this.bindings.set(doc, { release, theme });
     win?.addEventListener("pagehide", release, { once: true });
-    schedule();
+    return theme;
   }
 
   refresh(): void {
     if (this.disposed) return;
-    this.applyToDocument(this.app.workspace.containerEl.ownerDocument);
-    this.app.workspace.iterateAllLeaves(leaf => this.applyToDocument(leaf.view.containerEl.ownerDocument));
-    for (const doc of this.documents) { this.applyToDocument(doc); this.bindings.get(doc)?.schedule(); }
+    const documents = workspaceDocuments(this.app.workspace);
+    for (const doc of this.bindings.keys()) documents.add(doc);
+    for (const doc of documents) this.applyToDocument(doc);
   }
 
   dispose(): void {
     this.disposed = true;
     this.bindings.forEach(binding => binding.release());
-    this.bindings.clear(); this.documents.clear();
+    this.bindings.clear();
   }
 }

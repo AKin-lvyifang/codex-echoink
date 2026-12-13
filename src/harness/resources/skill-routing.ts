@@ -1,4 +1,19 @@
-import type { BuiltinSkillId } from "./builtin-skills";
+import { BUILTIN_SKILL_IDS, type BuiltinSkillId } from "./builtin-skills";
+
+export interface AutomaticSkillDecision {
+  readonly skillId: string | null;
+  readonly fresh?: boolean;
+}
+
+/** Simple wording is a fallback heuristic. An actual model selection,
+ * including an explicit request to verify freshness, takes precedence. */
+export function needsSkillMatching(normalized: string, decision?: AutomaticSkillDecision): boolean {
+  return decision ? !!decision.skillId || !!decision.fresh : !isSimpleTask(normalized);
+}
+
+export function hasBuiltinSkillTrigger(normalized: string): boolean {
+  return BUILTIN_SKILL_IDS.some(id => builtinTrigger(id, normalized).matched);
+}
 
 export function normalizeTaskText(value: string): string {
   return value.normalize("NFKC").trim().toLocaleLowerCase();
@@ -26,7 +41,7 @@ export function builtinTrigger(
   requiresFreshnessVerification: boolean;
 }> {
   const hit = (pattern: RegExp) => pattern.test(text);
-  const financeOperation = !hit(/导入|csv|xlsx|生成.{0,8}报告|财务分析|分析报告|月度报告/iu)
+  const financeOperation = (id === "finance-operations" || id === "evidence-freshness-audit") && !hit(/导入|csv|xlsx|生成.{0,8}报告|财务分析|分析报告|月度报告/iu)
     && hit(/记账|记(?:一下|一笔|下来).{0,60}(?:钱|元|块|早餐|午餐|晚餐|高铁)|(?:预算|账单).{0,30}(?:调整|修改|改|设|查询|多少)|(?:改|调整|建|创建|查).{0,30}(?:预算|账单)|(?:刚才|这|那).{0,8}笔(?!记|画|试|名|者|顺|迹|墨|尖|芯|触|法|误|录|筒|袋|直)|(?:支出|消费|花了).{0,15}(?:多少|查询)|(?:finance|budget|bill).{0,30}(?:record|query|update|create|change)|(?:record|log).{0,30}(?:expense|breakfast|lunch|dinner)/iu);
   if (id === "finance-operations") return trigger(financeOperation, 96);
   if (id === "finance-analysis" || id === "finance-bill-import") return trigger(false, 0);

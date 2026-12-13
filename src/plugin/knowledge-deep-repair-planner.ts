@@ -1,4 +1,5 @@
 import { appendKnowledgePairDecision } from "../knowledge-base/knowledge-pair-decisions";
+import { parseModelJson } from "../core/model-json";
 import type CodexForObsidianPlugin from "../main";
 import type { CheckupSelection } from "./knowledge-checkup-service";
 import type { DeepCheckupFinding } from "../knowledge-base/knowledge-deep-checkup";
@@ -78,15 +79,6 @@ export async function resolveMergeHome(
   }
 }
 
-function json(text: string): unknown {
-  return JSON.parse(
-    text
-      .trim()
-      .replace(/^```(?:json)?\s*/u, "")
-      .replace(/\s*```$/u, ""),
-  );
-}
-
 export class KnowledgeDeepRepairPlanner {
   constructor(
     private readonly plugin: CodexForObsidianPlugin,
@@ -144,7 +136,7 @@ export class KnowledgeDeepRepairPlanner {
     const originalHome = await this.draft.read(primary),
       originalSource = await this.draft.read(secondary);
     const sections = mergeSections(originalSource);
-    const placements = json(
+    const placements = parseModelJson(
       await this.generate(mergeContentPrompt(originalHome, originalSource, sections)),
     );
     const resolveReference = (link: string, source: string) =>
@@ -284,7 +276,7 @@ export class KnowledgeDeepRepairPlanner {
     );
     const targets =
       choice === "coexist" ? paragraphs : [paragraphs[choice === "preferFirst" ? 1 : 0]];
-    const response = json(await this.generate(conflictPrompt(finding, paragraphs, choice)));
+    const response = parseModelJson(await this.generate(conflictPrompt(finding, paragraphs, choice)));
     if (!Array.isArray(response) || response.length !== targets.length)
       throw new Error("局部改写缺少目标段落，本项未写入。");
     row.action =

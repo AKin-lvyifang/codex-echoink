@@ -176,8 +176,8 @@ export class CloudSyncController {
   scopeChanged(): void { this.engine?.scopeChanged(); }
   /** Version records kept when a conflict replaced one side; null on hosts without local storage for them. */
   get history(): CloudSyncHistory | null { return this.ports.history ?? null; }
-  noteVaultChange(path: string, kind: "create" | "modify" | "delete" | "rename", oldPath?: string): void {
-    this.engine?.noteVaultChange(path, kind, oldPath);
+  noteVaultChange(path: string, kind: "create" | "modify" | "delete" | "rename", oldPath?: string, isFile = false): void {
+    this.engine?.noteVaultChange(path, kind, oldPath, isFile);
     if (kind === "rename" && oldPath) void this.ports.history?.rename(oldPath, path);
     if (kind !== "modify") this.folderRevision++;
     if (kind !== "modify" && (!path.includes("/") || !this.folderNames.includes(path.split("/")[0]))) { this.foldersDirty = true; this.notify(); }

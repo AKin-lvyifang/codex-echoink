@@ -12,6 +12,9 @@ interface ActivityHeatmapOptions {
   emptyLevel?: string;
   summary?: (days: readonly ActivityHeatmapDay[]) => string;
   summaryInFooter?: boolean;
+  fixedYear?: number;
+  /** A 28-week window into the full range with a five-step legend and hover details. */
+  compact?: boolean;
   zh: boolean;
   stateKey: string;
   app?: Pick<App, "keymap" | "scope">;
@@ -27,16 +30,18 @@ export function setActivityHeatmapsActive(container: HTMLElement, active: boolea
 
 /** One inclusive year or month range for activity counts and check results. */
 export function renderActivityHeatmap(parent: HTMLElement, heading: HTMLElement, state: HTMLElement, options: ActivityHeatmapOptions): HTMLElement {
-  const { label, title, zh, stateKey } = options;
+  const { label, title, zh, stateKey, compact } = options;
   const [low, high] = options.thresholds ?? [3, 6];
   const now = new Date();
   const byDate = new Map(options.days.map(day => [day.date, day]));
   type Mode = "year" | "month";
-  let mode: Mode = state.dataset[`${stateKey}RangeMode`] === "month" ? "month" : "year";
-  let start = state.dataset[`${stateKey}RangeStart`] || String(now.getFullYear());
-  let end = state.dataset[`${stateKey}RangeEnd`] || start;
+  const fixed = options.fixedYear !== undefined;
+  let mode: Mode = !fixed && state.dataset[`${stateKey}RangeMode`] === "month" ? "month" : "year";
+  let start = fixed ? String(options.fixedYear) : state.dataset[`${stateKey}RangeStart`] || String(now.getFullYear());
+  let end = fixed ? start : state.dataset[`${stateKey}RangeEnd`] || start;
   const period = heading.createSpan({ cls: "history-period activity-heatmap-period" });
   const controls = heading.createDiv({ cls: "activity-heatmap-controls" });
+  controls.hidden = fixed;
   const rangeClass = (name: string) => `activity-range-${name}`;
   const scope = options.app ? new Scope(options.app.scope) : null;
   let scopeActive = false;
@@ -87,14 +92,17 @@ export function renderActivityHeatmap(parent: HTMLElement, heading: HTMLElement,
   startInput.oninput = endInput.oninput = validate;
   modeSelector.onchange = () => { const monthly = modeSelector.value === "month"; syncInputs(startInput.value.slice(0, 4) + (monthly ? "-01" : ""), endInput.value.slice(0, 4) + (monthly ? "-12" : "")); };
   const footer = body.createDiv({ cls: "heatmap-footer todo-history-footer" });
-  const info = footer.createDiv({ cls: "settings-note todo-history-day-detail", attr: { role: "status", "aria-live": "polite" } });
+  const info = compact ? undefined : footer.createDiv({ cls: "settings-note todo-history-day-detail", attr: { role: "status", "aria-live": "polite" } });
   const legend = footer.createDiv({ cls: "heatmap-legend todo-heatmap-legend", attr: { "aria-label": title } });
-  const levels = options.legend ?? ["0", `1–${low - 1}`, `${low}–${high - 1}`, `${high}+`].map((label, level) => ({ level: String(level), label }));
+  if (compact) legend.createSpan({ text: zh ? "少" : "Less", attr: { "aria-hidden": "true" } });
+  const levels = compact ? ["0", "1", "2", "3", "4+"].map((label, level) => ({ label, level: String(level) })) : options.legend ?? ["0", `1–${low - 1}`, `${low}–${high - 1}`, `${high}+`].map((label, level) => ({ level: String(level), label }));
   for (const { level, label: text } of levels) {
     const item = legend.createSpan();
     item.createEl("b", { cls: `todo-heatmap-swatch todo-level-${level}`, attr: { "aria-hidden": "true" } });
-    item.createSpan({ text });
+    if (compact) item.setAttribute("aria-label", text);
+    else item.createSpan({ text });
   }
+  if (compact) legend.createSpan({ text: zh ? "多" : "More", attr: { "aria-hidden": "true" } });
   let calendar: HTMLElement | undefined;
   const renderDays = () => {
     state.dataset[`${stateKey}RangeMode`] = mode;
@@ -115,13 +123,14 @@ export function renderActivityHeatmap(parent: HTMLElement, heading: HTMLElement,
     calendar?.remove();
     calendar = body.createDiv({ cls: "activity-heatmap-calendar" });
     body.insertBefore(calendar, footer);
-    const weekdays = calendar.createDiv({ cls: "activity-heatmap-weekdays", attr: { "aria-hidden": "true" } });
+    const weekdays = compact ? undefined : calendar.createDiv({ cls: "activity-heatmap-weekdays", attr: { "aria-hidden": "true" } });
     const scroll = calendar.createDiv({ cls: "todo-heatmap-scroll" });
     const grid = scroll.createDiv({ cls: "todo-heatmap-grid", attr: { "aria-label": title } });
     const first = new Date(`${days[0].date}T12:00:00`);
-    grid.style.setProperty("--todo-heatmap-weeks", String(Math.ceil((days.length + first.getDay()) / 7)));
+    const weeks = Math.ceil((days.length + first.getDay()) / 7);
+    grid.style.setProperty("--todo-heatmap-weeks", String(weeks));
     for (const [weekday, cn, en] of [[1, "一", "Mon"], [3, "三", "Wed"], [5, "五", "Fri"]] as const) {
-      weekdays.createSpan({ cls: "todo-heatmap-weekday", text: zh ? cn : en }).style.gridRow = String(weekday + 2);
+      if (weekdays) weekdays.createSpan({ cls: "todo-heatmap-weekday", text: zh ? cn : en }).style.gridRow = String(weekday + 2);
     }
     const cells: HTMLButtonElement[] = [];
     let focused: HTMLButtonElement | undefined;
@@ -129,34 +138,36 @@ export function renderActivityHeatmap(parent: HTMLElement, heading: HTMLElement,
       const date = new Date(`${day.date}T12:00:00`);
       const column = Math.floor((index + first.getDay()) / 7) + 1;
       if (date.getDate() === 1) {
-        const monthLabel = grid.createSpan({ cls: "todo-heatmap-month", text: start.slice(0, 4) !== end.slice(0, 4) && (!index || date.getMonth() === 0) ? `${date.getFullYear()}/${date.getMonth() + 1}` : date.toLocaleString(zh ? "zh-CN" : "en-US", { month: "short" }) });
+        const monthLabel = grid.createSpan({ cls: "todo-heatmap-month", text: compact && zh ? `${date.getMonth() + 1} 月` : start.slice(0, 4) !== end.slice(0, 4) && (!index || date.getMonth() === 0) ? `${date.getFullYear()}/${date.getMonth() + 1}` : date.toLocaleString(zh ? "zh-CN" : "en-US", { month: "short" }) });
         monthLabel.style.gridColumn = String(column);
       }
       const count = day.count ?? 0;
       const text = day.label ?? label?.(day.date, count) ?? day.date;
-      const level = day.level ?? (count === 0 ? 0 : count < low ? 1 : count < high ? 2 : 3);
+      const level = day.level ?? (compact ? Math.min(4, count) : count === 0 ? 0 : count < low ? 1 : count < high ? 2 : 3);
       const cell = grid.createEl("button", { cls: `todo-heatmap-cell todo-level-${level}`, attr: { type: "button", "aria-label": text, "data-date": day.date, tabindex: "-1" } });
       cell.style.gridColumn = String(column);
       cell.style.gridRow = String(date.getDay() + 2);
-      cell.onmouseenter = cell.onclick = () => { info.setText(text); };
-      cell.onfocus = () => { if (focused) focused.tabIndex = -1; focused = cell; cell.tabIndex = 0; info.setText(text); };
+      if (compact) cell.title = text;
+      else cell.onmouseenter = cell.onclick = () => { info?.setText(text); };
+      cell.onfocus = () => { if (focused) focused.tabIndex = -1; focused = cell; cell.tabIndex = 0; info?.setText(text); };
       if (day.date <= localTodoDate(now)) focused = cell;
       cells.push(cell);
     }
     focused ??= cells[0];
     focused.tabIndex = 0;
     const summary = options.summaryInFooter ? options.summary?.(days) : undefined;
-    info.setText(summary ?? focused.getAttribute("aria-label") ?? "");
-    if (summary) calendar.onmouseleave = () => info.setText(summary);
+    info?.setText(summary ?? focused.getAttribute("aria-label") ?? "");
+    if (summary && info) calendar.onmouseleave = () => info.setText(summary);
     const initial = focused;
     const scrollKey = `${stateKey}Scroll${mode}${start}To${end}`;
     scroll.onscroll = () => { if (scroll.isConnected) state.dataset[scrollKey] = String(scroll.scrollLeft); };
     body.ownerDocument.defaultView?.requestAnimationFrame(() => {
       if (!scroll.isConnected) return;
       const saved = state.dataset[scrollKey];
-      scroll.scrollLeft = saved === undefined
-        ? initial.getBoundingClientRect().right - grid.getBoundingClientRect().left - scroll.clientWidth + 24
-        : Number(saved);
+      if (saved !== undefined) { scroll.scrollLeft = Number(saved); return; }
+      const todayRight = initial.getBoundingClientRect().right - grid.getBoundingClientRect().left;
+      const following = compact ? scroll.clientWidth / 7 : 24;
+      scroll.scrollLeft = todayRight - scroll.clientWidth + following;
     });
     const offsets: Record<string, number> = { ArrowUp: -1, ArrowDown: 1, ArrowLeft: -7, ArrowRight: 7 };
     grid.onkeydown = (event) => {

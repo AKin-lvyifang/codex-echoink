@@ -1,6 +1,7 @@
 import type CodexForObsidianPlugin from "../main";
 import type {
   BuiltinSkillRuntimeSnapshot,
+  SkillCatalogUse,
   SkillRuntimeCoordinator
 } from "../harness/resources/skill-runtime";
 import { buildActiveEchoInkResourceCatalog } from "../resources/registry";
@@ -25,18 +26,18 @@ type ResourceCatalogHost = Pick<
 export class EchoInkResourceCatalogService {
   constructor(private readonly plugin: ResourceCatalogHost) {}
 
-  async buildRuntimeCatalog(): Promise<EchoInkResource[]> {
+  async buildRuntimeCatalog(use: SkillCatalogUse = "display"): Promise<EchoInkResource[]> {
     return await this.plugin.withEchoInkResourceMutation(
-      async () => await this.scanAndCommitRuntimeCatalog()
+      async () => await this.scanAndCommitRuntimeCatalog(use)
     );
   }
 
-  private async scanAndCommitRuntimeCatalog(): Promise<EchoInkResource[]> {
+  private async scanAndCommitRuntimeCatalog(use: SkillCatalogUse): Promise<EchoInkResource[]> {
     let builtinSnapshots: readonly BuiltinSkillRuntimeSnapshot[] = [];
     let builtinSnapshotError = "";
     try {
       builtinSnapshots = await this.plugin.getSkillRuntimeCoordinator?.()
-        .inspectBuiltinSkills() ?? [];
+        .inspectBuiltinSkills(use) ?? [];
     } catch (error) {
       builtinSnapshotError = errorMessage(error);
     }
@@ -64,7 +65,8 @@ export class EchoInkResourceCatalogService {
       const scannedResources = mergeBuiltinSkillSnapshots(
         vaultResources.resources,
         builtinSnapshots,
-        previousCatalog
+        previousCatalog,
+        use
       );
       const nextLastError = [...new Set([
         builtinSnapshotError,
@@ -173,7 +175,8 @@ function builtinSkillSnapshotWarnings(
 function mergeBuiltinSkillSnapshots(
   resources: EchoInkResource[],
   snapshots: readonly BuiltinSkillRuntimeSnapshot[],
-  savedCatalog: EchoInkResource[]
+  savedCatalog: EchoInkResource[],
+  use: SkillCatalogUse = "display"
 ): EchoInkResource[] {
   if (!snapshots.length) return resources;
   const merged = [...resources];
@@ -185,6 +188,10 @@ function mergeBuiltinSkillSnapshots(
     const scanned = index === undefined ? undefined : merged[index];
     const saved = savedById.get(id);
     const source = scanned ?? saved;
+    // A local scan must not erase labels downloaded by Settings. Only
+    // presentation fields may come from a previous catalog.
+    const labels = use === "execution" && saved?.metadata?.contentSource === "official-remote" && !snapshot.remoteCatalog
+      ? saved.metadata : snapshot;
     const resource: EchoInkResource = {
       id,
       kind: "skill",
@@ -203,7 +210,7 @@ function mergeBuiltinSkillSnapshots(
         resourceId: snapshot.id,
         builtin: snapshot.source !== "user",
         contentSource: snapshot.source ?? "builtin",
-        ...(snapshot.source === "official-remote" ? { tier: "pro", compareUrl: snapshot.compareUrl ?? null, remoteVersion: snapshot.remoteVersion ?? "", remoteCatalog: snapshot.remoteCatalog ?? null } : {}),
+        ...(snapshot.source === "official-remote" ? { tier: "pro", compareUrl: labels.compareUrl ?? null, remoteVersion: labels.remoteVersion ?? "", remoteCatalog: labels.remoteCatalog ?? null } : {}),
         userModified: snapshot.userModified,
         fileStatus: snapshot.fileStatus,
         lifecycleStatus: snapshot.lifecycleStatus,

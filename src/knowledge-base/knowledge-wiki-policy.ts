@@ -1,4 +1,4 @@
-import { readMaintenanceFrontmatterProperty } from "./maintenance-source-frontmatter";
+import { readMaintenanceFrontmatterProperty, type MaintenanceFrontmatterPropertyReader } from "./maintenance-source-frontmatter";
 
 export const INDEX_MARKER_START = "<!-- echoink-onboarding-kb-init:start -->";
 export const INDEX_MARKER_END = "<!-- echoink-onboarding-kb-init:end -->";
@@ -9,9 +9,9 @@ export interface KnowledgeWikiProperties {
 }
 
 /** Presence, including an empty marker, excludes a merged page; malformed YAML remains readable. */
-export function knowledgeWikiProperties(content: string): KnowledgeWikiProperties {
-  const merged = readMaintenanceFrontmatterProperty(content, "已合并到");
-  const specialized = readMaintenanceFrontmatterProperty(content, "echoink-english-diary");
+export function knowledgeWikiProperties(content: string, readProperty: MaintenanceFrontmatterPropertyReader = key => readMaintenanceFrontmatterProperty(content, key)): KnowledgeWikiProperties {
+  const merged = readProperty("已合并到");
+  const specialized = readProperty("echoink-english-diary");
   return {
     merged: merged.present && !merged.error,
     specialized: specialized.present && !specialized.error,

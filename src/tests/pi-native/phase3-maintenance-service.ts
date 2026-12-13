@@ -77,6 +77,7 @@ export async function runPhase3KnowledgeMaintenanceServiceTests(): Promise<void>
 
 /** P1 keeps the immutable source, CAS, WAL and old-WAL recovery regression suite. */
 export async function runPhase3MaintenanceWalRegressionTests(): Promise<void> {
+  await assertMaintenanceToolArguments();
   await runPreservedMaintenanceSourceTests();
   await assertOriginalV1WalNeverRevivesRetiredFiles();
   await assertStructuredNoopProcessesExplicitRaw();
@@ -94,6 +95,52 @@ export async function runPhase3MaintenanceWalRegressionTests(): Promise<void> {
   await assertCompletedCheckpointFailureIsWriteUncertainAndRecoveredFirst();
   await assertRecoveredWalContinuesWithCurrentTargets();
   console.log("P1 existing maintenance WAL/CAS/20-source/legacy recovery regressions: PASS");
+}
+
+export async function assertMaintenanceToolArguments(): Promise<void> {
+  const sourcePath = "raw/a.md", sourceRevision = `sha256:${"a".repeat(64)}`;
+  const security = createPiKnowledgeMaintenanceToolSecurity({
+    currentRunIdentity: () => ({ vaultId: VAULT_ID, conversationId: "maintenance-test", piSessionId: "pi-test", productRunId: "run-test" }),
+    currentCommand: () => ({ mode: "maintain", request: "", scope: { mode: "exact", sourcePaths: [sourcePath] },
+      preference: { ...PREFERENCE, providerResourceText: "Synthetic protocol" } }),
+    egress: { assertAllowed() {} }
+  });
+  const authorize = (id: string, input: unknown) => security.handleToolCall({ toolCallId: id, toolName: "knowledge_maintain", input } as never, undefined);
+  const evidence = { sourcePath, sourceRevision, quote: "A checked source phrase" };
+  const unit = { id: "unit-1", type: "概念", domain: "Synthetic domain", title: "Title", aliases: null, points: ["A structured point"], evidence };
+  const document = { sourcePath, summary: "Synthetic summary", units: unit };
+  const shaped = { stage: " decompose ", decompositions: document, view: null };
+  assert.equal(await authorize("decompose", shaped), undefined);
+  evidence.quote = "changed after authorization";
+  assert.throws(() => security.consume("decompose", shaped), /authorization_failed/u, "changing the actual evidence does not match the original approval");
+  evidence.quote = "A checked source phrase";
+  const decompose = security.consume("decompose", shaped);
+  assert.deepEqual(decompose.sourcePaths, [sourcePath]);
+  assert.deepEqual(decompose.p1, { stage: "decompose", decompositions: [{ ...document, units: [{ ...unit, aliases: [], evidence: [{ ...evidence }] }] }] });
+  assert.throws(() => security.consume("decompose", shaped), /authorization_failed/u);
+
+  const page = { id: "page-test", targetPath: "wiki/canonical.md", sourcePaths: [sourcePath], expectedTarget: { kind: "missing" },
+    knowledge: { unitIds: ["unit-1"], decision: { kind: "new", reason: "Existing read establishes the plan" }, related: null }, newSections: null };
+  const plan = { stage: "plan ", writingPlan: page };
+  assert.equal(await authorize("plan", plan), undefined);
+  const { newSections: _unused, ...expectedPage } = page;
+  const { related: _relations, ...knowledge } = expectedPage.knowledge;
+  assert.equal(security.consume("plan", { stage: "plan", writingPlan: [{ ...expectedPage, knowledge }] }).p1.writingPlan?.[0].targetPath, page.targetPath);
+
+  const inspect = { stage: " inspect ", view: "pages", offset: " 008 " };
+  assert.equal(await authorize("inspect", inspect), undefined);
+  assert.equal(security.consume("inspect", inspect).p1.offset, 8);
+  assert.match((await authorize("wrong-source", { stage: "inspect", sourcePaths: ["raw/other.md"] }))?.reason ?? "", /source_scope_invalid/u);
+  assert.match((await authorize("missing-target", { stage: "plan", writingPlan: { ...page, targetPath: null } }))?.reason ?? "", /writingPlan\[0\]\.targetPath/u);
+  assert.match((await authorize("invalid-offset", { stage: "inspect", offset: "-1" }))?.reason ?? "", /offset须为非负整数/u);
+  assert.match((await authorize("critical-null", { stage: "decompose", decompositions: { ...document, segment: null } }))?.reason ?? "", /decompositions\[0\]\.segment/u);
+  const invalid = await authorize("invalid-unit", { stage: "decompose", decompositions: { ...document, units: [{ ...unit, evidence: { ...evidence, quote: "字".repeat(5_000) } }, "legacy"] } });
+  assert.match(invalid?.reason ?? "", /decompositions\[0\]\.units\[0\]\.evidence\[0\]\.quote/u);
+  assert.match(invalid?.reason ?? "", /decompositions\[0\]\.units\[1\]/u);
+  assert.match(invalid?.reason ?? "", /保留正确字段与已保存步骤/u);
+  for (const legacy of ["candidateActions", "assessments"]) {
+    assert.match((await authorize(legacy, { stage: "inspect", [legacy]: [] }))?.reason ?? "", new RegExp(`root\\.${legacy}`, "u"));
+  }
 }
 
 export async function runPreservedMaintenanceSourceTests(): Promise<void> {
@@ -213,310 +260,6 @@ function assertProtocolDelegatesPlacementToBackground(): void {
     assert.match(prompt, /HTTP user agent 等不同含义/u);
     assert.match(prompt, /不要因为立即回读尚未出现首次链接而反复调用 knowledge_maintain 或重写正文/u);
     assert.match(prompt, /不能把正文写入成功声称为关联已完成/u);
-  }
-}
-
-async function assertMaintenanceScopeSecurityIsFailClosed(): Promise<void> {
-  const authorize = async (input: Readonly<{
-    name: string;
-    request: string;
-    scope: Readonly<
-      | { mode: "global" }
-      | { mode: "exact"; sourcePaths: readonly [string] }
-      | { mode: "batch"; sourcePaths: readonly string[] }
-      | { mode: "query"; candidatePaths: readonly string[] }
-    >;
-    arguments: Readonly<Record<string, unknown>>;
-    successfulExternalRead?: boolean;
-  }>) => {
-    const security = createPiKnowledgeMaintenanceToolSecurity({
-      currentRunIdentity: () => Object.freeze({
-        vaultId: VAULT_ID,
-        conversationId: `conversation-${input.name}`,
-        piSessionId: `pi-${input.name}`,
-        productRunId: `run-${input.name}`
-      }),
-      currentCommand: () => Object.freeze({
-        mode: "maintain" as const,
-        request: input.request,
-        scope: input.scope,
-        preference: Object.freeze({
-          ...PREFERENCE,
-          providerResourceText: "PREFERENCE_FIXTURE"
-        })
-      }),
-      hasSuccessfulExternalRead: () =>
-        input.successfulExternalRead === true,
-      egress: { assertAllowed: () => undefined }
-    });
-    const toolCallId = `tool-${input.name}`;
-    const blocked = await security.handleToolCall({
-      toolName: "knowledge_maintain",
-      toolCallId,
-      input: input.arguments
-    } as never, undefined);
-    if (blocked && blocked.reason !== "authorization_failed") assert.match(blocked.reason, /维护参数未通过：.*；请修正本次参数后重试。/u);
-    return { security, toolCallId, blocked: blocked ? { ...blocked, reason: blocked.reason === "authorization_failed" ? blocked.reason : "tool_policy_blocked" } : undefined };
-  };
-
-  const global = await authorize({
-    name: "global",
-    request: "",
-    scope: { mode: "global" },
-    arguments: {
-      candidateActions: [],
-      assessments: [{
-        claim: "当前版本仍受支持",
-        status: "valid",
-        evidence: ["https://example.test/current"],
-        asOf: "2026-08-30",
-        verification: "external_verified"
-      }]
-    }
-  });
-  assert.equal(global.blocked, undefined);
-  const globalConsumed = global.security.consume(global.toolCallId, {
-    candidateActions: [],
-    assessments: [{
-      claim: "当前版本仍受支持",
-      status: "valid",
-      evidence: ["https://example.test/current"],
-      asOf: "2026-08-30",
-      verification: "external_verified"
-    }]
-  });
-  assert.deepEqual(globalConsumed.sourcePaths, []);
-  assert.equal(globalConsumed.assessments[0]?.status, "valid");
-  assert.equal(globalConsumed.assessments[0]?.verification, "unverified",
-    "without an external Tool result the model cannot self-report external verification");
-
-  const failedExternal = await authorize({
-    name: "failed-external-read",
-    request: "",
-    scope: { mode: "global" },
-    successfulExternalRead: false,
-    arguments: {
-      candidateActions: [],
-      assessments: [{
-        claim: "外部工具调用失败后仍声称核验",
-        status: "needs_supplement",
-        evidence: ["failed external read"],
-        asOf: "2026-08-30",
-        verification: "external_verified"
-      }]
-    }
-  });
-  assert.equal(failedExternal.blocked, undefined);
-  assert.equal(failedExternal.security.consume(
-    failedExternal.toolCallId,
-    {
-      candidateActions: [],
-      assessments: [{
-        claim: "外部工具调用失败后仍声称核验",
-        status: "needs_supplement",
-        evidence: ["failed external read"],
-        asOf: "2026-08-30",
-        verification: "external_verified"
-      }]
-    }
-  ).assessments[0]?.verification, "unverified");
-
-  const successfulExternal = await authorize({
-    name: "successful-external-read",
-    request: "",
-    scope: { mode: "global" },
-    successfulExternalRead: true,
-    arguments: {
-      candidateActions: [],
-      assessments: [{
-        claim: "同轮成功读取的外部证据",
-        status: "valid",
-        evidence: ["successful external read"],
-        asOf: "2026-08-30",
-        verification: "external_verified"
-      }]
-    }
-  });
-  assert.equal(successfulExternal.blocked, undefined);
-  assert.equal(successfulExternal.security.consume(
-    successfulExternal.toolCallId,
-    {
-      candidateActions: [],
-      assessments: [{
-        claim: "同轮成功读取的外部证据",
-        status: "valid",
-        evidence: ["successful external read"],
-        asOf: "2026-08-30",
-        verification: "external_verified"
-      }]
-    }
-  ).assessments[0]?.verification, "external_verified");
-  assert.deepEqual((await authorize({
-    name: "global-forged-source",
-    request: "",
-    scope: { mode: "global" },
-    arguments: { candidateActions: [], sourcePaths: ["raw/a.md"] }
-  })).blocked, { block: true, reason: "tool_policy_blocked" });
-
-  const batchPaths = ["raw/a.md", "raw/b.markdown"];
-  const batch = await authorize({
-    name: "batch",
-    request: "用户已确认初始化，请提炼本批来源。",
-    scope: { mode: "batch", sourcePaths: batchPaths },
-    arguments: { candidateActions: [], sourcePaths: batchPaths }
-  });
-  assert.equal(batch.blocked, undefined);
-  assert.deepEqual(
-    batch.security.consume(batch.toolCallId, {
-      candidateActions: [],
-      sourcePaths: batchPaths
-    }).sourcePaths,
-    batchPaths
-  );
-  assert.deepEqual((await authorize({
-    name: "batch-reordered",
-    request: "",
-    scope: { mode: "batch", sourcePaths: batchPaths },
-    arguments: { candidateActions: [], sourcePaths: [...batchPaths].reverse() }
-  })).blocked, undefined);
-  assert.deepEqual((await authorize({
-    name: "batch-outside",
-    request: "请额外处理 raw/c.md",
-    scope: { mode: "batch", sourcePaths: batchPaths },
-    arguments: { candidateActions: [], sourcePaths: ["raw/a.md", "raw/c.md"] }
-  })).blocked, { block: true, reason: "tool_policy_blocked" });
-  assert.deepEqual((await authorize({
-    name: "batch-empty",
-    request: "",
-    scope: { mode: "batch", sourcePaths: [] },
-    arguments: { candidateActions: [], sourcePaths: [] }
-  })).blocked, { block: true, reason: "tool_policy_blocked" });
-  assert.deepEqual((await authorize({
-    name: "batch-duplicate",
-    request: "",
-    scope: { mode: "batch", sourcePaths: ["raw/a.md", "raw/a.md"] },
-    arguments: { candidateActions: [], sourcePaths: ["raw/a.md", "raw/a.md"] }
-  })).blocked, { block: true, reason: "tool_policy_blocked" });
-  const oversizedBatch = Array.from(
-    { length: 21 },
-    (_, index) => `raw/oversized-${index}.md`
-  );
-  assert.deepEqual((await authorize({
-    name: "batch-oversized",
-    request: "",
-    scope: { mode: "batch", sourcePaths: oversizedBatch },
-    arguments: { candidateActions: [], sourcePaths: oversizedBatch }
-  })).blocked, { block: true, reason: "tool_policy_blocked" });
-  assert.deepEqual((await authorize({
-    name: "global-empty-source-field",
-    request: "",
-    scope: { mode: "global" },
-    arguments: { candidateActions: [], sourcePaths: [] }
-  })).blocked, { block: true, reason: "tool_policy_blocked" });
-
-  const exact = await authorize({
-    name: "exact",
-    request: "",
-    scope: { mode: "exact", sourcePaths: ["raw/a.md"] },
-    arguments: { candidateActions: [] }
-  });
-  assert.equal(exact.blocked, undefined);
-  assert.deepEqual(
-    exact.security.consume(exact.toolCallId, { candidateActions: [] })
-      .sourcePaths,
-    ["raw/a.md"]
-  );
-  assert.deepEqual((await authorize({
-    name: "exact-wrong-source",
-    request: "",
-    scope: { mode: "exact", sourcePaths: ["raw/a.md"] },
-    arguments: { candidateActions: [], sourcePaths: ["raw/b.md"] }
-  })).blocked, { block: true, reason: "tool_policy_blocked" });
-
-  const query = await authorize({
-    name: "query",
-    request: "目标笔记",
-    scope: {
-      mode: "query",
-      candidatePaths: ["raw/a.md", "raw/b.md"]
-    },
-    arguments: { candidateActions: [], sourcePaths: ["raw/b.md"] }
-  });
-  assert.equal(query.blocked, undefined);
-  assert.deepEqual(
-    query.security.consume(query.toolCallId, {
-      candidateActions: [],
-      sourcePaths: ["raw/b.md"]
-    }).sourcePaths,
-    ["raw/b.md"]
-  );
-  for (const [name, sourcePaths] of [
-    ["query-missing-source", undefined],
-    ["query-outside-candidate", ["raw/c.md"]],
-    ["query-multiple-sources", ["raw/a.md", "raw/b.md"]]
-  ] as const) {
-    assert.deepEqual((await authorize({
-      name,
-      request: "目标笔记",
-      scope: {
-        mode: "query",
-        candidatePaths: ["raw/a.md", "raw/b.md"]
-      },
-      arguments: {
-        candidateActions: [],
-        ...(sourcePaths ? { sourcePaths } : {})
-      }
-    })).blocked, { block: true, reason: "tool_policy_blocked" }, name);
-  }
-
-  const actionWithoutAssessment = await authorize({
-    name: "write-without-assessment",
-    request: "",
-    scope: { mode: "global" },
-    arguments: {
-      candidateActions: [{
-        targetPath: "wiki/missing-assessment.md",
-        content: "candidate",
-        expectedTarget: { kind: "missing" }
-      }]
-    }
-  });
-  assert.equal(actionWithoutAssessment.blocked, undefined);
-  assert.equal(await actionWithoutAssessment.security.handleToolCall({ toolName: "knowledge_maintain", toolCallId: "corrected-new-call", input: {} } as never, undefined), undefined);
-  assert.deepEqual(actionWithoutAssessment.security.consume("corrected-new-call", {}).candidateActions, []);
-
-  for (const [index, status] of [
-    "valid",
-    "needs_supplement",
-    "outdated",
-    "conflict"
-  ].entries()) {
-    const argumentsValue = {
-      candidateActions: [{
-        targetPath: `wiki/assessment-${status}.md`,
-        content: `candidate ${status}`,
-        expectedTarget: { kind: "missing" }
-      }],
-      assessments: [{
-        claim: `claim ${status}`,
-        status,
-        evidence: ["raw/a.md"],
-        asOf: "2026-08-30",
-        verification: "unverified"
-      }]
-    };
-    const authorized = await authorize({
-      name: `assessment-${index}`,
-      request: "",
-      scope: { mode: "global" },
-      arguments: argumentsValue
-    });
-    assert.equal(authorized.blocked, undefined);
-    assert.equal(
-      authorized.security.consume(authorized.toolCallId, argumentsValue)
-        .assessments[0]?.status,
-      status
-    );
   }
 }
 

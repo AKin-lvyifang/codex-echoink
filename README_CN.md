@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://echoink.cn">
-    <img width="1024" alt="EchoInk 2.9.7：手机小echo与资料整理" src="assets/releases/echoink-agent-2.9.7-release.png">
+    <img width="1024" alt="EchoInk 2.10.0 工作台新增 Life 模式" src="assets/releases/echoink-agent-2.10.0-release.png">
   </a>
 </p>
 
@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://obsidian.md/plugins?id=codex-echoink"><img src="https://img.shields.io/badge/dynamic/json?logo=obsidian&color=7C3AED&label=downloads&query=%24%5B%22codex-echoink%22%5D.downloads&url=https%3A%2F%2Fraw.githubusercontent.com%2Fobsidianmd%2Fobsidian-releases%2Fmaster%2Fcommunity-plugin-stats.json&style=flat-square" alt="Obsidian 社区插件下载量"></a>
-  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.9.8"><img src="https://img.shields.io/badge/version-2.9.8-0EA5E9?style=flat-square" alt="版本 2.9.8"></a>
+  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.0"><img src="https://img.shields.io/badge/version-2.10.0-0EA5E9?style=flat-square" alt="版本 2.10.0"></a>
   <img src="https://img.shields.io/badge/platform-Desktop%20%2B%20Mobile%20Beta-16A34A?style=flat-square" alt="桌面端与移动端 Beta">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20base%20%2B%20Commercial%20PRO-475569?style=flat-square" alt="MIT 基础版 + 商业许可 PRO，范围见 LICENSE"></a>
 </p>
@@ -103,6 +103,7 @@
 | 功能 | 说明 | 基础版 | PRO 版 |
 | --- | --- | --- | --- |
 | 工作台 | 电脑端分组查看提醒、待确认、今日待办和任务进度，在当前工作台页切换模块并自定义导航 | ✅ | ✅ |
+| 工作台 Life 模式 | 电脑端查看人生刻度、重要日子、待跟进、日记里的情绪和身体记录、写作时段与年度足迹 | ✅ | ✅ |
 | 工作台礼物 | 登录后在电脑、iPhone 或 iPad 领取符合条件的礼物 | ✅ | ✅ |
 | AI 点数与模型菜单 | 电脑端在对话输入区查看余额。iPhone、iPad 登录后也可在模型菜单选择小echo，在「设置 → 模型」查看余额 | ✅ | ✅ |
 | 日记 | 电脑端登录后，可为满足篇数要求的月份生成日记人格；支持自定义命名；电脑端可预览整理老日记并撤销移动 | ✅ | ✅ |
@@ -169,7 +170,7 @@
 
 ## 最近更新
 
-**2.9.8**（2026-12-09）改密码后可恢复云同步，修复知识库整理卡住和移动端待办长标题溢出。完整记录见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/AKin-lvyifang/codex-echoink/releases)。
+**2.10.0**（2026-12-13）桌面工作台新增 Life 模式，改善大库启动、长列表浏览和任务容错。完整记录见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/AKin-lvyifang/codex-echoink/releases)。
 
 ## 许可
 

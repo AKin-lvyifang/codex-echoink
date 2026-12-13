@@ -1,6 +1,6 @@
 import { remoteSkillLocked } from "../../resources/remote-skill-presentation";
 import type { CapabilityAccess } from "../../membership/types";
-import { isImeKeyEvent } from "../ime-composition";
+import { isComposingInput, isImeKeyEvent } from "../ime-composition";
 import { attachNativeTooltip } from "../native-tooltip";
 import { excalidrawIconName } from "../../generation/icons";
 import { Platform, setIcon } from "obsidian";
@@ -39,8 +39,10 @@ import {
   markAIElementsAttachments
 } from "./smooth-chat-ui";
 import {
+  closeComposerNoteMentionMenu,
   handleComposerNoteMentionKeyDown,
   reconcileComposerNoteMentionMenuAtCursor,
+  setComposerNoteMentionComposing,
   type NoteMentionCatalogEntry,
   type NoteMentionSelection
 } from "./note-mentions";
@@ -244,7 +246,27 @@ export function renderComposerShell(
     }
   });
   const toolbarEl = inputWrap.createDiv({ cls: "codex-toolbar" });
-  inputEl.addEventListener("input", callbacks.onInputChanged);
+  let inputRevision = 0;
+  inputEl.addEventListener("input", event => {
+    inputRevision++;
+    if (isComposingInput(event)) setComposerNoteMentionComposing(inputEl, true);
+    callbacks.onInputChanged();
+  });
+  inputEl.addEventListener("compositionstart", () => setComposerNoteMentionComposing(inputEl, true));
+  inputEl.addEventListener("compositionend", () => {
+    setComposerNoteMentionComposing(inputEl, false);
+    const revision = inputRevision;
+    const doc = inputEl.ownerDocument;
+    doc.defaultView?.queueMicrotask(() => {
+      if (inputRevision === revision && inputEl.isConnected && inputEl.ownerDocument === doc && doc.activeElement === inputEl) {
+        callbacks.onInputChanged();
+      }
+    });
+  });
+  inputEl.addEventListener("blur", () => {
+    setComposerNoteMentionComposing(inputEl, false);
+    closeComposerNoteMentionMenu(inputEl);
+  });
   inputEl.addEventListener("selectionchange", () => {
     reconcileComposerNoteMentionMenuAtCursor(inputEl);
   });

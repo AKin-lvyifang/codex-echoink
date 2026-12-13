@@ -46,7 +46,7 @@ export interface CodexMessageHost {
   renderInteractionDock(session: StoredSession): void;
   renderExpertDecorations?(session: StoredSession, root: HTMLElement, rows: readonly MessageListRenderedRow[]): void;
   renderComposerTransfers?(): void;
-  renderMessages(options?: { forceBottom?: boolean; fromScroll?: boolean; preserveScroll?: boolean }): void;
+  renderMessages(options?: MessageRenderScheduleOptions): void;
   scheduleRenderMessages(options?: MessageRenderScheduleOptions): void;
   scheduleMeasureVirtualRows(forceBottom?: boolean): void;
   scheduleKnowledgeBaseRunProgress(): void;
@@ -84,7 +84,7 @@ export function clearSessionMessageActiveRun(host: CodexMessageHost): void {
   clearLegacySessionMessageState(host);
 }
 
-export function renderMessages(host: CodexMessageHost, options: { forceBottom?: boolean; fromScroll?: boolean; preserveScroll?: boolean } = {}): void {
+export function renderMessages(host: CodexMessageHost, options: MessageRenderScheduleOptions = {}): void {
   const session = host.ensureSession();
   settleStaleMessages(host, session);
   const messages = session.messages;
@@ -166,8 +166,10 @@ export function renderMessages(host: CodexMessageHost, options: { forceBottom?: 
     options: renderOptions
   });
   host.messageScrollFollow.recordAutomaticScroll(previousScrollTop, host.messagesEl.scrollTop);
-  host.renderTaskPlanDock(session);
-  host.renderInteractionDock(session);
+  if (!options.viewportOnly) {
+    host.renderTaskPlanDock(session);
+    host.renderInteractionDock(session);
+  }
   updateJumpToLatestVisibility(host);
 }
 
@@ -259,7 +261,7 @@ export function attachTurnIdToRun(host: CodexMessageHost, session: StoredSession
 export function renderMessagesIfActive(host: CodexMessageHost, session: StoredSession, updatedMessage?: ChatMessage): void {
   if (session.id !== host.plugin.settings.activeSessionId) return;
   if (
-    host.messageListRenderer.tryUpdateVisibleMessages?.(session.messages)
+    host.messageListRenderer.tryUpdateVisibleMessages?.(session.messages, updatedMessage)
     || updatedMessage && host.messageListRenderer.tryUpdateMessage(updatedMessage, session.messages)
   ) {
     host.renderTaskPlanDock(session);
@@ -271,7 +273,7 @@ export function renderMessagesIfActive(host: CodexMessageHost, session: StoredSe
 
 export function handleMessagesScroll(host: CodexMessageHost): void {
   const options = host.messageScrollFollow.handleScroll(host.isMessagesAtBottom(), host.messagesEl.scrollTop);
-  if (host.messageListRenderer.needsVirtualRowsRender()) host.scheduleRenderMessages(options);
+  if (host.messageListRenderer.needsVirtualRowsRender()) host.scheduleRenderMessages({ ...options, viewportOnly: true });
   updateJumpToLatestVisibility(host);
 }
 
@@ -319,7 +321,7 @@ export function measureVisibleVirtualRows(host: CodexMessageHost, forceBottom = 
   const previousScrollTop = host.messagesEl.scrollTop;
   const changed = host.messageListRenderer.measureVisibleVirtualRows(host.messagesEl, host.virtualListEl, forceBottom, { rerender: false });
   host.messageScrollFollow.recordAutomaticScroll(previousScrollTop, host.messagesEl.scrollTop);
-  if (changed && host.messageListRenderer.needsVirtualRowsRender()) host.scheduleRenderMessages({ forceBottom, fromScroll: !forceBottom });
+  if (changed && host.messageListRenderer.needsVirtualRowsRender()) host.scheduleRenderMessages({ forceBottom, fromScroll: !forceBottom, viewportOnly: true });
   return changed;
 }
 

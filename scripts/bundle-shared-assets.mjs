@@ -5,6 +5,24 @@ import esbuild from "esbuild";
 import { deflateRawSync } from "node:zlib";
 import vm from "node:vm";
 
+export const sharedTokenRanksSource = 'export { default as usageTokenRanks } from "js-tiktoken/ranks/o200k_base";';
+
+/** The assembled bundle holds the upstream data once, outside both platform loaders. */
+export const sharedTokenRanksPlugin = {
+  name: "echoink-shared-token-ranks",
+  setup(build) {
+    build.onResolve({ filter: /^js-tiktoken\/ranks\/o200k_base$/ }, () => ({
+      path: "o200k_base",
+      namespace: "echoink-shared-token-ranks",
+      sideEffects: false
+    }));
+    build.onLoad({ filter: /.*/, namespace: "echoink-shared-token-ranks" }, () => ({
+      loader: "js",
+      contents: "export default __echoinkSharedAssets.usageTokenRanks;"
+    }));
+  }
+};
+
 function literal(node) {
   if (ts.isStringLiteral(node)) return node.text;
   if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
@@ -30,19 +48,71 @@ export async function originalFinanceBrands() {
 }
 export async function financeBrandsSource() {
   const catalog = await originalFinanceBrands();
-  const compact = catalog.map(item => {
-    if (!item.dataUri.startsWith("data:image/svg+xml;base64,")) return item;
-    const raw = Buffer.from(item.dataUri.split(",")[1], "base64").toString("utf8");
-    if (`data:image/svg+xml;base64,${Buffer.from(raw).toString("base64")}` !== item.dataUri) throw new Error(`Artwork bytes cannot be restored: ${item.id}`);
-    return { ...item, dataUri: raw, svg: true };
-  });
-  const encoded = deflateRawSync(Buffer.from(JSON.stringify(compact)), { level: 9 }).toString("base64");
-  return `import {inflateSync,strFromU8,strToU8} from "fflate";
-let catalog;
-export function financeBrands(){
- if(!catalog){const packed=Uint8Array.from(atob(${JSON.stringify(encoded)}),c=>c.charCodeAt(0));catalog=JSON.parse(strFromU8(inflateSync(packed))).map(item=>{
- if(!item.svg)return item;const bytes=strToU8(item.dataUri);let binary="";for(let start=0;start<bytes.length;start+=8192)binary+=String.fromCharCode(...bytes.subarray(start,start+8192));const {svg,...asset}=item;return {...asset,dataUri:"data:image/svg+xml;base64,"+btoa(binary)};});}
- return catalog;
+  const metadata = catalog.map(({ dataUri, ...item }) => item);
+  const blocks = [], prefixes = [], artwork = new Array(catalog.length);
+  let group = [], groupBytes = 0;
+  const addBlock = (entries, packed = deflateRawSync(Buffer.concat(entries.map(entry => entry.bytes)), { level: 9 })) => {
+    const block = blocks.length;
+    blocks.push([packed.toString("base64"), entries.length]);
+    let offset = 0;
+    for (const { index, bytes, prefix } of entries) {
+      let mime = prefixes.indexOf(prefix);
+      if (mime < 0) { mime = prefixes.length; prefixes.push(prefix); }
+      artwork[index] = [block, offset, bytes.length, mime];
+      offset += bytes.length;
+    }
+  };
+  for (const [index, { id, dataUri }] of catalog.entries()) {
+    const separator = dataUri.indexOf(",");
+    const prefix = dataUri.slice(0, separator + 1);
+    if (!prefix.endsWith(";base64,")) { artwork[index] = dataUri; continue; }
+    const encoded = dataUri.slice(separator + 1);
+    const bytes = Buffer.from(encoded, "base64");
+    if (bytes.toString("base64") !== encoded) throw new Error(`Artwork bytes cannot be restored: ${id}`);
+    const entry = { index, bytes, prefix };
+    if (prefix === "data:image/svg+xml;base64,") {
+      // SVGs share markup. Bound the amount inflated for one lookup while
+      // still sharing compression across the small icons.
+      if (group.length && (group.length >= 8 || groupBytes + bytes.length > 32_768)) {
+        addBlock(group); group = []; groupBytes = 0;
+      }
+      group.push(entry); groupBytes += bytes.length;
+      continue;
+    }
+    const packed = deflateRawSync(bytes, { level: 9 });
+    // Keep already compressed raster URLs directly usable unless repacking
+    // substantially reduces their size.
+    if (packed.length < bytes.length * 0.9) addBlock([entry], packed);
+    else artwork[index] = dataUri;
+  }
+  if (group.length) addBlock(group);
+  return `import { inflateSync as inflateFinanceArtwork } from "fflate";
+const financeBrandMetadata = ${JSON.stringify(metadata)};
+const financeArtwork = ${JSON.stringify(artwork)};
+const financeArtworkBlocks = ${JSON.stringify(blocks)};
+const financeArtworkPrefixes = ${JSON.stringify(prefixes)};
+function financeArtworkUrl(index) {
+  const entry = financeArtwork[index];
+  if (typeof entry === "string") return entry;
+  const [block, offset, length, mime] = entry;
+  const group = financeArtworkBlocks[block];
+  if (typeof group[0] === "string") {
+    const packed = atob(group[0]);
+    const input = new Uint8Array(packed.length);
+    for (let index = 0; index < input.length; index++) input[index] = packed.charCodeAt(index);
+    group[0] = inflateFinanceArtwork(input);
+  }
+  const bytes = group[0].subarray(offset, offset + length);
+  let binary = "";
+  for (let start = 0; start < bytes.length; start += 8192) binary += String.fromCharCode(...bytes.subarray(start, start + 8192));
+  const url = financeArtworkPrefixes[mime] + btoa(binary);
+  financeArtwork[index] = url;
+  if (--group[1] === 0) financeArtworkBlocks[block] = null;
+  return url;
+}
+let financeCatalog;
+export function financeBrands() {
+  return financeCatalog ??= financeBrandMetadata.map((item, index) => ({ ...item, get dataUri() { return financeArtworkUrl(index); } }));
 }`;
 }
 export function financeBrandsPlugin(shared = false) {
@@ -166,6 +236,6 @@ async function profileModulesSource(minify) {
 }
 
 export async function sharedAssetsBundle(minify) {
-  const result = await esbuild.build({ stdin: { contents: `${await financeBrandsSource()}\n${await agentAvatarAssetsSource()}\n${await profileStringsSource()}\n${await profileModulesSource(minify)}`, resolveDir: process.cwd(), sourcefile: "shared-artwork.js" }, bundle: true, write: false, format: "iife", globalName: "__echoinkSharedAssets", platform: "browser", target: "es2022", external: ["obsidian"], minify });
+  const result = await esbuild.build({ stdin: { contents: `${await financeBrandsSource()}\n${await agentAvatarAssetsSource()}\n${await profileStringsSource()}\n${await profileModulesSource(minify)}\n${sharedTokenRanksSource}`, resolveDir: process.cwd(), sourcefile: "shared-artwork.js" }, bundle: true, write: false, format: "iife", globalName: "__echoinkSharedAssets", platform: "browser", target: "es2022", external: ["obsidian"], minify });
   return result.outputFiles[0].text;
 }

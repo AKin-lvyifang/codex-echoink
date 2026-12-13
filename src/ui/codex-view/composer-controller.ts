@@ -51,12 +51,16 @@ import {
   cachedComposerNoteMentionCatalog,
   clearComposerNoteMentions,
   closeComposerNoteMentionMenu,
+  completeComposerNoteMentionSearch,
   composerNoteMentionMenuState,
   composerNoteMentionSelections,
+  invalidateComposerNoteMentionCatalog,
+  isComposerNoteMentionComposing,
   noteMentionQueryAtCursor,
   removeNoteMentionQuery,
-  searchNoteMentionCatalog,
-  setComposerNoteMentionMenu
+  setComposerNoteMentionMenu,
+  startNoteMentionSearch,
+  watchNoteMentionCatalog
 } from "./note-mentions";
 import { currentDisplayedMarkdownFile } from "./attachments";
 import {
@@ -1037,6 +1041,10 @@ export function onInputChanged(host: CodexComposerHost): void {
     clearSelectedPiConversationDraft(host.plugin, session.id);
   }
   host.renderToolbar();
+  if (isComposerNoteMentionComposing(host.inputEl)) {
+    setKnowledgeCommandMenuOpen(host.inputEl, host.knowledgeCommandMenuEl, false);
+    return;
+  }
   const noteQuery = noteMentionQueryAtCursor(
     host.inputEl.value,
     host.inputEl.selectionStart
@@ -1056,62 +1064,81 @@ export function onInputChanged(host: CodexComposerHost): void {
 }
 
 function renderNoteMentionAutocomplete(host: CodexComposerHost): void {
-  const query = noteMentionQueryAtCursor(
-    host.inputEl.value,
-    host.inputEl.selectionStart
-  );
+  const input = host.inputEl;
+  const doc = input.ownerDocument;
+  const win = doc.defaultView;
+  const draft = input.value;
+  const caret = input.selectionStart;
+  const query = noteMentionQueryAtCursor(draft, caret);
   if (!query) {
-    closeComposerNoteMentionMenu(host.inputEl);
+    closeComposerNoteMentionMenu(input);
     return;
   }
-  const menu = composerNoteMentionMenuElement(host.inputEl);
-  if (!menu) return;
-  const results = searchNoteMentionCatalog(
-    cachedComposerNoteMentionCatalog(
-      host.inputEl,
-      () => buildVaultNoteMentionCatalog(host.app)
-    ),
-    query.query
+  const menu = composerNoteMentionMenuElement(input);
+  if (!menu || !win) return;
+  const isCurrent = () => {
+    if (!input.isConnected || host.inputEl !== input || input.ownerDocument !== doc || doc.activeElement !== input) {
+      closeComposerNoteMentionMenu(input);
+      return false;
+    }
+    return input.value === draft && input.selectionStart === caret;
+  };
+  const search = startNoteMentionSearch(
+    cachedComposerNoteMentionCatalog(input, () => buildVaultNoteMentionCatalog(host.app)),
+    query.query,
+    win,
+    isCurrent,
+    results => completeComposerNoteMentionSearch(input, search, results)
   );
-  const select = (entry: typeof results[number]) => {
-    const currentQuery = noteMentionQueryAtCursor(
-      host.inputEl.value,
-      host.inputEl.selectionStart
-    );
-    if (!currentQuery) return;
-    addComposerNoteMentionSelection(host.inputEl, entry);
-    const next = removeNoteMentionQuery(host.inputEl.value, currentQuery);
-    host.inputEl.value = next.value;
-    host.inputEl.setSelectionRange(next.cursor, next.cursor);
-    closeComposerNoteMentionMenu(host.inputEl);
+  const select = (entry: typeof search.results[number]) => {
+    if (!isCurrent() || !composerNoteMentionMenuState(input).results.includes(entry)) return;
+    addComposerNoteMentionSelection(input, entry);
+    const next = removeNoteMentionQuery(input.value, query);
+    input.value = next.value;
+    input.setSelectionRange(next.cursor, next.cursor);
+    closeComposerNoteMentionMenu(input);
     host.renderAttachments();
     host.renderToolbar();
-    host.inputEl.focus();
+    input.focus();
   };
   const render = () => {
-    const state = composerNoteMentionMenuState(host.inputEl);
+    const state = composerNoteMentionMenuState(input);
     renderComposerNoteMentionMenu(
       menu,
-      host.inputEl,
+      input,
       state,
       { onSelect: select },
       host.plugin.settings.settingsLanguage
     );
   };
-  setComposerNoteMentionMenu(host.inputEl, {
-    ...(/^(?:带我精读|Read closely)\s*@/iu.test(host.inputEl.value) ? { leadingAction: {
+  setComposerNoteMentionMenu(input, {
+    ...(/^(?:带我精读|Read closely)\s*@/iu.test(input.value) ? { leadingAction: {
       label: conversationUiText(host.plugin.settings.settingsLanguage, "随便挑一篇", "Pick a note for me"),
       select: () => {
-        host.inputEl.value = conversationUiText(host.plugin.settings.settingsLanguage,
+        if (!isCurrent()) return;
+        input.value = conversationUiText(host.plugin.settings.settingsLanguage,
           "从我的笔记里随便挑一篇，带我精读：先讲它说了什么，再问我三个问题。",
           "Pick any of my notes and read it closely with me: explain what it says, then ask me three questions.");
-        closeComposerNoteMentionMenu(host.inputEl); host.onInputChanged(); host.inputEl.focus();
+        closeComposerNoteMentionMenu(input); host.onInputChanged(); input.focus();
       }
     } } : {}),
-    results,
+    results: search.results,
+    cancelSearch: search.cancel,
+    watchCatalog: readCatalog => {
+      const close = () => closeComposerNoteMentionMenu(input);
+      const releaseCatalog = watchNoteMentionCatalog(host.app, readCatalog, catalog => {
+        invalidateComposerNoteMentionCatalog(input, win, catalog, () => {
+          if (input.isConnected && host.inputEl === input && input.ownerDocument === doc && doc.activeElement === input) {
+            renderNoteMentionAutocomplete(host);
+          } else close();
+        });
+      });
+      win.addEventListener("blur", close);
+      return () => { releaseCatalog(); win.removeEventListener("blur", close); };
+    },
     onSelect: select,
     onRender: render,
-    onClose: () => hideComposerNoteMentionMenu(host.inputEl, menu)
+    onClose: () => hideComposerNoteMentionMenu(input, menu)
   });
   render();
 }

@@ -1,5 +1,5 @@
 import { NEXT, errorText, failureText } from "../core/error-copy";
-import { ownedEl, ownedDiv, ownedSpan } from "../ui/owned-dom";
+import { ownedEl, ownedDiv, ownedSpan, workspaceDocuments } from "../ui/owned-dom";
 import { openSelectionAnnotationSource } from "./navigation";
 import { attachSourceAnchor, resolveSourceSpan, renderedSpanForSource, mapSelectionSource, mapSourceChangeOnce } from "./anchors";
 import { MarkdownView, Notice, Platform } from "obsidian";
@@ -37,35 +37,52 @@ export class SelectionAskController {
   private menuEditor: EditorView | null = null;
   private paintTimer = 0;
   private contributor: SelectionToolbarContributor | null = null;
-  private lastStatus = "";
+  private lastStatus = "[]";
   private redrawEffect: StateEffectType<number> | null = null;
   private readonly sourceVersions = new Map<string, string>();
   private readonly initialReadingRanges = new Map<string, { range: Range; root: HTMLElement; rendered: string }>();
   constructor(private readonly plugin: CodexForObsidianPlugin) {}
   register(): void {
     if (Platform.isMobile) return;
-    this.redrawEffect = StateEffect.define<number>();
+    const redrawEffect = this.redrawEffect = StateEffect.define<number>();
     const createEditorPlugin = (controller: SelectionAskController) => ViewPlugin.fromClass(class {
       decorations: DecorationSet = Decoration.none;
-      constructor(readonly view: EditorView) { controller.editors.add(view); this.build(); }
+      private path: string | undefined;
+      private enabled = controller.enabled();
+      constructor(readonly view: EditorView) {
+        controller.editors.add(view);
+        this.path = view.state.field(Obsidian.editorInfoField, false)?.file?.path;
+        this.build(() => view.state.doc.toString());
+      }
       update(update: ViewUpdate) {
         const path = this.view.state.field(Obsidian.editorInfoField, false)?.file?.path;
-        if (update.docChanged && path) {
+        const enabled = controller.enabled(), settingsChanged = enabled !== this.enabled;
+        this.enabled = enabled;
+        const sameFile = path === this.path;
+        this.path = path;
+        const redraw = update.transactions.some(tr => tr.effects.some(effect => effect.is(redrawEffect)));
+        if (!update.docChanged && sameFile && !redraw && !settingsChanged) return;
+        if (settingsChanged) controller.schedulePaint();
+        let next: string | undefined;
+        const markdown = () => next ??= update.state.doc.toString();
+        if (update.docChanged && sameFile && path) {
+          let previous: string | undefined;
           for (const annotation of controller.records(true)) {
             if (annotation.vaultRelativePath !== path || annotation.anchor.invalid) continue;
-            const previous = update.startState.doc.toString(), next = update.state.doc.toString();
+            previous ??= update.startState.doc.toString();
             attachSourceAnchor(previous, annotation.anchor, annotation.selectedText);
-            mapSourceChangeOnce(controller.sourceVersions, annotation.id, annotation.anchor, update.changes, previous, next);
+            mapSourceChangeOnce(controller.sourceVersions, annotation.id, annotation.anchor, update.changes, previous, markdown());
           }
-          controller.schedulePaint();
+          if (previous !== undefined) controller.schedulePaint();
         }
-        this.build();
+        this.build(markdown);
       }
-      build() {
-        const path = this.view.state.field(Obsidian.editorInfoField, false)?.file?.path;
-        if (!controller.enabled()) { this.decorations = Decoration.none; return; }
-        const markdown = this.view.state.doc.toString();
-        const marks = controller.records().filter((annotation) => annotation.vaultRelativePath === path && !annotation.anchor.invalid)
+      build(readMarkdown: () => string) {
+        if (!this.path || !this.enabled) { this.decorations = Decoration.none; return; }
+        const annotations = controller.records().filter(annotation => annotation.vaultRelativePath === this.path && !annotation.anchor.invalid);
+        if (!annotations.length) { this.decorations = Decoration.none; return; }
+        const markdown = readMarkdown();
+        const marks = annotations
           .flatMap((annotation) => {
             attachSourceAnchor(markdown, annotation.anchor, annotation.selectedText);
             controller.synchronizeSourceVersion(annotation, markdown);
@@ -111,21 +128,44 @@ export class SelectionAskController {
     this.sourceVersions.set(annotation.id, markdown);
   }
   private syncDocuments(): void {
-    const current = new Set<Document>([this.plugin.app.workspace.containerEl.ownerDocument]);
-    this.plugin.app.workspace.iterateAllLeaves((leaf) => current.add(leaf.view.containerEl.ownerDocument));
+    const current = workspaceDocuments(this.plugin.app.workspace);
     for (const [doc, cleanup] of this.documents) if (!current.has(doc)) { cleanup(); this.documents.delete(doc); this.overlays.get(doc)?.remove(); this.overlays.delete(doc); }
     for (const doc of current) if (!this.documents.has(doc)) {
       let selecting = false, timer: number | undefined;
       const win = doc.defaultView!;
-      const inspect = () => { if (timer !== undefined) win.clearTimeout(timer); timer = win.setTimeout(() => { if (!selecting) this.inspectSelection(doc); }, 80); };
+      const cancelInspection = () => {
+        if (timer !== undefined) win.clearTimeout(timer);
+        timer = undefined;
+      };
+      const inspect = () => {
+        cancelInspection();
+        if (selecting || !this.toolbarEnabled()) return;
+        // Moving a caret or clicking a different plugin has no selection to
+        // inspect. An existing menu still needs its delayed close check.
+        if (!this.menu) {
+          const selection = doc.getSelection();
+          if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return;
+        }
+        timer = win.setTimeout(() => {
+          timer = undefined;
+          if (!selecting) this.inspectSelection(doc);
+        }, 80);
+      };
       const down = (event: MouseEvent) => { if ((event.target as Element)?.closest?.(".echoink-selection-menu")) return; selecting = true; this.closeMenu(); };
       const up = () => { selecting = false; inspect(); };
-      const key = (event: KeyboardEvent) => { if (event.key === "Escape") this.closeMenu(); else if (event.shiftKey || ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) inspect(); };
-      const scroll = () => { this.repositionMenu(doc); this.schedulePaint(); };
-      const blur = () => { if (timer !== undefined) win.clearTimeout(timer); this.closeMenu(); };
+      const key = (event: KeyboardEvent) => {
+        if (event.key === "Escape") { cancelInspection(); this.closeMenu(); }
+        else if (event.shiftKey || ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) inspect();
+      };
+      const scroll = () => {
+        this.repositionMenu(doc);
+        // refresh() and the Markdown postprocessor schedule the first paint.
+        if (this.lastStatus !== "[]") this.schedulePaint();
+      };
+      const blur = () => { selecting = false; cancelInspection(); this.closeMenu(); };
       doc.addEventListener("mousedown", down); doc.addEventListener("mouseup", up); doc.addEventListener("selectionchange", inspect); doc.addEventListener("keyup", key);
       doc.addEventListener("scroll", scroll, true); win.addEventListener("resize", scroll); win.addEventListener("blur", blur);
-      this.documents.set(doc, () => { if (timer !== undefined) win.clearTimeout(timer); doc.removeEventListener("mousedown", down); doc.removeEventListener("mouseup", up); doc.removeEventListener("selectionchange", inspect); doc.removeEventListener("keyup", key); doc.removeEventListener("scroll", scroll, true); win.removeEventListener("resize", scroll); win.removeEventListener("blur", blur); });
+      this.documents.set(doc, () => { cancelInspection(); doc.removeEventListener("mousedown", down); doc.removeEventListener("mouseup", up); doc.removeEventListener("selectionchange", inspect); doc.removeEventListener("keyup", key); doc.removeEventListener("scroll", scroll, true); win.removeEventListener("resize", scroll); win.removeEventListener("blur", blur); });
     }
   }
   private inspectSelection(doc: Document): void {
@@ -138,8 +178,8 @@ export class SelectionAskController {
       const selected = view.state.selection;
       const file = view.state.field(Obsidian.editorInfoField, false)?.file;
       if (!file || selected.ranges.length !== 1 || selected.main.empty) continue;
-      const { from, to } = selected.main, text = view.state.doc.toString();
-      capture = { vaultRelativePath: file.path, fileName: file.name, selectedText: text.slice(from, to), anchor: { mode: "editor", from, to, before: text.slice(Math.max(0, from - 48), from), after: text.slice(to, to + 48) } }; editor = view; break;
+      const { from, to } = selected.main, text = view.state.doc;
+      capture = { vaultRelativePath: file.path, fileName: file.name, selectedText: text.sliceString(from, to), anchor: { mode: "editor", from, to, before: text.sliceString(Math.max(0, from - 48), from), after: text.sliceString(to, to + 48) } }; editor = view; break;
     }
     if (!capture) for (const leaf of this.plugin.app.workspace.getLeavesOfType("markdown")) {
       if (!(leaf.view instanceof MarkdownView) || !leaf.view.file || leaf.view.containerEl.ownerDocument !== doc || leaf.view.getMode() !== "preview") continue;
@@ -198,21 +238,29 @@ export class SelectionAskController {
   }
   private schedulePaint(): void {
     if (this.paintTimer) return;
+    if (!this.enabled()) {
+      for (const overlay of this.overlays.values()) if (overlay.firstChild) overlay.replaceChildren();
+      return;
+    }
+    if (this.lastStatus === "[]" && !this.records().length) return;
     const win = this.plugin.app.workspace.containerEl.ownerDocument.defaultView!;
     this.paintTimer = win.setTimeout(() => { this.paintTimer = 0; this.paintReadingMarks(); }, 30);
   }
   private paintReadingMarks(): void {
     for (const overlay of this.overlays.values()) overlay.replaceChildren();
     if (!this.enabled()) return;
-    for (const leaf of this.plugin.app.workspace.getLeavesOfType("markdown")) {
+    const records = this.records();
+    for (const leaf of records.length ? this.plugin.app.workspace.getLeavesOfType("markdown") : []) {
       if (!(leaf.view instanceof MarkdownView) || !leaf.view.file || leaf.view.getMode() !== "preview") continue;
+      const filePath = leaf.view.file.path;
+      const annotations = records.filter(annotation => annotation.vaultRelativePath === filePath);
+      if (!annotations.length) continue;
       const root = leaf.view.containerEl.querySelector<HTMLElement>(".markdown-preview-section"), doc = leaf.view.containerEl.ownerDocument;
       if (!root || !root.isConnected || !root.getBoundingClientRect().height) continue;
       let overlay = this.overlays.get(doc);
       if (!overlay) { overlay = ownedDiv(doc); overlay.className = "echoink-selection-overlay"; doc.body.append(overlay); this.overlays.set(doc, overlay); }
-      const filePath = leaf.view.file.path;
       const markdown = leaf.view.editor?.getValue();
-      for (const annotation of this.records().filter((value) => value.vaultRelativePath === filePath)) {
+      for (const annotation of annotations) {
         if (markdown !== undefined) this.synchronizeSourceVersion(annotation, markdown);
         if (annotation.anchor.invalid) continue;
         const projected = markdown === undefined ? null : renderedSpanForSource(markdown, annotation.anchor, this.sourceVersions.get(annotation.id) === markdown);
@@ -232,7 +280,7 @@ export class SelectionAskController {
         tag.style.left = `${Math.max(rootBounds.left, Math.min(last.right, rootBounds.right - 18, doc.defaultView!.innerWidth - 24))}px`; tag.style.top = `${last.top}px`; overlay.append(tag);
       }
     }
-    const status = JSON.stringify(this.records().map((annotation) => [annotation.id, annotation.anchor.invalid, annotation.anchor.unresolved]));
+    const status = JSON.stringify(records.map((annotation) => [annotation.id, annotation.anchor.invalid, annotation.anchor.unresolved]));
     if (status !== this.lastStatus) { this.lastStatus = status; this.plugin.getCodexView()?.refreshSelectionAnnotationSummary(); }
   }
   async openSource(annotation: SelectionAnnotation): Promise<void> {

@@ -109,5 +109,64 @@ export async function runCompanyReportCollapseTests(document: Document): Promise
   assert.equal(virtualListEl.querySelector(".echoink-report-source")!.getAttribute("aria-expanded"), "true", "Pi active-leaf changes must not change the persistent source identity");
   renderer.dispose(); messagesEl.remove();
   ok("desktop real renderer hides the user bubble and preserves source expansion after a virtual redraw");
+
+  const router = new CodexMessageListRenderer();
+  document.body.appendChild(messagesEl);
+  const layout = router as unknown as { buildVirtualRows(messages: ChatMessage[]): unknown };
+  const build = layout.buildVirtualRows.bind(router);
+  let builds = 0;
+  layout.buildVirtualRows = messages => { builds++; return build(messages); };
+  const userMessage = (id: string, text: string): ChatMessage => ({ id, role: "user", text, createdAt: 2 });
+  const assistantMessage = (id: string, text: string, status = "completed"): ChatMessage => ({
+    id, role: "assistant", itemType: "assistant", text, status, runId: id, createdAt: 3
+  });
+  const currentReport = userMessage("live-worker-report", failed);
+  const approvalPrompt = { ...userMessage("approval-request", "Automatic decision"), companyApproval: true };
+  const approvalDecision = { ...assistantMessage("approval-decision", "Automatic approval recorded."), companyApproval: true };
+  const routedInput = { ...userMessage("routed-input", "Programmatic route."), companyProgrammatic: true };
+  const liveAnswer = assistantMessage("current-answer", "", "running");
+  const history = [userMessage(incoming.id, delivered), assistantMessage("historical-answer", "Earlier answer.")];
+  const snapshot = (text: string) => structuredClone([...history, currentReport, approvalPrompt, approvalDecision, routedInput, { ...liveAnswer, text }]);
+  const paint = (messages: ChatMessage[]) => router.render({ ...input, messages } as unknown as Parameters<CodexMessageListRenderer["render"]>[0]);
+  const row = (id: string) => virtualListEl.querySelector<HTMLElement>(`[data-turn-key="run:${id}"]`);
+  const reportButton = (host: Element | null) => host?.querySelector<HTMLButtonElement>(".echoink-report-source");
+  const finalText = () => row(liveAnswer.id)?.querySelector<HTMLElement>(".codex-assistant-turn-final .codex-message-content")?.dataset.renderedText;
+  try {
+    paint(snapshot(""));
+    assert.ok(reportButton(row("historical-answer")));
+    assert.equal(reportButton(row(approvalDecision.id)), null, "an automatic decision never takes the incoming report");
+    assert.equal(virtualListEl.querySelector(`[data-message-id="${routedInput.id}"]`), null, "the automatic route stays hidden");
+    assert.equal(virtualListEl.querySelector(`[data-message-id="${approvalPrompt.id}"]`), null, "the internal approval prompt stays hidden");
+    const standalone = virtualListEl.querySelector(".echoink-report-standalone");
+    assert.ok(standalone, "before the first word the current report remains standalone");
+    reportButton(standalone)!.click();
+
+    const first = snapshot("First word.");
+    assert.equal(router.tryUpdateVisibleMessages(first), false, "the first word can move a report to a reply");
+    assert.equal(router.tryUpdateMessage(first.at(-1)!, first), false, "the fallback requests a full row redraw for changed report cards");
+    paint(first);
+    assert.equal(finalText(), "First word.");
+    const liveCard = reportButton(row(liveAnswer.id));
+    assert.ok(liveCard?.classList.contains("is-failed"));
+    assert.equal(liveCard.getAttribute("aria-expanded"), "true", "report expansion follows the source into the first visible reply");
+    assert.equal(virtualListEl.querySelector(".echoink-report-standalone"), null);
+    const historicalCard = reportButton(row("historical-answer"));
+    const beforeAppend = builds;
+    const appended = snapshot("First word. More detail.");
+    assert.equal(router.tryUpdateVisibleMessages(appended), true);
+    assert.equal(builds, beforeAppend, "a router can append text without recalculating unchanged assignments");
+    assert.equal(reportButton(row(liveAnswer.id)), liveCard);
+    assert.equal(reportButton(row("historical-answer")), historicalCard);
+    assert.equal(finalText(), "First word. More detail.");
+
+    const revised = snapshot("First word. More detail. Updated.");
+    revised[history.length].text = failed.replace("路径不存在", "已确认新路径");
+    assert.equal(router.tryUpdateVisibleMessages(revised), false, "editing a hidden report still invalidates the rendered source card");
+    assert.equal(router.tryUpdateMessage(revised.at(-1)!, revised), false);
+    paint(revised);
+    assert.match(row(liveAnswer.id)?.querySelector(".echoink-report-details")?.textContent ?? "", /已确认新路径/u);
+    assert.equal(reportButton(row(liveAnswer.id))?.getAttribute("aria-expanded"), "true");
+  } finally { router.dispose(); messagesEl.remove(); }
+  ok("router streaming reuses the ordinary reply, preserves historical and automatic routing, and refreshes changed report cards");
   console.log(`PASS company report collapse: ${passed} cases`);
 }

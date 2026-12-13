@@ -17,6 +17,7 @@ import { FileProductRunStore } from "../harness/pi-native/file-product-run-store
 import { PiNativeConversationRuntime } from "../harness/pi-native/pi-native-conversation-runtime";
 import { createControlledPiToolRegistration, createControlledVaultResourceLoader } from "../harness/pi-native/controlled-resources";
 import { createInlineProposalDispatchGuard, createPiKnowledgeInlineExtension } from "../plugin/pi-production-runtime-composition";
+import { estimateTokenValueAsync } from "../harness/usage/token-estimator";
 import { PersonalMemoryRecallHarness } from "../harness/memory/personal-memory-recall-harness";
 import { withPersonalMemoryFixture } from "./personal-memory-fixture";
 import { freezeInlineModelRequest, inlineProposalContextContent, INLINE_PROPOSAL_SYSTEM_PROMPT, parseInlineModelOutput, type InlineModelRequest } from "../inline-agent/protocol";
@@ -39,13 +40,15 @@ const request: InlineModelRequest = { requestId: "inline-request", context: "全
     { id: "paragraph-end", kind: "replace", text: "末段保留负责人。", label: "下一步", boundaryGroup: "body-0" }, { id: "end", kind: "insert", text: "", label: "文末" }],
   previousDraft: "上一稿内容", questionAnswers: ["保留专业用语"] };
 
-function assertProtocol(): void {
+async function assertProtocol(): Promise<void> {
   assert.deepEqual(parseInlineModelOutput(JSON.stringify(proposal), request), proposal);
   assert.deepEqual(parseInlineModelOutput('{"kind":"proposal","candidateId":"end","original":"","text":"新增"}', request),
     { kind: "proposal", candidateId: "end", original: "", text: "新增" });
   const clarification = { kind: "clarification", question: "修改哪一处？", options: [{ id: "a", label: "当前段落" }, { id: "b", label: "全文" }] };
   assert.deepEqual(parseInlineModelOutput(JSON.stringify(clarification), request), clarification);
-  for (const raw of ["not json", "```json\n" + JSON.stringify(proposal) + "\n```", JSON.stringify({ ...proposal, candidateId: "missing" }),
+  assert.deepEqual(parseInlineModelOutput("```json\n" + JSON.stringify(proposal) + "\n```", request), proposal);
+  assert.deepEqual(parseInlineModelOutput("需要确认\n" + JSON.stringify(clarification), request), clarification);
+  for (const raw of ["not json", JSON.stringify({ ...proposal, candidateId: "missing" }),
     JSON.stringify({ ...proposal, original: "不存在的原文" }), JSON.stringify({ ...proposal, candidateId: "end", original: "原文片段" }),
     JSON.stringify({ ...proposal, offset: 123 }), JSON.stringify({ ...proposal, original: "" }), JSON.stringify({ ...clarification, options: [{ id: "a", label: "甲" }, { id: "a", label: "乙" }] }),
     JSON.stringify({ ...clarification, options: [] }), JSON.stringify(proposal) + " trailing"]) {
@@ -63,15 +66,21 @@ function assertProtocol(): void {
   assert.throws(() => guard({ ...context, messages: [] }, { runId: "guard" }), /快照不完整/u);
   assert.throws(() => guard({ ...context, systemPrompt: "ordinary-chat" }, { runId: "guard" }), /未正确初始化/u);
   const tooLarge = createInlineProposalDispatchGuard({ currentRequest: () => request, effectiveInputBudget: 1_000 });
-  assert.throws(() => tooLarge(context, { runId: "budget" }), /全文与记忆/u);
-  assert.throws(() => createInlineProposalDispatchGuard({ currentRequest: () => request, effectiveInputBudget: 30_000 })({ ...context,
-    messages: [...context.messages, { role: "user", content: annotations[0].selectedText.repeat(40_000), timestamp: 2 }] }, { runId: "annotation-budget" }), /处理上限/u);
-  guard(context, { runId: "guard" });
-  assert.throws(() => guard(context, { runId: "guard" }), /不能自动/u);
+  const tokens = await estimateTokenValueAsync(context);
+  assert.throws(() => tooLarge(context, { runId: "budget" })?.(tokens), /全文与记忆/u);
+  const withAnnotation: Context = { ...context,
+    messages: [...context.messages, { role: "user", content: annotations[0].selectedText.repeat(40_000), timestamp: 2 }] };
+  const estimateWithAnnotation = await estimateTokenValueAsync(withAnnotation);
+  assert.throws(() => createInlineProposalDispatchGuard({ currentRequest: () => request, effectiveInputBudget: 30_000 })
+    (withAnnotation, { runId: "annotation-budget" })?.(estimateWithAnnotation), /处理上限/u);
+  const first = guard(context, { runId: "guard" });
+  const duplicate = guard(context, { runId: "guard" });
+  first?.(tokens);
+  assert.throws(() => duplicate?.(tokens), /不能自动/u);
   console.log("PASS inline protocol: strict complete JSON, bounded candidate/original, insert, clarification, immutable request");
 }
 
-type Scenario = "normal" | "no_memory" | "clarification" | "range" | "invalid_range" | "range_length" | "invalid" | "length" | "unknown_tool" | "oversize";
+type Scenario = "normal" | "wrapped" | "no_memory" | "clarification" | "range" | "invalid_range" | "range_length" | "invalid" | "length" | "unknown_tool" | "oversize";
 
 async function runScenario(scenario: Scenario): Promise<void> {
   await withPersonalMemoryFixture(async memory => {
@@ -109,11 +118,12 @@ async function runScenario(scenario: Scenario): Promise<void> {
         const guard = createInlineProposalDispatchGuard({ currentRequest: () => input.currentInlineProposalRequest?.() ?? null, effectiveInputBudget: budget });
         const provider = fauxProvider({ provider: "inline-offline", api: "openai-completions",
           models: [{ id: "inline-model", reasoning: false, contextWindow: 64_000, maxTokens: 2_000 }] });
-        const respond = (context: Context) => {
-          guard(context, input.currentExecutionContext());
+        const respond = async (context: Context) => {
+          guard(context, input.currentExecutionContext())?.(await estimateTokenValueAsync(context));
           providerCalls++;
           contexts.push(structuredClone(context));
           if (scenario === "unknown_tool") return fauxAssistantMessage(fauxToolCall("user_question", { question: "不应执行" }, { id: "forbidden-call" }), { stopReason: "toolUse" });
+          if (scenario === "wrapped") return fauxAssistantMessage("结果如下。\n~~~JSON\n" + JSON.stringify(proposal) + "\n~~~");
           return fauxAssistantMessage(scenario === "invalid" ? JSON.stringify({ ...proposal, original: "不存在" })
             : scenario === "invalid_range" ? JSON.stringify({ ...rangeProposal, endCandidateId: "end" })
             : scenario === "range" || scenario === "range_length" ? JSON.stringify(rangeProposal)
@@ -174,10 +184,11 @@ async function runScenario(scenario: Scenario): Promise<void> {
         const subscription = runtime.subscribeProductRun(handle.productRunId, event => { allEvents.push(structuredClone(event)); });
         const result = await handle.result;
         subscription.unsubscribe();
-        const successful = ["normal", "no_memory", "clarification", "range"].includes(scenario);
+        const successful = ["normal", "wrapped", "no_memory", "clarification", "range"].includes(scenario);
         assert.equal(result.terminalState, successful ? "completed" : "failed", `${scenario}: ${result.error}`);
         assert.equal(result.inlineProposalResult?.kind, scenario === "clarification" ? "clarification" : successful ? "proposal" : undefined);
         if (scenario === "range") assert.deepEqual(result.inlineProposalResult, rangeProposal);
+        if (scenario === "wrapped") assert.deepEqual(result.inlineProposalResult, proposal);
         assert.equal(providerCalls, 1, "invalid/truncated/tool-call output must not cause another Provider call");
         assert.deepEqual(contexts[0].tools ?? [], []);
         const sent = JSON.stringify(contexts[0]);
@@ -330,8 +341,8 @@ async function assertOrchestratorRunLifecycle(): Promise<void> {
   }
 }
 
-assertProtocol();
-for (const scenario of ["normal", "no_memory", "clarification", "range", "invalid_range", "range_length", "invalid", "length", "unknown_tool", "oversize"] as const) await runScenario(scenario);
+await assertProtocol();
+for (const scenario of ["normal", "wrapped", "no_memory", "clarification", "range", "invalid_range", "range_length", "invalid", "length", "unknown_tool", "oversize"] as const) await runScenario(scenario);
 await assertOrchestratorRunLifecycle();
 
 await runInlineProGateTests();

@@ -208,7 +208,7 @@ function assertDraftRestore(owner: Document, settings: CodexForObsidianSettings)
   const view = Object.create(CodexView.prototype) as any;
   Object.assign(view, {
     plugin: { settings, getConversationRunService: () => ({ scheduleSave() {} }) },
-    inputEl: input, taskUiMounted: true, composerSessionDrafts: new Map(), taskInterruptions: new Map(),
+    inputEl: input, taskUiMounted: true, composerSessionDrafts: new Map(),
     taskNav: { draftKey: "agent:fixture", page: { kind: "list", agentId: "fixture" },
       draft: () => ({ text: "保留草稿正文", attachments: [], selectedProviderSettingsId: settings.activeApiProviderId, selectedModel: "retired" }),
       save: (draft: unknown) => { saved = draft; } },

@@ -897,7 +897,7 @@ async function fixture(root: string, name: string, emptyRaw = false) {
     resolveOpenAICodexAccessToken: async () => "", buildRuntimeEchoInkResourceCatalog: async () => [], readPersistedEchoInkResourceSnapshot: async () => settings.resources,
     listEchoInkMcpTools: async () => [], callEchoInkMcpTool: async () => { throw new Error("unused MCP"); }, callEchoInkMcpToolFromResourceSnapshot: async () => { throw new Error("unused MCP"); },
     getTodoStore: () => ({}), createSkillReviewLlmPort: () => null, requireAvailableEchoInkSkill: async () => { throw new Error("unexpected Skill"); },
-    getSkillRuntimeCoordinator: () => ({ inspectBuiltinSkills: async () => {}, advanceLifecycle: async () => {}, selectForTask: async () => null, reviewCompletedTask: async () => {}, recordUse: async () => {} }) } as never;
+    getSkillRuntimeCoordinator: () => ({ maintainRecordedSkills: async () => {}, maySelectForTask: async () => true, selectForTask: async () => null, reviewCompletedTask: async () => {}, recordUse: async () => {} }) } as never;
   const localData = { vaultRootPath: vault, pluginDataRootPath: pluginRoot, piNativeStorageRootPath: storage,
     deviceScope: { stateRootPath: device, vaultIdDigest: vaultId, deviceIdDigest: "fixture-device" },
     storeScope: { pluginDataRootPath: pluginRoot, vaultRootPath: vault, deviceControlRootPath: device, vaultIdDigest: vaultId, deviceIdDigest: "fixture-device" },

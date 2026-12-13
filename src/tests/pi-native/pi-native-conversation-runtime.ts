@@ -2795,11 +2795,23 @@ Promise<void> {
     }
 
     await fixture.runtime.activateConversation("background-a");
+    const session = fixture.latestSession();
+    const originalFlush = session.settingsManager.flush;
+    let startFlush!: () => void, finishFlush!: () => void;
+    const flushing = new Promise<void>(resolve => { startFlush = resolve; });
+    const afterFlush = new Promise<void>(resolve => { finishFlush = resolve; });
+    session.settingsManager.flush = async () => { startFlush(); await afterFlush; };
+    const release = fixture.runtime.releaseConversationIfIdle("background-a");
+    await flushing;
+    session.settingsManager.flush = originalFlush;
     const run = await fixture.submit({
       conversationId: "background-a",
       text: "continue after switching",
       submittedAt: 10
     });
+    finishFlush();
+    assert.equal(await release, false, "an idle release that raced a new turn must yield to it");
+    assert.equal(session.disposed, false);
     const runningSession = fixture.latestSession();
     runningSession.emitAssistantText("partial before switch");
     await new Promise<void>((resolve) => setImmediate(resolve));

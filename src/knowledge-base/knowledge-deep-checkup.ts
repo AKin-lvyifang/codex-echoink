@@ -1,3 +1,4 @@
+import { parseModelJson } from "../core/model-json";
 import { matchKnowledgeQuote } from "./maintenance-knowledge-quality";
 import { sha256Hex } from "../utils/sha256";
 
@@ -90,7 +91,7 @@ export function parseDeepCheckupFindings(
   documents: DeepCheckupDocument[],
   scope?: "domains",
 ): DeepCheckupParseResult {
-  let value: unknown = JSON.parse(text.trim().replace(/^```(?:json)?\s*/u, "").replace(/\s*```$/u, ""));
+  let value = parseModelJson(text);
   if (scope === "domains") {
     const decision = value as { near?: unknown } | null;
     if (!decision || typeof decision.near !== "boolean") throw new Error("领域核对缺少明确判断，请继续重试本批。");

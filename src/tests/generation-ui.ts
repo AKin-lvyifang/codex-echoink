@@ -10,7 +10,7 @@ import type { TurnOptions } from "../ui/turn-options";
 import { renderComposerResourcePanel } from "../ui/codex-view/composer";
 import { renderKnowledgeCommandMatches } from "../ui/codex-view/menus";
 import { handleKnowledgeCommandMenuKeyDown } from "../ui/knowledge-command-menu";
-import { Platform } from "obsidian";
+import { Platform, TFile } from "obsidian";
 import { ConversationContentLocationError } from "../knowledge-base/conversation-content";
 
 export async function runGenerationUiTests(): Promise<void> {
@@ -101,14 +101,20 @@ export async function runGenerationModalTests(): Promise<void> {
   const routes: unknown[] = [];
   let settingsOpens = 0, failTemplateSave = false;
   const settings = { settingsLanguage: "zh", generationTemplates: defaultGenerationTemplates() };
-  const files = ["Raw/甲.md", "外部/世界模型.md", "Outputs/报告/不应添加.md"].map(path => ({ path, name: path.split("/").at(-1)! }));
-  const app = { vault: { getMarkdownFiles: () => files }, metadataCache: { getFileCache: () => ({ frontmatter: {} }) },
+  const files = ["Raw/甲.md", "外部/世界模型.md", "Outputs/报告/不应添加.md"].map(path => Object.assign(new TFile(), { path, name: path.split("/").at(-1)! }));
+  const searchEvents = new Map<string, (...args: unknown[]) => void>();
+  const events = {
+    on(name: string, callback: (...args: unknown[]) => void) { searchEvents.set(name, callback); return name; },
+    offref(name: string) { searchEvents.delete(name); }
+  };
+  let vaultEnumerations = 0;
+  const app = { vault: { getMarkdownFiles: () => { vaultEnumerations++; return files; }, ...events }, metadataCache: { getFileCache: () => ({ frontmatter: {} }), ...events },
     setting: { open() { settingsOpens++; }, openTabById() {} }, keymap: { pushScope() {}, popScope() {} } };
   const plugin = { app, settings, manifest: { id: "echoink" }, prepareDesktopSettingsRoute(route: unknown) { routes.push(route); }, applyAppearanceTheme() {},
     openEchoInkOutputLocationSettings(kind: "answer" | "generation") { routes.push({ tab: "modules", section: "knowledgeBase", focus: `knowledge:collections:${kind}` }); settingsOpens++; },
     async saveSettings() { if (failTemplateSave) throw new Error("测试模板保存失败"); } } as unknown as EchoInkPlugin;
   const service: GenerationModalService = {
-    availableNotes: () => files.filter(file => !file.path.startsWith("Outputs/")).map(file => file.path),
+    sourcePathFilter: () => path => !path.startsWith("Outputs/"),
     async assessSources(paths) { return { sources: paths.map(path => ({ path, content: "测试资料", bytes: 12 })), totalBytes: paths.length * 12, readFailures: [], ...(assessError ? { error: assessError } : {}) }; },
     disabledReason: input => input.mode === "plan" ? "请切换到 Agent 模式后生成。" : input.permission === "read-only" ? "请切换到可写权限后生成。" : outputError || null,
     createRequest: (template, paths) => ({ version: 1, id: "request", createdAt: new Date().toISOString(), template: { ...template }, sourcePaths: [...paths], outputKind: template.outputKind, outputRoot: "Outputs", outputDirectory: `Outputs/${template.outputKind === "canvas" ? "导图" : "报告"}` }),
@@ -130,11 +136,61 @@ export async function runGenerationModalTests(): Promise<void> {
   assert.equal(button(modal, "生成").disabled, false);
   button(modal, "更改").click(); button(modal, "添加笔记").click();
   const search = modal.contentEl.querySelector<HTMLInputElement>('[aria-label="搜索笔记"]')!;
+  const results = modal.contentEl.querySelector<HTMLElement>(".echoink-generation-note-results")!;
+  const enter = (isComposing = false) => {
+    const key = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, isComposing });
+    search.dispatchEvent(key);
+    return key.defaultPrevented;
+  };
   search.value = "shijie"; search.dispatchEvent(new Event("input", { bubbles: true }));
-  assert.match(modal.contentEl.querySelector(".echoink-generation-note-results")!.textContent!, /世界模型/);
-  assert.doesNotMatch(modal.contentEl.querySelector(".echoink-generation-note-results")!.textContent!, /不应添加/);
-  search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); await flush();
+  assert.equal(results.getAttribute("aria-busy"), "true");
+  assert.doesNotMatch(results.textContent!, /没有可添加的笔记/u, "pending pinyin must not display a false empty result");
+  assert.equal(enter(), true, "Enter during a result-free pending lookup cannot submit the modal");
+  assert.match(modal.contentEl.textContent!, /已选 1 篇笔记/u);
+  await flush();
+  assert.match(results.textContent!, /世界模型/);
+  assert.doesNotMatch(results.textContent!, /不应添加/);
+
+  assert.equal(vaultEnumerations, 1, "opening the picker enumerates the notes once");
+  const stale = results.querySelector<HTMLButtonElement>('[role="option"]')!;
+  const filesAtStart = files.length;
+  for (let index = 0; index < 20; index++) {
+    const file = Object.assign(new TFile(), { path: `Outputs/报告/generated-${index}.md`, name: `generated-${index}.md` });
+    files.push(file);
+    searchEvents.get("create")?.(file);
+  }
+  assert.equal(files.length, filesAtStart + 20);
+  assert.equal(vaultEnumerations, 1, "generated Markdown events do not enumerate the Vault");
+  assert.equal(results.querySelector('[role="option"]'), stale, "out-of-scope writes leave the current selection in place");
+  const priorPath = files[1].path;
+  files[1].path = "归档/世界模型.md";
+  searchEvents.get("rename")?.(files[1], priorPath);
+  assert.doesNotMatch(results.textContent!, /外部\/世界模型/u);
+  stale.click();
+  assert.match(modal.contentEl.textContent!, /已选 1 篇笔记/u, "a detached result from before a rename cannot be selected");
+  await flush();
+  assert.match(results.textContent!, /归档\/世界模型/u);
+  assert.equal(vaultEnumerations, 1, "renaming an eligible file edits the open catalog by path");
+  const renamed = files[1].path;
+  files[1].path = priorPath;
+  searchEvents.get("rename")?.(files[1], renamed);
+  await flush();
+
+  const owner = search.ownerDocument.defaultView!;
+  search.dispatchEvent(new owner.CompositionEvent("compositionstart", { bubbles: true }));
+  assert.equal(enter(true), false, "IME Enter belongs to the candidate picker");
+  assert.equal(results.querySelector('[role="option"]'), null);
+  search.dispatchEvent(new owner.CompositionEvent("compositionend", { bubbles: true }));
+  await flush();
+  assert.match(results.textContent!, /外部\/世界模型/u);
+  search.dispatchEvent(new Event("input", { bubbles: true }));
+  assert.equal(results.getAttribute("aria-busy"), "true");
+  let prevented = false;
+  search.onkeydown?.({ key: "Enter", isTrusted: true, preventDefault() { prevented = true; }, stopPropagation() {} } as KeyboardEvent);
+  assert.equal(prevented, true);
+  await flush();
   assert.match(modal.contentEl.textContent!, /已选 2 篇笔记/);
+  assert.equal(searchEvents.size, 0, "selecting a note closes the picker and releases every search listener");
   button(modal, "让 AI 推荐模板").click();
   assert.equal(recommendations.length, 1); assert.equal(recommendations[0].sessionId, "task-1");
   assert.deepEqual(recommendations[0].paths, ["Raw/甲.md", "外部/世界模型.md"]);

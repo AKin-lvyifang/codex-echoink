@@ -1,6 +1,7 @@
 import { prepareMemoryCatalog, directoryData } from "./memory-catalog";
 import type { PersonalMemoryMode, PersonalMemoryKind } from "./personal-memory-contracts";
 import { countTextTokensAsync } from "../usage/token-estimator";
+import { parseModelJson } from "../../core/model-json";
 
 export interface MemoryDirectoryEntry {
   readonly id: string;
@@ -128,11 +129,17 @@ export async function selectMemoryDirectory(
   if (!input.entries.length) return result("selected", [], "empty_catalog");
 
   const userPrompt = JSON.stringify({ currentDate: new Intl.DateTimeFormat("en-CA", {timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit"}).format(input.now ?? Date.now()), recentConversation: input.recentConversation ?? [], query: input.query });
-  const overhead = await countTextTokensAsync(SELECTION_RULES + userPrompt + CATALOG_START + CATALOG_END);
   const maxTokens = input.requireCompleteCatalog ? COMPLETE_BATCH_OUTPUT_TOKENS : DIRECTORY_MAX_OUTPUT_TOKENS;
-  const cap = Number.isFinite(input.modelInputBudget)
-    ? Math.max(0, Math.min(Math.floor(input.modelInputBudget * 0.2), Math.floor(input.modelInputBudget) - overhead - maxTokens)) : 0;
-  const catalog = await prepareCatalog(input.entries, cap);
+  let catalog: Awaited<ReturnType<typeof prepareCatalog>>;
+  try {
+    const overhead = await countTextTokensAsync(SELECTION_RULES + userPrompt + CATALOG_START + CATALOG_END, input.signal);
+    const cap = Number.isFinite(input.modelInputBudget)
+      ? Math.max(0, Math.min(Math.floor(input.modelInputBudget * 0.2), Math.floor(input.modelInputBudget) - overhead - maxTokens)) : 0;
+    catalog = await prepareCatalog(input, cap);
+  } catch (error) {
+    if (input.signal?.aborted) return result("fallback", [], "aborted");
+    throw error;
+  }
   if (input.signal?.aborted) return result("fallback", [], "aborted");
   included = catalog.entries;
   prefilterReason = catalog.prefiltered ? catalog.reason : undefined;
@@ -222,16 +229,25 @@ export async function selectCompleteMemoryDirectory(input: SelectMemoryDirectory
   };
 }
 
-async function prepareCatalog(entries: readonly MemoryDirectoryEntry[], cap: number) {
-  const wrapperTokens = await countTextTokensAsync(CATALOG_START + CATALOG_END);
-  const result = await prepareMemoryCatalog(entries, { tokenBudget: Math.max(0, cap - wrapperTokens), renderEntry: entry => ({ ...directoryData(entry), related: entry.related ?? [] }) });
+async function prepareCatalog({ entries, signal, requireCompleteCatalog }: SelectMemoryDirectoryInput, cap: number) {
+  const wrapperTokens = await countTextTokensAsync(CATALOG_START + CATALOG_END, signal);
+  const available = Math.max(0, cap - wrapperTokens);
+  // Full-coverage calls split an oversized batch. Do not rank, tokenize
+  // each row and build a partial result that the caller would discard.
+  const result = await prepareMemoryCatalog(entries, {
+    tokenBudget: requireCompleteCatalog ? Infinity : available, signal,
+    renderEntry: entry => ({ ...directoryData(entry), related: entry.related ?? [] })
+  });
+  if (requireCompleteCatalog && result.tokens > available) {
+    return { ...result, text: "", entries: [], tokens: 0, prefiltered: true, reason: "request_budget" };
+  }
   const text = CATALOG_START + result.text.slice(2, -2) + CATALOG_END;
-  return { ...result, text, tokens: await countTextTokensAsync(text) };
+  return { ...result, text, tokens: await countTextTokensAsync(text, signal) };
 }
 
 function parseSelection(text: string, allowedIds: ReadonlySet<string>): readonly string[] | null {
   let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { return null; }
+  try { parsed = parseModelJson(text); } catch { return null; }
   if (!Array.isArray(parsed) || !parsed.every((value: unknown) => typeof value === "string")) return null;
   const seen = new Set<string>();
   return parsed.filter(id => {

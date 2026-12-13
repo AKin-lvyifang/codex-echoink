@@ -30,7 +30,7 @@ import type { TaskDraft } from "../agents/task-workspace";
 import { parseMobileWorkbenchSource } from "../home/workbench-source";
 import { MobileStore, MobileTaskFileChanged, newId, newSession, type MobileSession, type MobilePermission } from "./store";
 import { mobileStream, piModel, visibleReasoning, type MobileRequest, type MobileStreamFetch, type MobileUsageObserver } from "./transport";
-import { SHORT_SOCIAL_SYSTEM, shortSocialOutputLimit, shortSocialTurn } from "../harness/short-social-turn";
+import { SHORT_SOCIAL_SYSTEM, shortSocialOutputLimitAsync, shortSocialTurn } from "../harness/short-social-turn";
 import { appendCurrentDateContext } from "../harness/current-date-context";
 import { repairXiaoechoModelSelection } from "../membership/xiaoecho-catalog-state";
 import { mobileXiaoechoLoginError } from "./xiaoecho-request";
@@ -780,7 +780,8 @@ ${context}${run.expertContext ? `\n${run.expertContext.prompt}` : ""}${run.resum
         const session = this.store.getSession(id) ?? run.candidate;
         if (!session) throw new Error('会话不存在。');
         const history = shortReply ? { messages: [] } : await prepareMobileTaskContext({store:this.store,taskId:id,turnId:turn.id,messages:session.messages,text:turn.text,systemPrompt:baseSystem,tools,provider:run.provider,model:run.model,request:this.request,signal:controller.signal,assertAllowed:()=>this.assertRun(run),usage:this.usageObserver()});
-        const usedTokens = (await Promise.all([baseSystem, tools, history.messages, turn.text].map(estimateTokenValueAsync))).reduce((sum, count) => sum + count, 0);
+        const usedTokens = (await Promise.all([baseSystem, tools, history.messages, turn.text]
+          .map(value => estimateTokenValueAsync(value, controller.signal)))).reduce((sum, count) => sum + count, 0);
         this.assertRun(run);
         const available = Math.floor(run.model.contextWindow-run.model.maxOutputTokens-256-usedTokens-128);
         const prepared = await this.memory().prepareTurnMemory({taskId:id,runId:turn.id,text:turn.text,history:session.messages.filter(message=>message.role==='user'||message.role==='assistant').map(message=>({role:message.role,content:mobileMessageText(message)})),availableInputTokens:Math.max(0,available),fixedOnly:shortReply,provider:run.provider,model:run.model,signal:controller.signal});
@@ -855,7 +856,8 @@ ${context}${run.expertContext ? `\n${run.expertContext.prompt}` : ""}${run.resum
           }
           const messages = run.resume ? interruptedMobileRequestMessages(budgeted.messages) : budgeted.messages;
           const systemPrompt = shortReply ? budgeted.systemPrompt : appendCurrentDateContext(budgeted.systemPrompt);
-          const shortLimit = shortReply ? shortSocialOutputLimit(systemPrompt, messages) : undefined;
+          const shortLimit = shortReply ? await shortSocialOutputLimitAsync(systemPrompt, messages, controller.signal) : undefined;
+          this.assertRun(run);
           const requestModel = shortReply ? { ...model, mobileReasoningLevel: "off" as const, maxTokens: shortLimit ?? model.maxTokens } : model;
           return stream(requestModel, { ...context, messages: messages as typeof context.messages, systemPrompt }, options);
         }, toolExecution: "sequential" });

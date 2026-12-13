@@ -29,7 +29,6 @@ import {
 } from "./vault-tool-result-safety";
 import { MAINTENANCE_TOOL_PARAMETER_EXAMPLES } from "../../knowledge-base/knowledge-maintenance-protocol";
 import { isRawMarkdownPath } from "../../knowledge-base/raw-digest";
-import type { KnowledgeMaintenanceAssessment } from "../../knowledge-base/knowledge-maintenance-result";
 import { addMaintenanceRange, hasMaintenanceRange, maintenanceReadSlice, type MaintenanceReadCoverage } from "../../knowledge-base/maintenance-read-coverage";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 
@@ -39,6 +38,7 @@ export const PI_KNOWLEDGE_MAINTAIN_TOOL_ID = "knowledge_maintain" as const;
 
 const MAINTENANCE_RESULT_LIMIT_BYTES = 8_000;
 const RESULT_PENDING_SAFETY = "knowledge_maintain_result_pending_safety";
+const MAINTENANCE_STAGES = ["decompose", "skip", "plan", "write", "resume", "sections", "inspect"] as const;
 
 /** File revisions identify citations; only an explicitly observed Raw body digest authorizes maintenance. */
 export function recordMaintenanceSourceBodyFingerprint(fingerprints: Record<string, string>, relativePath: string, fingerprint: string | undefined, vaultRoot = ""): void {
@@ -136,24 +136,12 @@ export type PiKnowledgeMaintenanceCommandContext = Readonly<{
   }>;
 }>;
 
-interface KnowledgeMaintenanceCandidateAction {
-  targetPath: string;
-  content: string;
-  expectedTarget: Readonly<
-    | { kind: "missing" }
-    | { kind: "file"; contentRevision: string }
-  >;
-}
-
 interface AuthorizedMaintenanceExecution {
   readonly identity: Readonly<PiKnowledgeRunIdentity>;
   readonly command: Readonly<PiKnowledgeMaintenanceCommandContext>;
   readonly p1: Readonly<MaintenanceP1Action>;
-  readonly candidateActions: readonly Readonly<KnowledgeMaintenanceCandidateAction>[];
   readonly sourcePaths: readonly string[];
-  readonly assessments: readonly Readonly<KnowledgeMaintenanceAssessment>[];
-  readonly arguments: Readonly<Record<string, unknown>>;
-  readonly externalReadVerified: boolean;
+  readonly rawArguments: unknown;
   state: "authorized" | "consumed" | "result_ready";
   result?: Readonly<PiKnowledgeMaintenanceToolResult>;
 }
@@ -161,7 +149,7 @@ interface AuthorizedMaintenanceExecution {
 export interface CreatePiKnowledgeMaintenanceSecurityOptions {
   currentRunIdentity(): Readonly<PiKnowledgeRunIdentity>;
   currentCommand(): Readonly<PiKnowledgeMaintenanceCommandContext> | Promise<Readonly<PiKnowledgeMaintenanceCommandContext>>;
-  /** True only after a successful external-read Tool result in this ProductRun. */
+  /** Older hosts may still supply this; staged maintenance has no assessment input. */
   hasSuccessfulExternalRead?(): boolean;
   readonly egress: VaultToolResultEgressPort;
 }
@@ -190,24 +178,13 @@ implements PiVaultAdditionalToolSecurityPort {
     }
     let identity: Readonly<PiKnowledgeRunIdentity>;
     let command: Readonly<PiKnowledgeMaintenanceCommandContext> | undefined;
-    let candidateActions: readonly Readonly<KnowledgeMaintenanceCandidateAction>[];
-    let sourcePaths: readonly string[];
-    let assessments: readonly Readonly<KnowledgeMaintenanceAssessment>[];
-    let normalizedArguments: Readonly<Record<string, unknown>>;
-    let externalReadVerified: boolean;
+    let rawArguments: unknown;
+    let normalized: ReturnType<typeof normalizeArguments>;
     try {
       identity = freezeIdentity(this.options.currentRunIdentity());
       command = freezeCommand(await this.options.currentCommand());
-      externalReadVerified = this.options.hasSuccessfulExternalRead?.() === true;
-      const normalized = normalizeArguments(
-        event.input,
-        command,
-        externalReadVerified
-      );
-      candidateActions = normalized.candidateActions;
-      sourcePaths = normalized.sourcePaths;
-      assessments = normalized.assessments;
-      normalizedArguments = normalized.arguments;
+      rawArguments = structuredClone(event.input);
+      normalized = normalizeArguments(rawArguments, command);
     } catch (error) {
       const detail = knowledgeErrorDetail(error);
       const scope = command?.scope;
@@ -215,18 +192,14 @@ implements PiVaultAdditionalToolSecurityPort {
         ? scope.mode === "global" ? "；本轮为 global，不能提供 sourcePaths"
           : `；本轮 ${scope.mode} 只可使用 ${JSON.stringify(scope.mode === "query" ? scope.candidatePaths : scope.sourcePaths)}`
         : "";
-      return block(`维护参数未通过：${detail}${scopeHint}；请修正本次参数后重试。`);
+      return block(`维护参数未通过：${detail}${scopeHint}；这次未执行，可以保留正确字段与已保存步骤；请修正本次参数后重试。`);
     }
     this.seenToolCallIds.add(event.toolCallId);
     this.executions.set(event.toolCallId, {
       identity,
       command,
-      p1: normalizeP1(event.input),
-      candidateActions,
-      sourcePaths,
-      assessments,
-      arguments: normalizedArguments,
-      externalReadVerified,
+      ...normalized,
+      rawArguments,
       state: "authorized"
     });
   }
@@ -238,30 +211,24 @@ implements PiVaultAdditionalToolSecurityPort {
     identity: Readonly<PiKnowledgeRunIdentity>;
     command: Readonly<PiKnowledgeMaintenanceCommandContext>;
     p1: Readonly<MaintenanceP1Action>;
-    candidateActions: readonly Readonly<KnowledgeMaintenanceCandidateAction>[];
     sourcePaths: readonly string[];
-    assessments: readonly Readonly<KnowledgeMaintenanceAssessment>[];
   }> {
     const execution = this.executions.get(toolCallId);
     if (!execution || execution.state !== "authorized") {
       throw new Error("knowledge_maintenance_authorization_failed");
     }
-    const normalized = normalizeArguments(
-      rawArguments,
-      execution.command,
-      execution.externalReadVerified
-    );
-    if (!isDeepStrictEqual(normalized.arguments, execution.arguments)) {
-      throw new Error("knowledge_maintenance_authorization_failed");
+    if (!isDeepStrictEqual(rawArguments, execution.rawArguments)) {
+      const normalized = normalizeArguments(rawArguments, execution.command);
+      if (!isDeepStrictEqual(normalized.p1, execution.p1) || !isDeepStrictEqual(normalized.sourcePaths, execution.sourcePaths)) {
+        throw new Error("knowledge_maintenance_authorization_failed");
+      }
     }
     execution.state = "consumed";
     return Object.freeze({
       identity: execution.identity,
       command: execution.command,
       p1: execution.p1,
-      candidateActions: execution.candidateActions,
-      sourcePaths: execution.sourcePaths,
-      assessments: execution.assessments
+      sourcePaths: execution.sourcePaths
     });
   }
 
@@ -369,7 +336,7 @@ export interface CreatePiKnowledgeMaintenanceToolOptions {
 }
 
 /**
- * The same AgentSession reads Raw and supplies ordered candidate actions. The
+ * The same AgentSession reads Raw and supplies ordered maintenance stages. The
  * wrapper never starts a Provider, Agent, Harness, or second Tool loop.
  */
 export function createPiKnowledgeMaintenanceToolDefinition(
@@ -382,7 +349,7 @@ export function createPiKnowledgeMaintenanceToolDefinition(
       "最终回复的归位情况以 userReceipt 的正式结果为准；归不进去就说待归位，不说新分组或新分支。只有地图已成立的分支才能说放进某分支。\n" +
       `证据每个知识点最多${MAINTENANCE_EVIDENCE_MAX_QUOTES}条，每条最多${MAINTENANCE_EVIDENCE_MAX_CHARS}字符，合计最多${MAINTENANCE_EVIDENCE_TOTAL_CHARS}字符；写入正文须提炼，过量复制会拒绝，请改写该页后重发。\n` + MAINTENANCE_TOOL_PARAMETER_EXAMPLES,
     parameters: diagnosticParameters(Type.Object({
-      stage: Type.Union(["decompose", "skip", "plan", "write", "resume", "sections", "inspect"].map(value => Type.Literal(value))),
+      stage: Type.Union(MAINTENANCE_STAGES.map(value => Type.Literal(value))),
       sourcePaths: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 20 })),
       skip: Type.Optional(Type.Object({ sourcePath: Type.String(), reason: Type.String({ minLength: 1, maxLength: 240 }) }, { additionalProperties: false })),
       decompositions: Type.Optional(Type.Array(Type.Object({ sourcePath: Type.String(), summary: Type.String(),
@@ -403,8 +370,6 @@ export function createPiKnowledgeMaintenanceToolDefinition(
         request: authorized.command.request,
         p1: authorized.p1,
         sourcePaths: authorized.sourcePaths,
-        candidateActions: authorized.candidateActions,
-        assessments: authorized.assessments,
         preferenceSnapshot: {
           profileVersion: authorized.command.preference.profileVersion,
           state: authorized.command.preference.state,
@@ -436,111 +401,11 @@ function pendingResult(
 
 function normalizeArguments(
   value: unknown,
-  command: Readonly<PiKnowledgeMaintenanceCommandContext>,
-  externalReadVerified = false
-): Readonly<{
-  arguments: Readonly<Record<string, unknown>>;
-  candidateActions: readonly Readonly<KnowledgeMaintenanceCandidateAction>[];
-  sourcePaths: readonly string[];
-  assessments: readonly Readonly<KnowledgeMaintenanceAssessment>[];
-}> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("knowledge_maintenance_arguments_invalid");
-  }
-  const record = value as Record<string, unknown>;
-  const keys = Object.keys(record);
+  command: Readonly<PiKnowledgeMaintenanceCommandContext>
+): Readonly<{ p1: Readonly<MaintenanceP1Action>; sourcePaths: readonly string[] }> {
   const p1 = normalizeP1(value);
-  const allowedKeys = new Set(["stage", "sourcePaths", "skip", "decompositions", "writingPlan", "pageId", "targetPath", "content", "sectionPatches", "view", "offset"]);
-  if (
-    keys.some((key) => !allowedKeys.has(key))
-    || (record.candidateActions !== undefined && (!Array.isArray(record.candidateActions) || record.candidateActions.length > 100))
-  ) {
-    throw new TypeError("knowledge_maintenance_arguments_invalid");
-  }
-  const candidateActions = Object.freeze((record.candidateActions as unknown[] ?? []).map((item) => {
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
-      throw new TypeError("knowledge_maintenance_action_invalid");
-    }
-    const action = item as Record<string, unknown>;
-    if (
-      !Object.prototype.hasOwnProperty.call(action, "targetPath")
-      || !Object.prototype.hasOwnProperty.call(action, "content")
-      || !Object.prototype.hasOwnProperty.call(action, "expectedTarget")
-      || typeof action.targetPath !== "string"
-      || !action.targetPath.trim()
-      || typeof action.content !== "string"
-    ) {
-      throw new TypeError("knowledge_maintenance_action_invalid");
-    }
-    return Object.freeze({
-      targetPath: action.targetPath,
-      content: action.content,
-      expectedTarget: normalizeExpectedTarget(action.expectedTarget)
-    });
-  }));
-  const sourcePaths = normalizeMaintenanceSourcePaths(
-    record.sourcePaths,
-    command.scope
-  );
-  const assessments = normalizeMaintenanceAssessments(
-    record.assessments,
-    externalReadVerified
-  );
-  return Object.freeze({
-    arguments: Object.freeze({
-      ...p1,
-      ...(sourcePaths.length ? { sourcePaths } : {})
-    }),
-    candidateActions,
-    sourcePaths,
-    assessments
-  });
-}
-
-function normalizeMaintenanceAssessments(
-  value: unknown,
-  externalReadVerified: boolean
-): readonly Readonly<KnowledgeMaintenanceAssessment>[] {
-  if (value === undefined) return Object.freeze([]);
-  if (!Array.isArray(value) || value.length > 100) {
-    throw new TypeError("knowledge_maintenance_assessments_invalid");
-  }
-  return Object.freeze(value.map((item) => {
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
-      throw new TypeError("knowledge_maintenance_assessment_invalid");
-    }
-    const record = item as Record<string, unknown>;
-    if (Object.keys(record).sort().join("\0")
-      !== "asOf\0claim\0evidence\0status\0verification"
-      || typeof record.claim !== "string" || !record.claim.trim()
-      || record.claim.length > 500
-      || !["valid", "needs_supplement", "outdated", "conflict"].includes(
-        String(record.status)
-      )
-      || !Array.isArray(record.evidence) || record.evidence.length > 20
-      || record.evidence.some((entry) =>
-        typeof entry !== "string" || !entry.trim() || entry.length > 500
-      )
-      || typeof record.asOf !== "string" || !record.asOf.trim()
-      || record.asOf.length > 100
-      || !["local_verified", "external_verified", "unverified"].includes(
-        String(record.verification)
-      )) {
-      throw new TypeError("knowledge_maintenance_assessment_invalid");
-    }
-    return Object.freeze({
-      claim: record.claim.trim(),
-      status: record.status as KnowledgeMaintenanceAssessment["status"],
-      evidence: Object.freeze((record.evidence as string[]).map((entry) =>
-        entry.trim()
-      )),
-      asOf: record.asOf.trim(),
-      verification: record.verification === "external_verified"
-        && !externalReadVerified
-        ? "unverified"
-        : record.verification as KnowledgeMaintenanceAssessment["verification"]
-    });
-  }));
+  const sourcePaths = normalizeMaintenanceSourcePaths((value as Record<string, unknown>).sourcePaths, command.scope);
+  return { p1, sourcePaths };
 }
 
 function normalizeMaintenanceSourcePaths(
@@ -599,30 +464,6 @@ function normalizeMaintenanceRawPath(value: unknown): string {
     throw new TypeError("knowledge_maintenance_source_scope_invalid");
   }
   return normalized;
-}
-
-function normalizeExpectedTarget(
-  value: unknown
-): Readonly<KnowledgeMaintenanceCandidateAction["expectedTarget"]> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("knowledge_maintenance_expected_target_invalid");
-  }
-  const record = value as Record<string, unknown>;
-  if (record.kind === "missing" && Object.keys(record).length === 1) {
-    return Object.freeze({ kind: "missing" as const });
-  }
-  if (
-    record.kind === "file"
-    && Object.keys(record).length === 2
-    && typeof record.contentRevision === "string"
-    && /^sha256:[a-f0-9]{64}$/u.test(record.contentRevision)
-  ) {
-    return Object.freeze({
-      kind: "file" as const,
-      contentRevision: record.contentRevision
-    });
-  }
-  throw new TypeError("knowledge_maintenance_expected_target_invalid");
 }
 
 function freezeIdentity(
@@ -728,12 +569,50 @@ function rejectedResult(
   });
 }
 
+const parameterObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
+
+/** Normalize representations only. Never derive a source, revision, range or target. */
+function repairP1Shape(value: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const omitNull = (input: Readonly<Record<string, unknown>>, optional: readonly string[]) => {
+    const result = { ...input };
+    for (const field of optional) if (result[field] === null) delete result[field];
+    return result;
+  };
+  const single = (item: unknown): unknown => parameterObject(item) ? [item] : item;
+  const r = omitNull(value, ["view", "offset"]);
+  if (typeof r.stage === "string") r.stage = r.stage.trim();
+  if (typeof r.view === "string") r.view = r.view.trim();
+  if (typeof r.offset === "string" && /^\d+$/u.test(r.offset.trim())) r.offset = Number(r.offset);
+  if (r.decompositions !== undefined) r.decompositions = single(r.decompositions);
+  if (Array.isArray(r.decompositions) && r.decompositions.length <= 20) r.decompositions = r.decompositions.map((item: unknown) => {
+    if (!parameterObject(item)) return item;
+    const document = omitNull(item, ["complete"]);
+    const units = single(document.units);
+    document.units = Array.isArray(units) && units.length <= 100 ? units.map((unit: unknown) => {
+      if (!parameterObject(unit)) return unit;
+      const repaired = omitNull(unit, ["aliases", "typePendingConfirmation"]);
+      repaired.aliases ??= [];
+      repaired.evidence = single(unit.evidence);
+      return repaired;
+    }) : units;
+    return document;
+  });
+  if (r.writingPlan !== undefined) r.writingPlan = single(r.writingPlan);
+  if (Array.isArray(r.writingPlan) && r.writingPlan.length <= 100) r.writingPlan = r.writingPlan.map((item: unknown) => {
+    if (!parameterObject(item)) return item;
+    const page = omitNull(item, ["newSections"]);
+    if (parameterObject(page.knowledge)) page.knowledge = omitNull(page.knowledge, ["related", "type", "domain"]);
+    return page;
+  });
+  return r;
+}
+
 function normalizeP1(value: unknown): Readonly<MaintenanceP1Action> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError("knowledge_maintenance_stage_required");
-  const r = value as Record<string, unknown>;
-  if (!["decompose", "skip", "plan", "write", "resume", "sections", "inspect"].includes(String(r.stage))) throw new TypeError("knowledge_maintenance_stage_required: decompose -> plan -> write; resume 补未完");
+  const object = parameterObject;
+  if (!object(value)) throw new TypeError("knowledge_maintenance_stage_required");
+  const r = repairP1Shape(value);
+  if (!MAINTENANCE_STAGES.some(stage => stage === r.stage)) throw new TypeError("knowledge_maintenance_stage_required: decompose -> plan -> write; resume 补未完");
   const errors: string[] = [];
-  const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
   const keys = (item: Record<string, unknown>, allowed: string[], location: string) => { for (const key of Object.keys(item)) if (!allowed.includes(key)) errors.push(`${location}.${key}不是允许字段；按工具完整示例的嵌套层级提交。`); };
   const text = (value: unknown, location: string) => { if (typeof value !== "string" || !value.trim()) errors.push(`${location}须为非空字符串。`); };
   const list = (value: unknown, location: string, maximum = 100): value is unknown[] => { if (!Array.isArray(value) || value.length > maximum) { errors.push(`${location}须为最多${maximum}项的数组。`); return false; } return true; };
@@ -748,8 +627,7 @@ function normalizeP1(value: unknown): Readonly<MaintenanceP1Action> {
       if (typeof r.skip.reason === "string" && r.skip.reason.trim().length > 240) errors.push("跳过原因须在240字内。");
     }
   } else if (r.skip !== undefined) errors.push("skip只用于stage=skip。");
-  const requestedView = String(r.view);
-  if (r.view !== undefined && !["candidates", "units", "pages"].includes(requestedView)) errors.push("view只可为candidates/units/pages。");
+  if (r.view !== undefined && !["candidates", "units", "pages"].some(view => view === r.view)) errors.push("view只可为candidates/units/pages。");
   if (r.offset !== undefined && (!Number.isSafeInteger(r.offset) || Number(r.offset) < 0)) errors.push("offset须为非负整数。");
   for (const key of ["pageId", "targetPath"]) if (r[key] !== undefined || (r.stage === "write" && key === "pageId") || (r.stage === "sections" && key === "targetPath")) text(r[key], key);
   if (r.content !== undefined && typeof r.content !== "string") errors.push("content须为Markdown字符串。");
@@ -777,7 +655,21 @@ function normalizeP1(value: unknown): Readonly<MaintenanceP1Action> {
       if (unit.typePendingConfirmation !== undefined && typeof unit.typePendingConfirmation !== "boolean") errors.push(`${path}.typePendingConfirmation须为boolean。`);
       if (unit.aliases !== undefined) strings(unit.aliases, `${path}.aliases`);
       strings(unit.points, `${path}.points`, true);
-      if (list(unit.evidence, `${path}.evidence`, MAINTENANCE_EVIDENCE_MAX_QUOTES)) { if (!unit.evidence.length) errors.push(`${path}.evidence不能为空。`); unit.evidence.forEach((e,k) => { const at = `${path}.evidence[${k}]`; if (!object(e)) { errors.push(`${at}须为sourcePath/sourceRevision/quote对象。`); return; } keys(e, ["sourcePath", "sourceRevision", "quote"], at); for (const key of ["sourcePath", "sourceRevision", "quote"]) text(e[key], `${at}.${key}`); }); }
+      if (list(unit.evidence, `${path}.evidence`, MAINTENANCE_EVIDENCE_MAX_QUOTES)) {
+        if (!unit.evidence.length) errors.push(`${path}.evidence不能为空。`);
+        let total = 0;
+        unit.evidence.forEach((e, k) => {
+          const at = `${path}.evidence[${k}]`;
+          if (!object(e)) { errors.push(`${at}须为sourcePath/sourceRevision/quote对象。`); return; }
+          keys(e, ["sourcePath", "sourceRevision", "quote"], at);
+          for (const key of ["sourcePath", "sourceRevision", "quote"]) text(e[key], `${at}.${key}`);
+          if (typeof e.quote !== "string") return;
+          const length = maintenanceQuoteLength(e.quote);
+          total += length;
+          if (length > MAINTENANCE_EVIDENCE_MAX_CHARS) errors.push(`${at}.quote引文过长：最多${MAINTENANCE_EVIDENCE_MAX_CHARS}字符；请保留必要短原句。`);
+        });
+        if (total > MAINTENANCE_EVIDENCE_TOTAL_CHARS) errors.push(`${path}.evidence引文过长：合计最多${MAINTENANCE_EVIDENCE_TOTAL_CHARS}字符。`);
+      }
     });
   });
   if (r.writingPlan !== undefined || r.stage === "plan") if (list(r.writingPlan, "writingPlan")) r.writingPlan.forEach((item,index) => {
@@ -796,14 +688,9 @@ function normalizeP1(value: unknown): Readonly<MaintenanceP1Action> {
     if (k.related !== undefined && list(k.related, `${at}.knowledge.related`)) k.related.forEach((relation,i) => { const at = `writingPlan[${index}].knowledge.related[${i}]`; if (!object(relation)) { errors.push(`${at}须为关系对象。`); return; } keys(relation, ["targetPath", "type", "reason", "reverseReason"], at); if (!MAINTENANCE_RELATION_TYPES.includes(relation.type as never)) errors.push(`${at}.type须为正式关系类型。`); text(relation.targetPath, `${at}.targetPath`); text(relation.reason, `${at}.reason`); text(relation.reverseReason, `${at}.reverseReason`); });
   });
   if (r.sectionPatches !== undefined && list(r.sectionPatches, "sectionPatches")) r.sectionPatches.forEach((patch,index) => { const at = `sectionPatches[${index}]`; if (!object(patch)) { errors.push(`${at}须为区域补丁对象。`); return; } keys(patch, ["regionId", "operation", "content"], at); text(patch.regionId, `${at}.regionId`); if (!["append", "replace"].includes(String(patch.operation))) errors.push(`${at}.operation须为append/replace。`); if (typeof patch.content !== "string") errors.push(`${at}.content须为正文字符串，不包含新标题。`); });
-  if (isUnknownArray(r.decompositions)) for (const decomposition of r.decompositions) if (object(decomposition) && isUnknownArray(decomposition.units)) for (const unit of decomposition.units) if (object(unit) && isUnknownArray(unit.evidence)) {
-    const quotes = unit.evidence.flatMap(evidence => object(evidence) && typeof evidence.quote === "string" ? [evidence.quote] : []);
-    if (quotes.some(quote => maintenanceQuoteLength(quote) > MAINTENANCE_EVIDENCE_MAX_CHARS) || quotes.reduce((sum, quote) => sum + maintenanceQuoteLength(quote), 0) > MAINTENANCE_EVIDENCE_TOTAL_CHARS) errors.push(`引文过长：每条最多${MAINTENANCE_EVIDENCE_MAX_CHARS}字符，每个知识点合计最多${MAINTENANCE_EVIDENCE_TOTAL_CHARS}字符；请保留必要短原句。`);
-  }
   throwMaintenanceDiagnostics(errors);
-  const cloned = JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(r).filter(([key]) => key !== "sourcePaths")))) as MaintenanceP1Action;
-  for (const d of cloned.decompositions ?? []) for (const u of d.units) if (typeof u !== "string" && u.aliases === undefined) (u as { aliases: readonly string[] }).aliases = [];
-  return Object.freeze(cloned);
+  const { sourcePaths: _scope, ...p1 } = r;
+  return Object.freeze(p1 as unknown as MaintenanceP1Action);
 }
 
 /** SDK validates before tool_call hooks. Keep the rich schema as a model hint,

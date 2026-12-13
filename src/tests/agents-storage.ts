@@ -7,7 +7,7 @@ import { AGENT_PRESETS } from "../agents/presets";
 import { migrateLegacyAgentRegistry } from "../agents/migration";
 import { AGENT_MODULE_IDS } from "../agents/types";
 import { normalizeConversationTaskMetadata, taskMetadataProjectionIsCurrent, handoffConversationTask } from "../agents/task-metadata";
-import { defaultTaskWorkspace, prefillNewTask } from "../agents/task-workspace";
+import { defaultTaskWorkspace, hasTaskDraftContent, prefillNewTask } from "../agents/task-workspace";
 import { AGENT_TEMPLATES } from "../harness/memory/agent-templates";
 import { defaultAgentIdentityState } from "../harness/memory/agent-identity-model";
 import { DEFAULT_SETTINGS, normalizeSettingsData, type StoredSession } from "../settings/settings";
@@ -167,8 +167,14 @@ async function settingsSaveAfterSyncFailure(root: string): Promise<void> {
 async function listAfterSyncFailure(root: string, createHost: CreateMetadataSyncHost): Promise<void> {
   const { catalog, shell } = await metadataFixture(root, "list-sync-failure");
   const plugin = createHost(catalog, [shell]);
-  plugin.syncPiConversationTaskMetadata = async () => { throw new Error("injected-sync-failure"); };
+  const list = catalog.list.bind(catalog);
+  let attempts = 0;
+  catalog.list = async (...args) => {
+    if (++attempts === 1) throw new Error("injected-sync-failure");
+    return await list(...args);
+  };
   const entries = await plugin.listPiConversations(["active"]);
+  assert.equal(attempts, 2, "the failed synchronization snapshot must be followed by the fallback read");
   assert.deepEqual(entries.map((entry: any) => entry.conversationId), [shell.id]);
 }
 
@@ -304,9 +310,10 @@ async function metadataPreservesInactivity(root: string, createHost: CreateMetad
   assert.equal((await catalog.get(shell.id))!.updatedAt, 100, "Read/unread persistence must not reset the idle clock");
   const archived: string[] = [];
   const autoArchive = new ConversationAutoArchive({
-    days: () => 7, list: () => catalog.list(),
-    activity: async id => ({ updatedAt: (await catalog.get(id))!.updatedAt, hasDrafts: false }),
-    isProtected: () => false, archive: async id => { archived.push(id); await catalog.status(id, "archived", 900_000_000); },
+    days: () => 7, catalog,
+    runs: { recentlyActiveConversations: async () => new Set(), archiveActivityReader: () => async () => ({ latest: () => 0 }) },
+    sync: async () => host.syncPiConversationTaskMetadata(),
+    prepare: async () => undefined, isProtected: () => false, archived: async ids => { archived.push(...ids); },
     changed: async () => undefined, onError: () => { throw new Error("auto_archive_failed"); }
   }, () => 900_000_000);
   await autoArchive.scan();
@@ -513,6 +520,9 @@ function draftAndRegistryCases(): void {
   assert.equal(normalizeAgentRegistry({ ...registry, moduleOwners: { finance: "missing-agent" } }).moduleOwners.finance, "");
   const workspace = defaultTaskWorkspace();
   const draft = { text: "整理我的资料", attachments: [{ type: "file" as const, name: "note.md", path: "Inbox/note.md" }], prefillSource: "knowledge:inbox" };
+  assert.equal(hasTaskDraftContent({ text: "", attachments: [], selectedMode: "plan" }), false);
+  assert.equal(hasTaskDraftContent({ text: "continue later", attachments: [] }), true);
+  assert.equal(hasTaskDraftContent({ text: "", attachments: [], drawingRequested: true }), true);
   const first = prefillNewTask(workspace, agent.id, draft);
   assert.equal(first.accepted, true);
   assert.deepEqual(first.workspace.page, { kind: "list", agentId: agent.id });

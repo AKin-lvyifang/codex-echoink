@@ -15,10 +15,12 @@ export interface TaskInterruptionRecord extends ToolCallFailureInfo {
   /** Actual SDK retry count; absent means no retry exhaustion was observed. */
   readonly retryAttempts?: number;
 }
-export interface TaskInterruptionInfo extends TaskInterruptionRecord {
+export interface TaskInterruptionSummary extends TaskInterruptionRecord {
   readonly taskId: string;
-  /** Derived from current policy, never a fifth persisted task state. */
   readonly failureMessage?: string;
+}
+export interface TaskInterruptionInfo extends TaskInterruptionSummary {
+  /** Derived from current policy, never a fifth persisted task state. */
   readonly resumeBlocked?: boolean;
   readonly uncertainOperations: readonly { readonly id: string; readonly label: string }[];
 }
@@ -29,5 +31,9 @@ export interface TaskResumeContext {
 }
 
 export function latestTaskRun<T extends { createdAt: number; updatedAt: number }>(runs: readonly T[]): T | undefined {
-  return [...runs].sort((a, b) => b.createdAt - a.createdAt || b.updatedAt - a.updatedAt)[0];
+  let latest: T | undefined;
+  for (const run of runs) {
+    if (!latest || run.createdAt > latest.createdAt || (run.createdAt === latest.createdAt && run.updatedAt > latest.updatedAt)) latest = run;
+  }
+  return latest;
 }

@@ -17,7 +17,6 @@ import { LifestyleFinanceService } from "../lifestyle/finance-service";
 import { PdfReadingService } from "../pdf-reading/service";
 import { ReviewManager } from "../review/manager";
 import type { DomainReceipt } from "../harness/pi-native/domain-receipt-store";
-import { preparePluginDataRoot } from "../plugin/plugin-data-paths";
 import { readNativeJournalContext } from "../home/native-journal";
 import type { WorkbenchFacts } from "../home/workbench-signals";
 
@@ -342,6 +341,48 @@ export async function runWorkbenchDataTests(root: string): Promise<void> {
   assert.deepEqual(reads, ["raw/renamed.md"], "rename invalidates only the old/new path");
   assert.ok(refreshed.signals.find(signal => signal.id === 7)!.source.objects.includes("raw/renamed.md"));
   assert.ok(!refreshed.signals.find(signal => signal.id === 7)!.source.objects.includes("raw/3.md"));
+  reads.length = 0;
+  const readOnlySource = "inbox/new-2.md";
+  const reviewed = rawDigestFingerprint(readOnlySource, Buffer.from("已知新增 2"));
+  const record = { path: readOnlySource, fingerprint: reviewed, status: "processed", readOnly: true };
+  refresh.maintenance.push({ at: 1, sources: [record] });
+  refreshed = await refreshService.load(Date.now());
+  assert.ok(!refreshed.signals.some(signal => signal.id === 6), "new current-version evidence closes a cached Inbox arrival");
+  assert.ok(!refreshed.signals.find(signal => signal.id === 7)!.source.objects.includes(readOnlySource), "the same evidence closes it in maintenance");
+  refresh.maintenance.push({ at: 2, sources: [{ ...record, fingerprint: "older" }] });
+  refreshed = await refreshService.load(Date.now());
+  assert.ok(refreshed.signals.find(signal => signal.id === 6)!.source.objects.includes(readOnlySource), "stale read-only evidence immediately returns a changed source to review");
+  assert.deepEqual(reads, [], "changing private evidence does not invalidate any content summary");
+
+  const subtree = "inbox/project/nested/item.md";
+  await refresh.write(subtree, "一条位于目录里的新增内容");
+  await refreshService.load(Date.now());
+  reads.length = 0;
+  const renamedSubtree = "inbox/project-renamed/nested/item.md";
+  const refreshRecords = getWorkbenchRecordStore(refresh.root, refresh.plugin.getPluginDataDirName());
+  const arrival = (relative: string, state: Awaited<ReturnType<WorkbenchRecordStore["snapshot"]>>) =>
+    Object.values(state.inbox).flatMap(scope => scope.entries[relative] ? [scope.entries[relative]] : [])[0];
+  const beforeDirectoryMove = arrival(subtree, await refreshRecords.snapshot());
+  await refresh.move("inbox/project", "inbox/project-renamed");
+  refreshed = await refreshService.load(Date.now());
+  assert.deepEqual(reads, [renamedSubtree], "a directory rename invalidates its descendants, no unrelated path");
+  assert.equal(arrival(renamedSubtree, await refreshRecords.snapshot()).enteredAt, beforeDirectoryMove.enteredAt);
+  assert.equal(arrival(subtree, await refreshRecords.snapshot()).present, false);
+  assert.ok(refreshed.signals.find(signal => signal.id === 6)!.source.objects.includes(renamedSubtree));
+  await refresh.move("inbox/project-renamed", "wiki/project-finished");
+  refreshed = await refreshService.load(Date.now());
+  assert.equal(arrival(renamedSubtree, await refreshRecords.snapshot()).processed?.resultPath, "wiki/project-finished/nested/item.md");
+  assert.ok(!refreshed.signals.find(signal => signal.id === 6)!.source.objects.includes(renamedSubtree));
+
+  await refresh.write("raw/new-config/inner/a.md", "绑定前已有的第一条资料");
+  await refresh.write("raw/new-config/inner/b.md", "绑定前已有的第二条资料");
+  await refresh.write("raw/new-config/inner/c.md", "绑定前已有的第三条资料");
+  await refreshService.load(Date.now());
+  reads.length = 0;
+  refresh.bindings.roles.assets.readPaths = ["raw/new-config/inner"];
+  refreshed = await refreshService.load(Date.now());
+  assert.ok(refreshed.signals.find(signal => signal.id === 7)!.source.objects.every(path => !path.startsWith("raw/new-config/")));
+  assert.deepEqual(reads, [], "the settings immediately exclude the attachment subtree");
   refreshService.dispose(); refresh.unregister();
   const mixed = await fixture(path.join(root, "maintenance-busy"));
   const mixedPaths = Array.from({ length: 15 }, (_, index) => `raw/mixed-${String(index).padStart(2, "0")}.md`);

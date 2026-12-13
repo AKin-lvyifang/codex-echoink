@@ -1,4 +1,5 @@
 import { userFacingErrorText } from "../core/error-copy";
+import { parseModelJson } from "../core/model-json";
 import { KNOWLEDGE_ROOT_NAMES, knowledgeRootRole } from "./root-paths-core";
 import { FINANCE_BILINGUAL_ROOT, FINANCE_BILINGUAL_TRANSACTIONS, isFinanceRootName, isFinanceTransactionsName } from "../lifestyle/finance-paths";
 /** A name is a single portable folder segment; the model never chooses paths. */
@@ -85,7 +86,7 @@ export async function optimizeWikiFolderNames(
     host.assertActive?.();
     let names: Record<string, unknown>;
     try {
-      const value: unknown = JSON.parse(text.trim().replace(/^```(?:json)?\s*/u, "").replace(/\s*```$/u, ""));
+      const value = parseModelJson(text);
       if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
       names = value as Record<string, unknown>;
     } catch {

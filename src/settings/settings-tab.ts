@@ -1,4 +1,5 @@
 import { renderWorkbenchNavigationSettings } from "./workbench-navigation-section";
+import { renderLifeSettings } from "../home/life/settings-section";
 import { bindPressFeedback } from "../ui/press-feedback";
 import { categoryColor as todoCategoryColor } from "../home/todo-planner";
 import { FINANCE_CATEGORY_COLORS } from "../ui/category-palette";
@@ -12,6 +13,7 @@ import { renderMcpServerSettings } from "./mcp-server-settings";
 import { isOfficialRemoteSkill, remoteSkillLocked, skillDeliveryStateText } from "../resources/remote-skill-presentation";
 import { safeSkillCompareUrl } from "../membership/skill-delivery";
 import { ownedDiv } from "../ui/owned-dom";
+import { renderVariableRowGroups } from "../ui/variable-row-groups";
 import { isImeKeyEvent, isComposingInput } from "../ui/ime-composition";
 import { attachNativeTooltip } from "../ui/native-tooltip";
 import { skillIcon } from "../agents/skill-icons";
@@ -47,7 +49,7 @@ import { OriginSetting } from "./origin-setting";
 import { renderDesktopCloudSync, type CloudSyncPageOpener } from "./cloud-sync-settings";
 import { renderWeatherCitySettings } from "./weather-city-settings";
 import { mergeKnowledgeMaintenanceHistory, renderKnowledgeMaintenanceHistoryList, renderKnowledgeMaintenanceRecordDetail, openKnowledgeMaintenancePath } from "./knowledge-maintenance-history";
-import { createOriginInput, createOriginButton, createOriginCheck, createOriginSwitch, disposeOriginControls, type OriginCheckElement, type OriginSelectElement } from "./origin-controls";
+import { createOriginInput, createOriginButton, createStaticOriginButton, createOriginCheck, createOriginSwitch, disposeOriginControls, type OriginCheckElement, type OriginSelectElement } from "./origin-controls";
 import { mountSettingsEditor, type SettingsEditorHandle } from "./inline-editor";
 import { renderProviderServicePicker } from "./provider-service-picker";
 import { renderCompactAbout } from "./about-section";
@@ -299,6 +301,7 @@ export class CodexSettingTab extends PluginSettingTab {
   private archivedConversationsLoading = false;
   private archivedConversationsError = "";
   private archivedConversationQuery = "";
+  private archiveListCleanup?: () => void;
   private archivedConversationBusyId = "";
   private settingsTabsResizeObserver: ResizeObserver | null = null;
   private lastRenderedSettingsTab: VisibleSettingsTab | null = null;
@@ -604,6 +607,7 @@ export class CodexSettingTab extends PluginSettingTab {
   }
 
   private disposeSettingsView(): void {
+    this.archiveListCleanup?.(); this.archiveListCleanup = undefined;
     this.pressFeedback?.dispose(); this.pressFeedback = undefined;
     this.weatherCityCleanup?.(); this.weatherCityCleanup = null;
     this.desktopModuleCleanup?.(); this.desktopModuleCleanup = null;
@@ -703,6 +707,7 @@ export class CodexSettingTab extends PluginSettingTab {
   }
 
   private renderSettingsContent(): void {
+    this.archiveListCleanup?.(); this.archiveListCleanup = undefined;
     if (this.pressFeedback?.root !== this.containerEl) {
       this.pressFeedback?.dispose();
       this.pressFeedback = { root: this.containerEl, dispose: bindPressFeedback(this.containerEl) };
@@ -1306,7 +1311,10 @@ export class CodexSettingTab extends PluginSettingTab {
         });
       }));
     renderObsidianCliStatus(interfaceGroup, zh);
-    if (Platform.isDesktopApp) renderWorkbenchNavigationSettings(page, this.plugin, zh);
+    if (Platform.isDesktopApp) {
+      renderWorkbenchNavigationSettings(page, this.plugin, zh);
+      renderLifeSettings(page, this.plugin, zh);
+    }
 
     const quickChatSection = createSettingsSection(page, { title: zh ? "快捷 AI 小窗" : "Quick AI window", surface: "group" });
     const quickDrawer = Platform.isDesktopApp ? quickChatSection.createEl("details", { cls: "echoink-quick-chat-drawer" }) : quickChatSection;
@@ -1466,8 +1474,8 @@ export class CodexSettingTab extends PluginSettingTab {
           } finally { toggle.setDisabled(false); }
         }));
       const help = createOriginButton(automatic.nameEl.createSpan({ cls: "echoink-settings-help" }), { cls: "is-icon", attr: { "aria-label": zh ? "日记自动整理说明" : "Automatic journal organization information" } });
-      attachSettingsHelpTooltip(help, zh ? "日记内容会发给你当前配置的模型服务，并消耗它的额度。停笔满 1 小时后整理；收支需要 PRO。"
-        : "Journal content is sent to your configured model service and uses its quota. Runs after one hour without changes; finances require PRO.");
+      attachSettingsHelpTooltip(help, zh ? "停笔满 1 小时后，日记内容会发给你当前配置的模型服务，用于提取待办、收支、情绪和身体记录，并消耗模型额度。收支需要 PRO。"
+        : "After an hour without changes, the configured model receives journal content to extract to-dos, finances, moods, and health records. This uses model quota. Finances require PRO.");
       automatic.settingEl.dataset.diaryOrganizer = "setting";
     }
 
@@ -2498,10 +2506,11 @@ export class CodexSettingTab extends PluginSettingTab {
     });
     search.value = this.archivedConversationQuery;
     let composing = false;
+    let refreshResults: (() => void) | undefined;
     const updateQuery = () => {
+      if (this.archivedConversationQuery === search.value) return;
       this.archivedConversationQuery = search.value;
-      this.settingsFocusIntent = "explicit:review:archives:search";
-      this.scheduleDisplay();
+      refreshResults?.();
     };
     search.addEventListener("compositionstart", () => { composing = true; });
     search.addEventListener("compositionend", () => { composing = false; updateQuery(); });
@@ -2525,6 +2534,27 @@ export class CodexSettingTab extends PluginSettingTab {
       });
       return;
     }
+    // Keep the toolbar, editor selection and IME owner intact while filtering.
+    const win = list.ownerDocument.defaultView!;
+    let frame: number | undefined;
+    let disposeRows = this.renderArchiveResults(list, zh);
+    refreshResults = () => {
+      if (frame !== undefined) return;
+      frame = win.requestAnimationFrame(() => {
+        frame = undefined;
+        disposeRows?.();
+        disposeOriginControls(list);
+        list.empty();
+        disposeRows = this.renderArchiveResults(list, zh);
+      });
+    };
+    this.archiveListCleanup = () => {
+      if (frame !== undefined) win.cancelAnimationFrame(frame);
+      disposeRows?.();
+    };
+  }
+
+  private renderArchiveResults(list: HTMLElement, zh: boolean): (() => void) | undefined {
     const query = this.archivedConversationQuery.trim().toLocaleLowerCase("zh-CN");
     const entries = (this.archivedConversations ?? []).filter((entry) =>
       !query || entry.title.toLocaleLowerCase("zh-CN").includes(query)
@@ -2536,9 +2566,9 @@ export class CodexSettingTab extends PluginSettingTab {
         query ? (zh ? "试试另一个关键词。" : "Try another keyword.") : (zh ? "归档后的会话会显示在这里。" : "Archived conversations will appear here."));
       return;
     }
-    for (const entry of entries) {
+    return renderVariableRowGroups(list, entries, (parent, entry) => {
       const busy = this.archivedConversationBusyId === entry.conversationId;
-      const row = list.createDiv({ cls: "echoink-settings-compact-row" });
+      const row = parent.createDiv({ cls: "echoink-settings-compact-row" });
       row.setAttr("aria-busy", String(busy));
       const rowCopy = row.createDiv({ cls: "echoink-settings-compact-copy" });
       rowCopy.createDiv({ cls: "echoink-settings-compact-title", text: entry.title });
@@ -2547,13 +2577,13 @@ export class CodexSettingTab extends PluginSettingTab {
         text: `${zh ? "归档时间" : "Archived"} · ${new Date(entry.updatedAt).toLocaleString()}`
       });
       const rowActions = row.createDiv({ cls: "echoink-settings-compact-actions" });
-      const restore = createOriginButton(rowActions, {
+      const restore = createStaticOriginButton(rowActions, {
         text: busy ? (zh ? "处理中…" : "Working…") : (zh ? "恢复" : "Restore"),
         attr: { type: "button", "aria-label": `${zh ? "恢复" : "Restore"} ${entry.title}` }
       });
       restore.disabled = Boolean(this.archivedConversationBusyId);
       restore.onclick = () => void this.restoreArchivedConversation(entry);
-      const remove = createOriginButton(rowActions, {
+      const remove = createStaticOriginButton(rowActions, {
         text: zh ? "删除" : "Delete",
         cls: "mod-warning",
         attr: { type: "button", "aria-label": `${zh ? "删除" : "Delete"} ${entry.title}` }
@@ -2566,7 +2596,7 @@ export class CodexSettingTab extends PluginSettingTab {
         confirmLabel: zh ? "确认删除" : "Confirm deletion", cancelLabel: zh ? "取消" : "Cancel",
         onConfirm: () => this.softDeleteArchivedConversation(entry)
       });
-    }
+    }, { viewport: this.containerEl, estimate: 67, retain: ".echoink-settings-inline-confirm" });
   }
 
   private async loadArchivedConversations(force = false): Promise<void> {

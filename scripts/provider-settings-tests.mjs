@@ -150,16 +150,13 @@ if (process.env.ECHOINK_PROVIDER_SETTINGS_CASE === "origin-dom") {
   const source = await readFile(path.join(rootDir, "src/settings/settings-tab.ts"), "utf8");
   const ast = ts.createSourceFile("settings-tab.ts", source, ts.ScriptTarget.Latest, true);
   const declaration = ast.statements.find((node) => ts.isClassDeclaration(node) && node.name?.text === "CodexSettingTab");
-  const method = declaration.members.find((node) => ts.isMethodDeclaration(node) && node.name.getText(ast) === "runMcpToggleAction").getText(ast);
-  const knowledge = declaration.members.find((node) => ts.isMethodDeclaration(node) && node.name.getText(ast) === "renderKnowledgeBaseSettings");
-  const targets = knowledge?.body.statements.find((node) => ts.isVariableStatement(node) && node.declarationList.declarations.some((item) => item.name.getText(ast) === "availableTargets"));
-  let modelDropdown;
-  const findDropdown = (node) => {
-    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "addOriginDropdown") modelDropdown = node.arguments[1];
-    ts.forEachChild(node, findDropdown);
+  const method = (name) => {
+    const member = declaration?.members.find((node) => ts.isMethodDeclaration(node) && node.name.getText(ast) === name);
+    if (!member) throw new Error(`Production method missing: ${name}`);
+    return member.getText(ast);
   };
-  if (knowledge) findDropdown(knowledge);
-  if (!targets || !modelDropdown) throw new Error("Production current-model dropdown missing");
+  const failureCopy = ast.statements.find((node) => ts.isVariableStatement(node)
+    && node.declarationList.declarations.some((item) => item.name.getText(ast) === "SWITCH_FAILED")).getText(ast);
   const selectionHelpers = ["providerModelSelectionValue", "parseProviderModelSelectionValue"].map((name) => ast.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(ast)).join("\n");
   const settingsSource = await readFile(path.join(rootDir, "src/settings/settings.ts"), "utf8");
   const settingsAst = ts.createSourceFile("settings.ts", settingsSource, ts.ScriptTarget.Latest, true);
@@ -168,23 +165,33 @@ if (process.env.ECHOINK_PROVIDER_SETTINGS_CASE === "origin-dom") {
   await mkdir(directory, { recursive: true });
   await esbuild.build({
     stdin: { contents: `import {runOriginControlsDom} from "./src/tests/origin-controls-dom";
+      import {Notice, Platform} from "obsidian";
       import {OriginSetting} from "./src/settings/origin-setting";
+      import {applySettingsRow, createSettingsGroup, createSettingsSection} from "./src/settings/settings-v2";
+      import {createOriginButton} from "./src/settings/origin-controls";
       import {normalizeApiProviderId,apiProviderConfiguredDisplayName,apiProviderApiKeyRequired,getApiProviderPreset} from "./src/settings/provider-presets";
       import {renderProviderBrandIcon} from "./src/settings/provider-brand-icons";
+      import {xiaoechoSelectableModels} from "./src/membership/xiaoecho-catalog-state";
+      import {xiaoechoVendorOf} from "./src/membership/xiaoecho-catalog";
+      import {xiaoechoDesktopModelName,xiaoechoTypicalPointsLabel} from "./src/membership/xiaoecho-points";
+      import {CAUSE,NEXT,pickErrorCopy,failureText,joinErrorCopy} from "./src/core/error-copy";
       ${selectionHelpers}
       ${settingsHelpers}
-      class Notice { constructor(message){} }
+      ${failureCopy}
       class Fixture {
         activations=0; refreshes=0;
         plugin={settings:{settingsLanguage:"en"},activateApiProviderSettings:async (update)=>{update(this.plugin.settings);this.activations++;}};
-        scheduleDisplay(){this.refreshes++} announceSettingsStatus(){} ${method}
+        scheduleDisplay(){this.refreshes++}
+        announceSettingsStatus(){}
+        ${method("copyText")}
+        ${method("failure")}
+        ${method("runMcpToggleAction")}
+        ${method("renderDefaultModelSelector")}
         renderCurrentModel(parent,settings,app){
           this.plugin.settings=settings;
-          const zh=true,copy={providers:{saveFailed:"Save failed"}};
-          // Extract the actual production target filter and callback at build time.
-          ${targets.getText(ast)}
-          const row=new OriginSetting(parent).setName("EchoInk 当前模型").addOriginDropdown(app,${modelDropdown.getText(ast)});
-          return row.controlEl.querySelector("[role=combobox]");
+          this.app=app;
+          this.renderDefaultModelSelector(parent);
+          return parent.querySelector('[role=combobox][aria-label="EchoInk 默认模型"]');
         }
       }
       runOriginControlsDom(Fixture).catch(error=>{document.querySelector("#report").textContent=error.stack;document.querySelector("#report").dataset.result="failed";});`, resolveDir: rootDir, loader: "ts" },
@@ -211,30 +218,33 @@ if (process.env.ECHOINK_PROVIDER_SETTINGS_CASE === "archive-ime") {
   await mkdir(directory, { recursive: true });
   await esbuild.build({
     stdin: { contents: `
-      import {createSettingsPage,createSettingsSection,createSettingsCompactList,createSettingsState,showSettingsInlineConfirmation} from "./src/settings/settings-v2";
+      import {Platform} from "obsidian";
+      import {NEXT} from "./src/core/error-copy";
+      import {isComposingInput} from "./src/ui/ime-composition";
+      import {applyDeleteButton} from "./src/settings/amicro-buttons";
+      import {createSettingsPage,createSettingsSection,createSettingsGroup,createSettingsCompactList,createSettingsState,showSettingsInlineConfirmation} from "./src/settings/settings-v2";
       import {runArchiveSearchImeRegression} from "./src/tests/archive-search-ime";
-      import {createOriginInput,createOriginButton,disposeOriginControls} from "./src/settings/origin-controls";
+      import {renderVariableRowGroups} from "./src/ui/variable-row-groups";
+      import {createOriginInput,createStaticOriginButton,disposeOriginControls} from "./src/settings/origin-controls";
       class ArchiveFixture {
         plugin={settings:{settingsLanguage:"zh-CN"}}; settingsVisible=true; displayFrame=null; displayFrameWindow=null;
         archivedConversationQuery=""; archivedConversationBusyId=""; archivedConversationsLoading=false; archivedConversationsError="";
         archivedConversations=[{conversationId:"test-1",title:"中文归档会话",updatedAt:1},{conversationId:"test-2",title:"English archive",updatedAt:1}];
         renders=0; constructor(public containerEl:HTMLElement){}
+        renderAutoArchiveSetting(){} // The auto-archive preference is outside search rendering.
         // The shell adapter only empties the body and routes back to archives,
         // as renderSettingsContent does. Both event handling and frame scheduling
         // below are copied verbatim from the current production AST at build time.
         renderSettingsContent(){this.renders++;disposeOriginControls(this.containerEl);this.containerEl.empty();this.renderArchivedConversationSettings(this.containerEl);}
         ${method("renderArchivedConversationSettings")}
-        ${method("scheduleDisplay")}
+        ${method("renderArchiveResults")}
       }
-      runArchiveSearchImeRegression(ArchiveFixture).catch(error=>{document.querySelector("#report").textContent=String(error);document.querySelector("#report").dataset.result="error";});
+      runArchiveSearchImeRegression(ArchiveFixture).catch(error=>{document.querySelector("#report").textContent=error.stack??String(error);document.querySelector("#report").dataset.result="error";});
     `, resolveDir: rootDir, loader: "ts" },
     bundle: true, format: "esm", platform: "browser", outfile: path.join(directory, "regression.js"), logLevel: "silent",
-    plugins: [{ name: "archive-native-dom-host", setup(build) {
-      build.onResolve({ filter: /^obsidian$/ }, () => ({ path: "host", namespace: "archive-fixture" }));
-      build.onLoad({ filter: /.*/, namespace: "archive-fixture" }, () => ({ contents: 'export function setIcon(){};export class Setting{};export {Scope} from "./src/tests/origin-obsidian-dom-shim";', resolveDir: rootDir, loader: "js" }));
-    } }]
+    alias: { obsidian: path.join(rootDir, "src/tests/origin-obsidian-dom-shim.ts") }
   });
-  await writeFile(path.join(directory, "index.html"), '<!doctype html><meta charset="utf-8"><title>Archive search IME regression</title><main id="fixture" class="echoink-settings-demo"></main><pre id="report">Running native DOM regression…</pre><script type="module" src="regression.js"></script>');
+  await writeFile(path.join(directory, "index.html"), '<!doctype html><meta charset="utf-8"><title>Archive search IME regression</title><style>#fixture{height:400px;overflow:auto}.echoink-settings-compact-row{min-height:67px}</style><main id="fixture" class="echoink-settings-demo"></main><pre id="report">Running native DOM regression…</pre><script type="module" src="regression.js"></script>');
   console.log(`Open ${path.join(directory, "index.html")}; #report[data-result=passed] is the browser result.`);
   process.exit(0);
 }

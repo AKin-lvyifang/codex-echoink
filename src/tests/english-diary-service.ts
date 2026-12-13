@@ -108,6 +108,42 @@ export async function runEnglishDiaryServiceTests(): Promise<void> {
   unknownCategory.expressions[0].category = "随意分类";
   assert.equal(parseDiaryGeneration(JSON.stringify(unknownCategory), SOURCE, splitDiaryBlocks(SOURCE), privacyOf(SOURCE)).expressions[0].category, "其他");
 
+  const intact = fixture();
+  intact.setGenerator(async input => {
+    const output = JSON.parse(responseFor(input.userPrompt));
+    for (const block of output.blocks) delete block.alignments;
+    delete output.expressions;
+    return JSON.stringify(output);
+  });
+  const intactResult = await intact.service.generate(sourceOf(SOURCE).path, { privacy: privacyOf(SOURCE) });
+  assert.equal(intactResult.result?.english, SOURCE.replace("鼓起勇气", "worked up the courage"));
+  assert.deepEqual(intactResult.result?.alignments, []);
+  assert.deepEqual(intactResult.result?.expressions, []);
+  await intact.service.generate(sourceOf(SOURCE).path);
+  assert.equal(intact.counts().calls, 1, "missing optional structures publish the complete translation without a rerun");
+
+  const mixed = fixture();
+  mixed.setGenerator(async input => {
+    const output = JSON.parse(responseFor(input.userPrompt));
+    const alignment = output.blocks.find((block: { alignments: unknown[] }) => block.alignments.length);
+    alignment.alignments.unshift(null);
+    alignment.alignments.push(alignment.alignments[1]);
+    output.expressions.unshift({ ...output.expressions[0], usage: false });
+    output.expressions.unshift({ ...output.expressions[1], targetExcerpt: "worked up the courage." });
+    output.expressions.push(output.expressions.at(-1));
+    return JSON.stringify(output);
+  });
+  const mixedResult = await mixed.service.generate(sourceOf(SOURCE).path, { privacy: privacyOf(SOURCE) });
+  assert.equal(mixed.counts().calls, 1);
+  assert.equal(mixedResult.result?.alignments.length, 1);
+  assert.equal(mixedResult.result?.expressions.length, 1);
+  assert.equal(mixedResult.result?.expressions[0].alignmentId, mixedResult.result?.alignments[0].id);
+  assert.equal(mixedResult.result?.warnings.includes("部分原文对应无法确认，已省略精确定位。"), true);
+  console.log(JSON.stringify({ englishDiary: { missingOptionalFieldsCalls: intact.counts().calls, partiallyInvalidAuxiliaryCalls: mixed.counts().calls } }));
+  const malformedBlocks = JSON.parse(responseFor(buildDiaryPrompt(splitDiaryBlocks(SOURCE), privacyOf(SOURCE), "").userPrompt));
+  malformedBlocks.blocks.pop();
+  assert.throws(() => parseDiaryGeneration(JSON.stringify(malformedBlocks), SOURCE, splitDiaryBlocks(SOURCE), privacyOf(SOURCE)), { code: "english_diary_invalid_result" });
+
   const originalPrivacy = privacyOf(SOURCE);
   const edited = SOURCE.replace("finally", "eventually");
   const migrated = normalizePrivacy(splitDiaryBlocks(edited), fingerprint(edited), originalPrivacy);

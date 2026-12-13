@@ -264,6 +264,8 @@ export interface PiChatUiRuntimeProjectionInput
   readonly current: Readonly<PiChatUiViewModel>;
   readonly event: Readonly<PiChatRuntimeEvent>;
   readonly vaultPath?: string;
+  /** The owner retains this intermediate view and makes detached copies for editable consumers. */
+  readonly ownsIntermediateView?: boolean;
 }
 
 export interface PiChatUiBranchReconciliationInput
@@ -294,6 +296,7 @@ interface BranchProjectionContext {
   readonly scope: string;
   readonly piSessionId: string;
   readonly vaultPath: string;
+  readonly entryMessagePositions: Map<string, number>;
   readonly entryRuns: ReadonlyMap<string, string>;
   readonly toolRuns: Map<string, string>;
   readonly privacySafeToolRuns: ReadonlySet<string>;
@@ -313,12 +316,24 @@ interface DurableProviderReasoningBlock {
   readonly text: string;
 }
 
+type AppendableDelta = Extract<PiChatRuntimeEvent, { type: "message_update" | "provider_reasoning_delta" }>;
+type DeltaProof = {
+  readonly messages: ChatMessage[];
+  readonly index: number;
+  readonly id: string;
+  readonly length: number;
+  readonly toolTimingRevision: number;
+  readonly reasoningId?: string;
+};
+
 /**
  * Stateless translation from live Pi events or a durable active Branch into
  * the existing ChatMessage view contract. Every method returns a fresh model.
  */
 export class PiChatUiProjector {
   private readonly toolExecutionTimes = new Map<string, { startedAt: number; completedAt?: number }>();
+  private toolTimingRevision = 0;
+  private readonly tailDeltas = new WeakMap<Readonly<PiChatUiViewModel>, DeltaProof>();
 
   private toolTimeKey(piSessionId: string, toolCallId: string): string {
     return `${piSessionId}:${stableHashedIdentity("reasoning-tool", toolCallId)}`;
@@ -326,6 +341,7 @@ export class PiChatUiProjector {
 
   private applyReliableToolTimes(view: PiChatUiViewModel): void {
     for (const message of view.messages) {
+      if (!message.id.includes(":tool:")) continue;
       const identity = projectionIdentity(message.id);
       if (identity?.kind !== "tool") continue;
       const timing = this.toolExecutionTimes.get(this.toolTimeKey(view.piSessionId, identity.value));
@@ -387,6 +403,7 @@ export class PiChatUiProjector {
       scope,
       piSessionId,
       vaultPath: input.vaultPath ?? "",
+      entryMessagePositions: new Map(),
       entryRuns: continuationEntryRuns,
       toolRuns,
       privacySafeToolRuns,
@@ -397,6 +414,7 @@ export class PiChatUiProjector {
       currentRunId: input.productRunId
     };
     // Reasoning summaries persist the actual tool events; assistant timestamps include model waiting.
+    this.toolTimingRevision++;
     for (const entry of input.entries) {
       const summary = reasoningSummaryFromSessionEntry(entry, piSessionId);
       for (const activity of summary?.activities ?? []) {
@@ -417,6 +435,8 @@ export class PiChatUiProjector {
     const messages: ChatMessage[] = [];
     const pendingTools = new Set<string>();
 
+    // Entry IDs keep their insertion positions during this pass. Tool and
+    // process cards may interleave, but reordering happens after the pass.
     for (const entry of input.entries) {
       this.projectDurableEntry(messages, pendingTools, entry, context);
     }
@@ -517,6 +537,14 @@ export class PiChatUiProjector {
       return this.projectBranchChange(input.current, event);
     }
 
+    const appendable = input.ownsIntermediateView === true && !input.approvals?.length && !input.receipts?.length
+      && (event.type === "message_update" && !runtimeEventIsPrivate(event)
+        || event.type === "provider_reasoning_delta" && !event.maintenanceContext && !!event.textDelta);
+    if (appendable) {
+      const next = this.appendOwnedDelta(input.current, event);
+      if (next) return next;
+    }
+
     const view = cloneView(input.current);
     if (!view.productRunId || !isActiveRunState(view.runState)) {
       view.productRunId = event.productRunId;
@@ -527,6 +555,7 @@ export class PiChatUiProjector {
     const scope = projectionScope(view.piSessionId, view.activeLeafId);
     view.updatedAt = Math.max(view.updatedAt, finiteTime(event.occurredAt, view.updatedAt));
 
+    let reasoningCarrierId: string | undefined;
     switch (event.type) {
       case "reasoning_summary":
         upsertReasoningSummaryMessage(
@@ -540,7 +569,7 @@ export class PiChatUiProjector {
         this.projectProviderReasoningStart(view, scope, event);
         break;
       case "provider_reasoning_delta":
-        this.projectProviderReasoningDelta(view, event);
+        reasoningCarrierId = this.projectProviderReasoningDelta(view, event);
         break;
       case "provider_reasoning_end":
         this.projectProviderReasoningEnd(view, event);
@@ -627,12 +656,62 @@ export class PiChatUiProjector {
         if (toolCallTextFailureMessage(event.toolCallTextFailure)) upsertToolCallTextFailure(view.messages, scope, event.productRunId, event.toolCallTextFailure!, event.occurredAt);
         break;
     }
-    view.messages = positionReasoningMessages(positionGenerationMessages(dedupeMessages(view.messages), event.productRunId));
+    // A text delta only mutates the already-detached view or adds a plain message.
+    const messages = dedupeMessages(view.messages, event.type !== "message_update");
+    view.messages = positionReasoningMessages(positionGenerationMessages(messages, event.productRunId));
     view.provisionalMessageIds = uniqueStrings(view.provisionalMessageIds);
     view.pendingToolCallIds = uniqueStrings(view.pendingToolCallIds);
     applyToolProductStates(view, input);
     this.applyReliableToolTimes(view);
+    if (appendable && event.type === "message_update" && event.textDelta.trim()) {
+      const last = view.messages.at(-1), id = runtimeMessageId(scope, event.messageKey);
+      if (last?.id === id && last.role === "assistant" && last.status === "running" && last.completedAt === undefined) {
+        this.rememberDelta(view, view.messages.length - 1);
+      }
+    } else if (appendable && event.type === "provider_reasoning_delta" && reasoningCarrierId) {
+      const index = view.messages.findIndex(message => message.id === reasoningCarrierId);
+      if (index >= 0) this.rememberDelta(view, index, event.reasoningId);
+    }
     return view;
+  }
+
+  private rememberDelta(view: PiChatUiViewModel, index: number, reasoningId?: string): void {
+    this.tailDeltas.set(view, {
+      messages: view.messages, index, id: view.messages[index].id, length: view.messages.length,
+      toolTimingRevision: this.toolTimingRevision, reasoningId
+    });
+  }
+
+  private appendOwnedDelta(current: Readonly<PiChatUiViewModel>, event: Readonly<AppendableDelta>): PiChatUiViewModel | undefined {
+    const proof = this.tailDeltas.get(current);
+    if (!proof || proof.length !== current.messages.length || proof.toolTimingRevision !== this.toolTimingRevision
+      || current.runState !== "running" || current.productRunId !== event.productRunId) return;
+    const message = current.messages[proof.index];
+    if (message?.id !== proof.id) return;
+    if (event.type === "message_update") {
+      if (proof.reasoningId !== undefined || proof.messages !== current.messages
+        || (event.activeLeafId !== null && current.activeLeafId !== event.activeLeafId)
+        || runtimeMessageId(projectionScope(current.piSessionId, current.activeLeafId), event.messageKey) !== proof.id) return;
+    } else {
+      if (proof.reasoningId !== event.reasoningId || message.assistantTurn?.turnId !== event.productRunId
+        || (current.activeLeafId === null && event.activeLeafId !== null)) return;
+      // The runtime's skill-prefix filter can replace the array. Reuse the
+      // carrier position only when every message in the replacement is identical.
+      if (proof.messages !== current.messages && !current.messages.every((item, index) => item === proof.messages[index])) return;
+    }
+    const projected = cloneProjectedMessage(message);
+    if (event.type === "message_update") projected.text += event.textDelta;
+    else {
+      const turn = providerReasoningTurnAfterDelta(projected.assistantTurn!, event);
+      if (!turn) return;
+      projected.assistantTurn = Object.freeze(turn);
+    }
+    const messages = current.messages.slice();
+    messages[proof.index] = projected;
+    const next = cloneView(current, messages);
+    next.updatedAt = Math.max(next.updatedAt, finiteTime(event.occurredAt, next.updatedAt));
+    this.rememberDelta(next, proof.index, proof.reasoningId);
+    return next;
   }
 
   /**
@@ -807,7 +886,7 @@ export class PiChatUiProjector {
         turnId: context.currentRunId,
         createdAt,
         completedAt: createdAt
-      });
+      }, context.entryMessagePositions);
       return;
     }
     if (entry.type === "branch_summary") {
@@ -824,7 +903,7 @@ export class PiChatUiProjector {
         turnId: context.currentRunId,
         createdAt,
         completedAt: createdAt
-      });
+      }, context.entryMessagePositions);
       return;
     }
     if (entry.type === "custom_message") {
@@ -868,7 +947,7 @@ export class PiChatUiProjector {
         turnId: context.currentRunId,
         createdAt,
         completedAt: createdAt
-      });
+      }, context.entryMessagePositions);
       return;
     }
     if (entry.type === "custom") {
@@ -914,7 +993,7 @@ export class PiChatUiProjector {
         return;
       }
       const diagnostic = diagnosticFromCustomEntry(entry, context);
-      if (diagnostic) upsertMessage(messages, diagnostic);
+      if (diagnostic) upsertMessage(messages, diagnostic, context.entryMessagePositions);
     }
   }
 
@@ -944,7 +1023,7 @@ export class PiChatUiProjector {
         turnId: context.currentRunId,
         createdAt: messageTime(message, createdAt),
         completedAt: messageTime(message, createdAt)
-      });
+      }, context.entryMessagePositions);
       return;
     }
     if (role === "assistant") {
@@ -969,7 +1048,7 @@ export class PiChatUiProjector {
           turnId: runId,
           createdAt: observedAt,
           completedAt: observedAt
-        });
+        }, context.entryMessagePositions);
       }
       let followsMaintenance = false;
       for (const toolCall of toolCallsFromContent(message.content)) {
@@ -1122,7 +1201,7 @@ export class PiChatUiProjector {
         turnId: context.currentRunId,
         createdAt: messageTime(message, createdAt),
         completedAt: messageTime(message, createdAt)
-      });
+      }, context.entryMessagePositions);
       return;
     }
     if (role === "compactionsummary" || role === "branchsummary") {
@@ -1139,7 +1218,7 @@ export class PiChatUiProjector {
         turnId: context.currentRunId,
         createdAt: messageTime(message, createdAt),
         completedAt: messageTime(message, createdAt)
-      });
+      }, context.entryMessagePositions);
     }
   }
 
@@ -1186,34 +1265,14 @@ export class PiChatUiProjector {
   private projectProviderReasoningDelta(
     view: PiChatUiViewModel,
     event: Extract<PiChatRuntimeEvent, { type: "provider_reasoning_delta" }>
-  ): void {
-    const carrier = findAssistantTurnCarrier(
-      view,
-      event.productRunId,
-      event.reasoningId
-    );
-    const turn = carrier?.assistantTurn;
-    if (!carrier || !turn || !event.textDelta) return;
-    const segments = [...echoInkProviderReasoningSegments(turn)];
-    const segmentIndex = segments.findIndex(
-      (segment) => segment.reasoningId === event.reasoningId
-    );
-    const previous = segments[segmentIndex];
-    if (!previous) return;
-    segments[segmentIndex] = Object.freeze({
-      ...previous,
-      status: "running" as const,
-      text: event.maintenanceContext ? "正在理解资料并核对已有知识。" : `${previous.text}${event.textDelta}`,
-      updatedAt: event.occurredAt
-    });
-    const { providerReasoning: _legacyReasoning, ...current } = turn;
-    carrier.assistantTurn = {
-      ...current,
-      status: "running",
-      updatedAt: Math.max(turn.updatedAt, event.occurredAt),
-      providerReasoningSegments: Object.freeze(segments)
-    };
+  ): string | undefined {
+    const carrier = findAssistantTurnCarrier(view, event.productRunId, event.reasoningId);
+    if (!carrier?.assistantTurn) return;
+    const turn = providerReasoningTurnAfterDelta(carrier.assistantTurn, event);
+    if (!turn) return;
+    carrier.assistantTurn = turn;
     view.runState = "running";
+    return carrier.id;
   }
 
   private projectProviderReasoningEnd(
@@ -1479,6 +1538,7 @@ export class PiChatUiProjector {
       return;
     }
     this.toolExecutionTimes.set(this.toolTimeKey(view.piSessionId, event.toolCallId), { startedAt: event.occurredAt });
+    this.toolTimingRevision++;
     const existing = findByIdentity(view.messages, "tool", event.toolCallId);
     const projected = toolMessage({
       scope,
@@ -1551,7 +1611,7 @@ export class PiChatUiProjector {
     }
     if (event.toolName === "pdf_reading_process" && !event.isError) consumePdfAttachmentCard(view.messages, event.result, event.conversationId);
     const timing = this.toolExecutionTimes.get(this.toolTimeKey(view.piSessionId, event.toolCallId));
-    if (timing) timing.completedAt = event.occurredAt;
+    if (timing) { timing.completedAt = event.occurredAt; this.toolTimingRevision++; }
     const existing = findByIdentity(view.messages, "tool", event.toolCallId);
     const cancelled = isCancelledResult(event.result);
     const status = cancelled ? "interrupted" : event.isError ? "failed" : "completed";
@@ -1867,6 +1927,30 @@ function findAssistantTurnCarrier(
   );
 }
 
+function providerReasoningTurnAfterDelta(
+  turn: Readonly<EchoInkAssistantTurnSnapshot>,
+  event: Readonly<Extract<PiChatRuntimeEvent, { type: "provider_reasoning_delta" }>>
+): EchoInkAssistantTurnSnapshot | undefined {
+  if (!event.textDelta) return;
+  const segments = [...echoInkProviderReasoningSegments(turn)];
+  const index = segments.findIndex(segment => segment.reasoningId === event.reasoningId);
+  if (index < 0) return;
+  const previous = segments[index];
+  segments[index] = Object.freeze({
+    ...previous,
+    status: "running" as const,
+    text: event.maintenanceContext ? "正在理解资料并核对已有知识。" : previous.text + event.textDelta,
+    updatedAt: event.occurredAt
+  });
+  const { providerReasoning: _legacyReasoning, ...current } = turn;
+  return {
+    ...current,
+    status: "running",
+    updatedAt: Math.max(turn.updatedAt, event.occurredAt),
+    providerReasoningSegments: Object.freeze(segments)
+  };
+}
+
 function assistantTurnStatusDuringRun(
   view: Readonly<PiChatUiViewModel>
 ): EchoInkAssistantTurnStatus {
@@ -2115,8 +2199,9 @@ function applyToolProductStates(
   const approvals = productRecordsByIdentity(input.approvals ?? [], view.piSessionId);
   const receipts = productRecordsByIdentity(input.receipts ?? [], view.piSessionId);
   for (const message of view.messages) {
+    if (!message.runId || !message.id.includes(":tool:")) continue;
     const identity = projectionIdentity(message.id);
-    if (identity?.kind !== "tool" || !message.runId) continue;
+    if (identity?.kind !== "tool") continue;
     const key = toolProductIdentityKey(identity.value, message.runId);
     const approval = approvals.get(key);
     const receipt = receipts.get(key);
@@ -3184,10 +3269,14 @@ function mergeResolvedMessage(existing: ChatMessage | undefined, live: ChatMessa
   };
 }
 
-function upsertMessage(messages: ChatMessage[], message: ChatMessage): void {
-  const index = messages.findIndex((item) => item.id === message.id);
-  if (index >= 0) messages[index] = { ...messages[index], ...message };
-  else messages.push(message);
+function upsertMessage(messages: ChatMessage[], message: ChatMessage, entryPositions?: Map<string, number>): void {
+  const index = entryPositions ? entryPositions.get(message.id) ?? -1 : messages.findIndex((item) => item.id === message.id);
+  if (index >= 0) {
+    messages[index] = { ...messages[index], ...message };
+  } else {
+    entryPositions?.set(message.id, messages.length);
+    messages.push(message);
+  }
 }
 
 function upsertReasoningSummaryMessage(
@@ -3441,16 +3530,20 @@ function removeMessage(messages: ChatMessage[], id: string): void {
   if (index >= 0) messages.splice(index, 1);
 }
 
-function dedupeMessages(messages: readonly ChatMessage[]): ChatMessage[] {
-  const result: ChatMessage[] = [];
-  for (const message of messages) upsertMessage(result, cloneProjectedMessage(message));
-  return result;
+function dedupeMessages(messages: readonly ChatMessage[], clone = true): ChatMessage[] {
+  const merged = new Map<string, ChatMessage>();
+  for (const message of messages) {
+    const next = clone ? cloneProjectedMessage(message) : message;
+    const previous = merged.get(message.id);
+    merged.set(message.id, previous ? { ...previous, ...next } : next);
+  }
+  return [...merged.values()];
 }
 
-function cloneView(current: Readonly<PiChatUiViewModel>): PiChatUiViewModel {
+function cloneView(current: Readonly<PiChatUiViewModel>, messages = current.messages.map(cloneProjectedMessage)): PiChatUiViewModel {
   return {
     ...current,
-    messages: current.messages.map(cloneProjectedMessage),
+    messages,
     diagnostics: current.diagnostics.map((diagnostic) => ({ ...diagnostic })),
     queuedSteering: [...current.queuedSteering],
     queuedFollowUp: [...current.queuedFollowUp],

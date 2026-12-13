@@ -1,3 +1,32 @@
+import type { Workspace } from "obsidian";
+
+/** A truthy iterateAllLeaves callback stops Obsidian's traversal early. */
+export function workspaceDocuments(workspace: Workspace): Set<Document> {
+  const documents = new Set([workspace.containerEl.ownerDocument]);
+  workspace.iterateAllLeaves?.(leaf => {
+    const doc = leaf.view.containerEl.ownerDocument;
+    if (doc.defaultView && !doc.defaultView.closed) documents.add(doc);
+  });
+  return documents;
+}
+
+/** Obsidian can move an existing view between windows without reopening it.
+ * Window-bound observers and animation frames then need a new owner. */
+export function bindOwnerWindow(element: HTMLElement, attach: (win: NonNullable<Document["defaultView"]>) => () => void): () => void {
+  let detach: (() => void) | undefined = attach(element.ownerDocument.defaultView!);
+  const unwatch = element.onWindowMigrated?.(() => {
+    if (!detach) return;
+    detach();
+    detach = attach(element.ownerDocument.defaultView!);
+  });
+  return () => {
+    if (!detach) return;
+    unwatch?.();
+    detach();
+    detach = undefined;
+  };
+}
+
 interface DomFactories {
   createEl: typeof createEl;
   createDiv: typeof createDiv;

@@ -68,7 +68,7 @@ function readHierarchy(value: unknown, allowedSources?: ReadonlySet<string>): Ge
       const point = record(value, "要点");
       onlyKeys(point, ["text", "sourcePaths"], "要点");
       const result: GenerationMapPoint = { text: text(point.text, "要点内容") };
-      if (point.sourcePaths !== undefined) {
+      if (point.sourcePaths != null) {
         if (!Array.isArray(point.sourcePaths)) invalid("要点来源必须是路径列表。");
         result.sourcePaths = [...new Set(point.sourcePaths.map(value => {
           const path = sourcePath(value);
@@ -392,22 +392,41 @@ export function parseGenerationCanvas(value: unknown, sources: readonly Generati
   const title = text(root.title, "主题标题");
   const input = record(root.canvas, "Canvas");
   onlyKeys(input, ["nodes", "edges"], "Canvas");
-  if (!Array.isArray(input.nodes) || !Array.isArray(input.edges)) invalid("Canvas 需要节点列表和连线列表。");
+  const inputEdges = input.edges === undefined ? [] : input.edges;
+  if (!Array.isArray(input.nodes) || !Array.isArray(inputEdges)) invalid("Canvas 需要节点列表和连线列表。");
   const allowedSources = new Set(sources.map(source => source.path));
   const nodes = input.nodes.map(value => {
-    const node = record(value, "节点");
+    const node = { ...record(value, "节点") };
+    omitNullFields(node, ["color"]);
+    if (node.type === "file") omitNullFields(node, ["subpath"]);
+    if (node.type === "group") omitNullFields(node, ["label"]);
+    for (const key of ["x", "y", "width", "height"] as const) {
+      const raw = node[key];
+      if (typeof raw !== "string" || !/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/u.test(raw)) continue;
+      const parsed = Number(raw);
+      const significant = raw.replace(/[-.]/gu, "").replace(/^0+|0+$/gu, "");
+      const recoverable = raw.includes(".")
+        ? significant.length <= 15 && (parsed !== 0 || !significant)
+        : Number.isSafeInteger(parsed);
+      if (recoverable && Math.abs(parsed) <= Number.MAX_SAFE_INTEGER) node[key] = parsed;
+    }
     if (node.type !== "text") return { ...node };
     const { sourcePaths, ...copy } = node;
     const content = text(copy.text, "节点内容");
     const point: GenerationMapPoint = { text: content };
-    if (sourcePaths !== undefined) {
+    if (sourcePaths != null) {
       if (!Array.isArray(sourcePaths)) invalid("文本节点来源必须是路径列表。");
       point.sourcePaths = [...new Set(sourcePaths.map(path => selectedSource(path, allowedSources)))];
     }
     copy.text = pointText(point);
     return copy;
   });
-  const canvas: unknown = { nodes, edges: input.edges.map(value => ({ ...record(value, "连线") })) };
+  const edges = inputEdges.map(value => {
+    const edge = { ...record(value, "连线") };
+    omitNullFields(edge, ["fromSide", "fromEnd", "toSide", "toEnd", "color", "label"]);
+    return edge;
+  });
+  const canvas: unknown = { nodes, edges };
   validateCanvas(canvas, false);
   expandCanvasText(canvas);
   validateGenerationCanvas(canvas);
@@ -418,6 +437,10 @@ export function parseGenerationCanvas(value: unknown, sources: readonly Generati
     if (node.type === "link" && !allowedUrls.has(node.url)) invalid(`链接网址未出现在所选资料正文中：${node.url}`);
   }
   return { title, canvas };
+}
+
+function omitNullFields(value: Record<string, unknown>, optionalFields: readonly string[]): void {
+  for (const field of optionalFields) if (value[field] === null) delete value[field];
 }
 
 export function serializeGenerationCanvas(hierarchy: GenerationMapHierarchy): string {

@@ -5,6 +5,7 @@ import type { StoredSession } from "../../settings/settings";
 import { shouldCloseComposerMenusForClick } from "../composer-menu";
 import { refreshComposerShellCopy, renderComposerShell } from "./composer";
 import { refreshCodexHeaderCopy, renderCodexHeader } from "./header";
+import { closeComposerNoteMentionMenu } from "./note-mentions";
 import { conversationUiText } from "./ui-i18n";
 
 export interface CodexViewShellHost extends Component {
@@ -117,6 +118,7 @@ export function renderViewShell(host: CodexViewShellHost): void {
     onSendMessage: () => void host.sendMessage(),
     onDropFiles: (event) => host.handleDroppedFiles(event)
   }, host.plugin.settings.settingsLanguage);
+  host.register(() => closeComposerNoteMentionMenu(composerRefs.inputEl));
   host.queueEl = composerRefs.queueEl;
   host.attachmentsEl = composerRefs.attachmentsEl;
   host.workspaceEl = composerRefs.workspaceEl;

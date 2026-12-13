@@ -5,6 +5,7 @@ import type { FinanceImportRow } from "./finance-domain";
 import { FINANCE_BRAND_CHOICES, financeSelectableCategoryNames, matchConfigured, resolveFinanceMerchant } from "./finance-catalog";
 import type { FinanceSettings } from "./settings";
 import type { FinanceImportDecisionInput, FinanceImportDecisionRow } from "../membership/decision-client";
+import { parseModelJson } from "../core/model-json";
 
 const BATCH_SIZE = 8;
 /** 智能判断每次请求最多 50 行（服务器每次扣 1 次）。 */
@@ -57,8 +58,7 @@ function candidateKey(candidate: Candidate): string {
 }
 
 function parseSuggestions(response: string): unknown[] {
-  const trimmed = response.trim().replace(/^```(?:json)?\s*/iu, "").replace(/\s*```$/u, "");
-  const parsed: unknown = JSON.parse(trimmed);
+  const parsed = parseModelJson(response);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("模型返回的账单内容无法识别。请重新导入。");
   const rows = (parsed as Record<string, unknown>).rows;
   if (!Array.isArray(rows)) throw new Error("模型返回的账单内容无法识别。请重新导入。");

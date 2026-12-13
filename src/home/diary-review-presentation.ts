@@ -24,11 +24,23 @@ export function diaryReviewReason(reasons: readonly string[], zh: boolean): stri
 }
 
 export function diaryReviewFinanceTitle(candidate: DiaryFinanceCandidate): string {
-  const quoted = candidate.quote.match(/(?:付了?|支付了?|买了?|购买了?)([^了，。；;！？!?\d¥￥\s][^，。；;！？!?\d¥￥]{0,15}?)\s*(?:[¥￥]\s*)?\d/u)?.[1].trim();
-  const description = candidate.description?.split(/[，。；;\n]/u)[0].trim().replace(/^(?:支付|购买)了?/u, "");
-  return candidate.merchant.trim() || quoted || description || "";
+  const merchant = typeof candidate.merchant === "string" ? candidate.merchant.trim() : "";
+  if (merchant) return merchant;
+  const quote = typeof candidate.quote === "string" ? candidate.quote : "";
+  const quoted = quote.match(/(?:付了?|支付了?|买了?|购买了?)([^了，。；;！？!?\d¥￥\s][^，。；;！？!?\d¥￥]{0,15}?)\s*(?:[¥￥]\s*)?\d/u)?.[1].trim();
+  const description = typeof candidate.description === "string" ? candidate.description.split(/[，。；;\n]/u)[0].trim().replace(/^(?:支付|购买)了?/u, "") : "";
+  return quoted || description || "";
 }
 
 export function diaryReviewFinanceAmount(candidate: DiaryFinanceCandidate): string {
+  if (!hasDiaryReviewFinanceAmount(candidate) || typeof candidate.currency !== "string" || !/^[A-Z]{3}$/u.test(candidate.currency)) return "";
   return `${candidate.currency === "CNY" ? "¥" : `${candidate.currency} `}${money(candidate.amountCents)}`;
+}
+
+export function diaryReviewFinanceAmountInput(candidate: DiaryFinanceCandidate): string {
+  return hasDiaryReviewFinanceAmount(candidate) ? (candidate.amountCents / 100).toFixed(2) : "";
+}
+
+function hasDiaryReviewFinanceAmount(candidate: DiaryFinanceCandidate): boolean {
+  return Number.isSafeInteger(candidate.amountCents) && candidate.amountCents > 0;
 }

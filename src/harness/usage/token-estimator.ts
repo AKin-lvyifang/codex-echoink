@@ -7,12 +7,14 @@ import { usageTokenWorkerSource } from "./token-worker-source";
 export const USAGE_TOKEN_STANDARD = "echoink-o200k-v1" as const;
 export const ESTIMATED_IMAGE_TOKENS = 1_200;
 let tokenizer: Tiktoken | undefined;
+let tokenWorkerDisposed = false;
 // Adjacent requests reuse system prompts, schemas and history. Keep only a
 // small in-memory working set; no prompt or response text is persisted.
 const recentCounts = new Map<string, number>();
 let cachedCharacters = 0;
 
 export function countTextTokens(text: string): number {
+  if (tokenWorkerDisposed) throw new Error("token_worker_disposed");
   if (!text) return 0;
   const cached = recentCounts.get(text);
   if (cached !== undefined) {
@@ -43,8 +45,21 @@ function cacheCount(text: string, count: number): void {
 let countingWorker: Worker | undefined;
 let workerSequence = 0;
 const pendingCounts = new Map<number, { resolve(count: number): void; reject(error: Error): void }>();
-const countingTexts = new Map<string, Promise<number>>();
+interface TokenCountFlight {
+  readonly result: Promise<number>;
+  waiters: number;
+}
+const countingTexts = new Map<string, TokenCountFlight>();
 let workerIdle: number | undefined;
+let tokenWaiters = 0;
+
+function stopCountingWorker(error: Error): void {
+  if (workerIdle !== undefined) { window.clearTimeout(workerIdle); workerIdle = undefined; }
+  countingWorker?.terminate();
+  countingWorker = undefined;
+  for (const pending of pendingCounts.values()) pending.reject(error);
+  pendingCounts.clear();
+}
 
 function releaseIdleWorker(): void {
   if (workerIdle !== undefined) window.clearTimeout(workerIdle);
@@ -55,11 +70,13 @@ function releaseIdleWorker(): void {
 }
 
 /** Same vocabulary and special-token treatment; only the thread changes. */
-export async function countTextTokensAsync(text: string): Promise<number> {
+export async function countTextTokensAsync(text: string, signal?: AbortSignal): Promise<number> {
+  signal?.throwIfAborted();
+  if (tokenWorkerDisposed) throw new Error("token_worker_disposed");
   if (!text) return 0;
   const cached = recentCounts.get(text); if (cached !== undefined) return cached;
   if (!usageTokenWorkerSource || typeof Worker === "undefined") return countTextTokens(text);
-  const existing = countingTexts.get(text); if (existing) return existing;
+  const existing = countingTexts.get(text); if (existing) return waitForTokenCount(text, existing, signal);
   if (workerIdle !== undefined) { window.clearTimeout(workerIdle); workerIdle = undefined; }
   if (!countingWorker) {
     let url: string | undefined;
@@ -68,9 +85,7 @@ export async function countTextTokensAsync(text: string): Promise<number> {
       const worker = countingWorker = new Worker(url);
       const failed = () => {
         if (countingWorker !== worker) return;
-        countingWorker = undefined; worker.terminate();
-        for (const pending of pendingCounts.values()) pending.reject(new Error("token_worker_failed"));
-        pendingCounts.clear();
+        stopCountingWorker(new Error("token_worker_failed"));
       };
       worker.onmessage = (event: MessageEvent<{ id: number; count: number; error?: string }>) => {
         if (countingWorker !== worker) return;
@@ -78,41 +93,100 @@ export async function countTextTokensAsync(text: string): Promise<number> {
         const pending = pendingCounts.get(id); pendingCounts.delete(id);
         if (error || !Number.isSafeInteger(count) || count < 0) { pending?.reject(new Error("token_worker_failed")); failed(); }
         else pending?.resolve(count);
-        if (!pendingCounts.size) releaseIdleWorker();
+        if (countingWorker === worker && !pendingCounts.size) releaseIdleWorker();
       };
       worker.onerror = failed;
       worker.postMessage({ ranks: o200kBase });
-    } catch { countingWorker?.terminate(); countingWorker = undefined; return countTextTokens(text); }
+    } catch {
+      countingWorker?.terminate(); countingWorker = undefined;
+      signal?.throwIfAborted();
+      return countTextTokens(text);
+    }
     finally { if (url) URL.revokeObjectURL(url); }
   }
   const worker = countingWorker;
   const result = new Promise<number>((resolve, reject) => {
     const id = ++workerSequence; pendingCounts.set(id, { resolve, reject });
     try { worker.postMessage({ id, text }); } catch (error) { pendingCounts.delete(id); reject(error instanceof Error ? error : new Error("token_worker_failed")); if (!pendingCounts.size) releaseIdleWorker(); }
-  }).catch(() => countTextTokens(text)).then(count => { cacheCount(text, count); return count; }).finally(() => countingTexts.delete(text));
-  countingTexts.set(text, result);
-  return result;
+  }).catch((error: unknown) => {
+    // An unloaded instance or a cancelled last waiter has no consumer for a
+    // synchronous fallback. A remaining waiter still gets the exact count.
+    if (tokenWorkerDisposed || flight.waiters === 0) throw error;
+    return countTextTokens(text);
+  }).then(count => {
+    if (!tokenWorkerDisposed && flight.waiters > 0) cacheCount(text, count);
+    return count;
+  }).finally(() => {
+    if (countingTexts.get(text) === flight) countingTexts.delete(text);
+  });
+  const flight = { result, waiters: 0 };
+  countingTexts.set(text, flight);
+  return waitForTokenCount(text, flight, signal);
+}
+
+function waitForTokenCount(text: string, flight: TokenCountFlight, signal?: AbortSignal): Promise<number> {
+  flight.waiters++;
+  tokenWaiters++;
+  const releaseWaiter = () => {
+    flight.waiters--;
+    tokenWaiters--;
+    if (!tokenWaiters && pendingCounts.size) stopCountingWorker(new Error("token_count_abandoned"));
+  };
+  if (!signal) return flight.result.finally(releaseWaiter);
+  return new Promise((resolve, reject) => {
+    let waiting = true;
+    const release = () => {
+      if (!waiting) return false;
+      waiting = false;
+      releaseWaiter();
+      signal.removeEventListener("abort", abort);
+      return true;
+    };
+    const abort = () => {
+      if (!release()) return;
+      if (!flight.waiters && countingTexts.get(text) === flight) countingTexts.delete(text);
+      reject(signal.reason instanceof Error ? signal.reason : new DOMException("Token count cancelled", "AbortError"));
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    void flight.result.then(
+      count => { if (release()) resolve(count); },
+      (error: unknown) => { if (release()) reject(error instanceof Error ? error : new Error("token_worker_failed")); }
+    );
+    if (signal.aborted) abort();
+  });
+}
+
+export async function countPromptTokensAsync(
+  prompt: Readonly<{ systemPrompt: string; userPrompt: string }>,
+  signal?: AbortSignal
+): Promise<number> {
+  const [system, user] = await Promise.all([
+    countTextTokensAsync(prompt.systemPrompt, signal),
+    countTextTokensAsync(prompt.userPrompt, signal)
+  ]);
+  return system + user;
 }
 
 export function disposeUsageTokenWorker(): void {
-  if (workerIdle !== undefined) { window.clearTimeout(workerIdle); workerIdle = undefined; }
-  countingWorker?.terminate(); countingWorker = undefined;
-  for (const pending of pendingCounts.values()) pending.reject(new Error("token_worker_disposed"));
-  pendingCounts.clear(); recentCounts.clear(); cachedCharacters = 0;
+  tokenWorkerDisposed = true;
+  stopCountingWorker(new Error("token_worker_disposed"));
+  countingTexts.clear(); recentCounts.clear(); cachedCharacters = 0;
+  tokenizer = undefined;
 }
 
 /** Ephemeral request-local identity after stripping non-inference bookkeeping. */
 export function tokenEstimateKey(value: unknown): string { return JSON.stringify(normalizeValue(value)); }
 
-export async function estimateTokenValueAsync(value: unknown): Promise<number> {
-  if (record(value) && Array.isArray(value.messages)) return estimateUsageInputTokensAsync(value as unknown as Context);
+export async function estimateTokenValueAsync(value: unknown, signal?: AbortSignal): Promise<number> {
+  signal?.throwIfAborted();
+  if (record(value) && Array.isArray(value.messages)) return estimateUsageInputTokensAsync(value as unknown as Context, signal);
   const normalized = normalizeValue(value);
-  return await countTextTokensAsync(typeof normalized.value === "string" ? normalized.value : JSON.stringify(normalized.value) ?? "")
+  return await countTextTokensAsync(typeof normalized.value === "string" ? normalized.value : JSON.stringify(normalized.value) ?? "", signal)
     + normalized.images * ESTIMATED_IMAGE_TOKENS;
 }
 
-export async function estimateUsageInputTokensAsync(context: Readonly<Context>): Promise<number> {
-  const counts = await Promise.all([context.systemPrompt ?? "", ...(context.tools ?? []), ...context.messages].map(estimateTokenValueAsync));
+export async function estimateUsageInputTokensAsync(context: Readonly<Context>, signal?: AbortSignal): Promise<number> {
+  const counts = await Promise.all([context.systemPrompt ?? "", ...(context.tools ?? []), ...context.messages].map(value => estimateTokenValueAsync(value, signal)));
   return counts.reduce((sum, count) => sum + count, 0);
 }
 

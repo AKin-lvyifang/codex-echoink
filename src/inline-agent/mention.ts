@@ -1,7 +1,7 @@
 import { userFacingErrorText } from "../core/error-copy";
 import { ownedDiv, ownedSpan, ownedEl } from "../ui/owned-dom";
 import { isImeKeyEvent } from "../ui/ime-composition";
-import { Prec, StateEffect, StateField, type EditorState, type Extension, type Transaction } from "@codemirror/state";
+import { Prec, StateEffect, StateField, type EditorState, type Extension, type Text, type Transaction } from "@codemirror/state";
 import { syntaxTree } from "@codemirror/language";
 import { Decoration, EditorView, ViewPlugin, WidgetType, showTooltip, type DecorationSet, type Tooltip } from "@codemirror/view";
 import { editorInfoField, editorLivePreviewField, Notice, Platform, setIcon, type App, type Plugin } from "obsidian";
@@ -37,7 +37,7 @@ export interface InlineMentionDraft {
   pending: boolean;
 }
 interface Candidate extends InlineMentionMatch { agents: readonly AgentDefinition[]; index: number }
-interface MentionState { drafts: readonly InlineMentionDraft[]; candidate: Candidate | null; composing: boolean; document: string; path: string | undefined }
+interface MentionState { drafts: readonly InlineMentionDraft[]; candidate: Candidate | null; composing: boolean; document: Text | null; path: string | undefined }
 type MentionAction = { kind: "select"; draft: InlineMentionDraft } | { kind: "close" } | { kind: "move"; delta: number }
   | { kind: "composition"; active: boolean } | { kind: "pending"; id: number; pending: boolean } | { kind: "remove"; id: number };
 const action = StateEffect.define<MentionAction>();
@@ -96,19 +96,26 @@ export function inlineMentionAllowed(document: string, at: number): boolean {
   return !ticks && !brackets && !destination && !angle;
 }
 
-export function findInlineMention(document: string, cursor: number, trigger: string): InlineMentionMatch | null {
-  if (!trigger || /\s/u.test(trigger) || cursor < 0 || cursor > document.length) return null;
-  const from = document.lastIndexOf(trigger, cursor - trigger.length);
-  if (from < 0 || from + trigger.length > cursor || document.slice(from, cursor).includes("\n")) return null;
-  if (!inlineMentionAllowed(document, from)) return null;
-  return { from, to: cursor, query: document.slice(from + trigger.length, cursor) };
+function mentionOnLine(line: string, cursor: number, trigger: string): InlineMentionMatch | null {
+  if (!trigger || /\s/u.test(trigger)) return null;
+  const from = line.lastIndexOf(trigger, cursor - trigger.length);
+  return from < 0 || from + trigger.length > cursor ? null : { from, to: cursor, query: line.slice(from + trigger.length, cursor) };
 }
 
-export function inlineDraftText(document: string, draft: InlineMentionDraft): string | null {
+export function findInlineMention(document: string, cursor: number, trigger: string): InlineMentionMatch | null {
+  if (cursor < 0 || cursor > document.length) return null;
+  const lineStart = cursor === 0 ? 0 : document.lastIndexOf("\n", cursor - 1) + 1;
+  const match = mentionOnLine(document.slice(lineStart, cursor), cursor - lineStart, trigger);
+  if (!match || !inlineMentionAllowed(document, lineStart + match.from)) return null;
+  return { ...match, from: lineStart + match.from, to: cursor };
+}
+
+export function inlineDraftText(document: string | Text, draft: InlineMentionDraft): string | null {
   const prefix = `${draft.trigger}${draft.agentName}`;
   if (draft.from < 0 || draft.to > document.length || draft.to < draft.from + prefix.length) return null;
-  if (document.slice(draft.from, draft.from + prefix.length) !== prefix) return null;
-  const body = document.slice(draft.from + prefix.length, draft.to);
+  const text = typeof document === "string" ? document.slice(draft.from, draft.to) : document.sliceString(draft.from, draft.to);
+  if (!text.startsWith(prefix)) return null;
+  const body = text.slice(prefix.length);
   return body && !/^\s/u.test(body) ? null : body.replace(/^[ \t]/u, "");
 }
 
@@ -118,7 +125,7 @@ export function mapInlineDraft(draft: InlineMentionDraft, tr: Transaction): Inli
   const selection = tr.startState.selection.main;
   const grows = selection.empty && selection.head === draft.to && tr.isUserEvent("input");
   const mapped = { ...draft, from: tr.changes.mapPos(draft.from, 1), to: tr.changes.mapPos(draft.to, grows ? 1 : -1) };
-  return inlineDraftText(tr.newDoc.toString(), mapped) === null ? null : mapped;
+  return inlineDraftText(tr.newDoc, mapped) === null ? null : mapped;
 }
 
 export function inlineMentionKeyAction(event: Pick<KeyboardEvent, "key" | "isComposing" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">, composing: boolean): "previous" | "next" | "select" | "close" | null {
@@ -142,19 +149,30 @@ export class InlineMentionController {
 
   constructor(private readonly host: InlineMentionHost) {
     this.field = StateField.define<MentionState>({
-      create: state => ({ drafts: [], candidate: null, composing: false, document: state.doc.toString(), path: state.field(editorInfoField, false)?.file?.path }),
+      create: state => ({ drafts: [], candidate: null, composing: false, document: null, path: state.field(editorInfoField, false)?.file?.path }),
       update: (previous, tr) => {
         const path = tr.state.field(editorInfoField, false)?.file?.path;
-        if (this.disposed || !this.enabled(tr.state) || path !== previous.path) return { drafts: [], candidate: null, composing: false, document: tr.newDoc.toString(), path };
-        let drafts = previous.drafts.map(draft => mapInlineDraft(draft, tr)).filter((draft): draft is InlineMentionDraft => draft !== null);
+        const empty = !previous.drafts.length && !previous.candidate && !previous.composing;
+        if (this.disposed || !this.enabled(tr.state) || path !== previous.path) {
+          return empty && path === previous.path ? previous : { drafts: [], candidate: null, composing: false, document: null, path };
+        }
+        let drafts = previous.drafts;
+        if (drafts.length && tr.docChanged) drafts = drafts.map(draft => mapInlineDraft(draft, tr)).filter((draft): draft is InlineMentionDraft => draft !== null);
         let candidate = previous.candidate, composing = previous.composing;
         if (tr.docChanged || tr.selection) {
           const selection = tr.state.selection.main;
           const typing = tr.docChanged && tr.isUserEvent("input");
-          const match = selection.empty && (candidate || typing) ? findInlineMention(tr.newDoc.toString(), selection.head, this.host.trigger()) : null;
-          const agents = match ? this.host.agents().filter(agent => agent.name.toLocaleLowerCase().startsWith(match.query.toLocaleLowerCase())) : [];
+          let match: InlineMentionMatch | null = null;
+          if (selection.empty && (candidate || typing)) {
+            const line = tr.newDoc.lineAt(selection.head);
+            const local = mentionOnLine(line.text, selection.head - line.from, this.host.trigger());
+            if (local) match = { ...local, from: line.from + local.from, to: selection.head };
+          }
+          const query = match?.query.toLocaleLowerCase() ?? "";
+          const agents = match ? this.host.agents().filter(agent => agent.name.toLocaleLowerCase().startsWith(query)) : [];
           const occupied = match && drafts.some(draft => match.from >= draft.from && match.from < draft.to);
           candidate = match && agents.length && !occupied && !excludedSyntax(tr.state, match.from)
+            && inlineMentionAllowed(tr.newDoc.sliceString(0, match.from), match.from)
             ? { ...match, agents, index: candidate?.from === match.from ? Math.min(candidate.index, agents.length - 1) : 0 } : null;
         }
         for (const effect of tr.effects) {
@@ -167,7 +185,8 @@ export class InlineMentionController {
           if (value.kind === "pending") drafts = drafts.map(draft => draft.id === value.id ? { ...draft, pending: value.pending } : draft);
           if (value.kind === "remove") drafts = drafts.filter(draft => draft.id !== value.id);
         }
-        return { drafts, candidate: composing ? null : candidate, composing, document: tr.newDoc.toString(), path };
+        if (empty && !drafts.length && !candidate && !composing) return previous;
+        return { drafts, candidate: composing ? null : candidate, composing, document: drafts.length ? tr.newDoc : null, path };
       },
       provide: field => [
         EditorView.decorations.from(field, value => this.decorations(value)),
@@ -243,16 +262,18 @@ export class InlineMentionController {
   }
 
   private decorations(value: MentionState): DecorationSet {
+    const { document } = value;
+    if (!document) return Decoration.none;
     const ranges: ReturnType<Decoration["range"]>[] = [];
     for (const draft of value.drafts) {
       const agent = this.host.agents().find(item => item.id === draft.agentId);
       ranges.push(Decoration.mark({ class: "echoink-inline-input" }).range(draft.from, draft.to));
       ranges.push(Decoration.mark({ class: "echoink-inline-input-name" }).range(draft.from + draft.trigger.length, draft.from + draft.trigger.length + draft.agentName.length));
-      const lastLineStart = Math.max(draft.from + draft.trigger.length + draft.agentName.length, value.document.lastIndexOf("\n", draft.to - 1) + 1);
-      const tail = /\S(?=[ \t]*$)/u.exec(value.document.slice(lastLineStart, draft.to));
+      const lastLineStart = Math.max(draft.from + draft.trigger.length + draft.agentName.length, document.lineAt(draft.to).from);
+      const tail = /\S(?=[ \t]*$)/u.exec(document.sliceString(lastLineStart, draft.to));
       if (tail) ranges.push(Decoration.mark({ class: "echoink-inline-input-tail" }).range(lastLineStart + tail.index, draft.to));
       ranges.push(Decoration.widget({ widget: new MentionAvatar(agent), side: -1 }).range(draft.from));
-      ranges.push(Decoration.widget({ widget: new MentionSend(draft.id, draft.pending || value.composing, !inlineDraftText(value.document, draft)?.trim(), (view, id) => { void this.send(view, id); }), side: 1 }).range(draft.to));
+      ranges.push(Decoration.widget({ widget: new MentionSend(draft.id, draft.pending || value.composing, !inlineDraftText(document, draft)?.trim(), (view, id) => { void this.send(view, id); }), side: 1 }).range(draft.to));
     }
     return Decoration.set(ranges, true);
   }

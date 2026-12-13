@@ -7,8 +7,8 @@ import { runErrors } from "../../run-reports/recent-errors";
 import { interruptionErrorDetail } from "../../agents/task-interruption-copy";
 import { knownAgentCapabilityDenial } from "../../agents/capability-denial";
 import { freezeInlineModelRequest, inlineProposalContextContent, INLINE_PROPOSAL_SYSTEM_PROMPT, parseInlineModelOutput, type InlineModelRequest, type InlineModelOutput } from "../../inline-agent/protocol";
-import { estimateTokenValue } from "../usage/token-estimator";
-import { assertGenerationInputBudget, freezeGenerationRequest, generationModelPrompt, GENERATION_REQUEST_ENTRY, GENERATION_RESULT_ENTRY } from "../../generation/request";
+import { countTextTokensAsync } from "../usage/token-estimator";
+import { assertGenerationInputBudgetAsync, freezeGenerationRequest, generationModelPrompt, GENERATION_REQUEST_ENTRY, GENERATION_RESULT_ENTRY } from "../../generation/request";
 import { GenerationOutputValidationError, prepareGenerationOutput } from "../../generation/output";
 import { GENERATION_ATTEMPT_ENTRY, GENERATION_STAGE_ENTRY, projectGenerationEntries } from "../../generation/projection";
 import type { GenerationAttempt, GenerationRequest } from "../../generation/types";
@@ -62,6 +62,7 @@ import type { FileProductRunStore } from "./file-product-run-store";
 import {
   PiChatUiProjector,
   piEntryIdFromProjectedMessageId,
+  piRuntimeMessageKeyFromProjectedMessageId,
   projectSavedAnswerNotes,
   piKnowledgeToolDisplayMetadata,
   type PiChatUiMessageDecoration,
@@ -1213,16 +1214,7 @@ export class PiNativeConversationRuntime {
     conversationId: string
   ): Promise<PiConversationSupportState> {
     this.assertReady();
-    const catalog = await this.requireCatalogConversation(conversationId);
-    return {
-      catalog,
-      diagnostics: [
-        ...(await this.catalog.diagnostics(conversationId))
-      ],
-      drafts: [
-        ...(await this.catalog.drafts(conversationId))
-      ]
-    };
+    return await readDurablePiConversationSupportState(this.catalog, conversationId);
   }
 
   async discardDraft(
@@ -1916,7 +1908,11 @@ export class PiNativeConversationRuntime {
           active.session.setAutoCompactionEnabled(false);
         }
         const inputBudget = active.generationInputBudget ?? calculatePiEffectiveInputBudget({ contextWindow: active.session.model!.contextWindow, maxOutputReserve: active.session.model!.maxTokens }).effectiveInputBudget;
-        const tokens = estimateTokenValue(INLINE_PROPOSAL_SYSTEM_PROMPT) + estimateTokenValue(inlineProposalContextContent(execution.inlineProposal.request)) + estimateTokenValue(request.text);
+        const signal = execution.knowledgeAbort.signal;
+        const counts = await Promise.all([INLINE_PROPOSAL_SYSTEM_PROMPT, inlineProposalContextContent(execution.inlineProposal.request), request.text]
+          .map(text => countTextTokensAsync(text, signal)));
+        assertPiSubmissionActive(signal);
+        const tokens = counts.reduce((sum, count) => sum + count, 0);
         if (tokens + 1024 > inputBudget) throw new Error("正文长度已超出当前模型的处理上限，未发送。请缩小正文，或更换处理上限更高的模型。");
       } else if (execution.generation) {
         if (!this.options.generation || mode === "plan" || permission === "read-only" || englishDiarySourcePath || pdfTaskRequest || noteMentions.length || documents.length || promptImages.length || request.skillPath) throw new Error("生成需要独立的资料选择、Agent 模式和可写权限。");
@@ -1932,7 +1928,8 @@ export class PiNativeConversationRuntime {
         execution.generation.assessment = await this.options.generation.prepare(execution.generation.request, this.generationIdentity(active, execution));
         const inputBudget = active.generationInputBudget ?? calculatePiEffectiveInputBudget({ contextWindow: active.session.model!.contextWindow, maxOutputReserve: active.session.model!.maxTokens }).effectiveInputBudget;
         execution.generation.inputBudget = inputBudget;
-        assertGenerationInputBudget(execution.generation.request, execution.generation.assessment.sources, inputBudget, generationModelPrompt(execution.generation.request, request.text), undefined, execution.generation.assessment.drawingSchema);
+        await assertGenerationInputBudgetAsync(execution.generation.request, execution.generation.assessment.sources, inputBudget, generationModelPrompt(execution.generation.request, request.text), undefined, execution.generation.assessment.drawingSchema, execution.knowledgeAbort.signal);
+        assertPiSubmissionActive(execution.knowledgeAbort.signal);
         await this.setGenerationStage(active, execution, "writing");
       } else if (englishDiarySourcePath) {
         active.knowledgeTurnContext = null;
@@ -3131,44 +3128,54 @@ export class PiNativeConversationRuntime {
       }
       await execution.settlementBarrier.promise;
     }
+    await this.finishConversationRelease(conversationId, active, releaseErrors);
+  }
+
+  private async finishConversationRelease(
+    conversationId: string, active: ActiveConversation, releaseErrors: unknown[], stillIdle?: () => boolean
+  ): Promise<boolean> {
     try {
       await active.session.settingsManager.flush();
     } catch (error) {
       releaseErrors.push(error);
     }
-    try {
-      active.unsubscribe();
-    } catch (error) {
-      releaseErrors.push(error);
+    // A new turn can start while settings are flushing. Teardown from this
+    // point is synchronous and may only touch the original session.
+    const release = this.active.get(conversationId) === active && (!stillIdle || stillIdle());
+    if (release) {
+      try {
+        active.unsubscribe();
+      } catch (error) {
+        releaseErrors.push(error);
+      }
+      try {
+        active.session.dispose();
+      } catch (error) {
+        releaseErrors.push(error);
+      }
+      this.active.delete(conversationId);
     }
-    try {
-      active.session.dispose();
-    } catch (error) {
-      releaseErrors.push(error);
-    }
-    this.active.delete(conversationId);
     if (releaseErrors.length > 0) {
       throw combinedOperationError(
         releaseErrors,
         `Conversation ${conversationId} release failed`
       );
     }
+    return release;
   }
 
-  async releaseConversationIfIdle(conversationId: string): Promise<boolean> {
+  isConversationBusy(conversationId: string): boolean {
     const active = this.active.get(conversationId);
-    if (
-      !active
-      || this.submitting.has(conversationId)
-      || this.activating.has(conversationId)
-      || active.currentRun
-      || active.pendingSettlement
-      || active.session.isStreaming
-    ) {
-      return false;
-    }
-    await this.releaseConversation(conversationId);
-    return true;
+    return this.submitting.has(conversationId) || this.activating.has(conversationId)
+      || this.recoveringConversations.has(conversationId)
+      || !!(active?.currentRun || active?.pendingSettlement || active?.session.isStreaming);
+  }
+
+  async releaseConversationIfIdle(conversationId: string, current?: () => boolean): Promise<boolean> {
+    const active = this.active.get(conversationId);
+    const idle = () => !this.isConversationBusy(conversationId) && current?.() !== false;
+    if (!active || !idle()) return false;
+    return await this.finishConversationRelease(conversationId, active, [], idle);
   }
 
   async shutdown(): Promise<void> {
@@ -3893,7 +3900,8 @@ export class PiNativeConversationRuntime {
               await port.assertContinuation?.(generation.request, this.generationIdentity(active, execution));
               assertPiSubmissionActive(execution.knowledgeAbort.signal);
               const retryText = generationModelPrompt(generation.request);
-              assertGenerationInputBudget(generation.request, assessment.sources, generation.inputBudget!, retryText, attempt, assessment.drawingSchema);
+              await assertGenerationInputBudgetAsync(generation.request, assessment.sources, generation.inputBudget!, retryText, attempt, assessment.drawingSchema, execution.knowledgeAbort.signal);
+              assertPiSubmissionActive(execution.knowledgeAbort.signal);
               generation.attempt = attempt;
               await this.setGenerationStage(active, execution, "writing");
               assertPiSubmissionActive(execution.knowledgeAbort.signal);
@@ -3969,7 +3977,8 @@ export class PiNativeConversationRuntime {
               await port.assertContinuation?.(generation.request, this.generationIdentity(active, execution));
               assertPiSubmissionActive(execution.knowledgeAbort.signal);
               const retryText = generationModelPrompt(generation.request);
-              assertGenerationInputBudget(generation.request, assessment.sources, generation.inputBudget!, retryText, attempt);
+              await assertGenerationInputBudgetAsync(generation.request, assessment.sources, generation.inputBudget!, retryText, attempt, undefined, execution.knowledgeAbort.signal);
+              assertPiSubmissionActive(execution.knowledgeAbort.signal);
               generation.attempt = attempt;
               await this.setGenerationStage(active, execution, "writing");
               assertPiSubmissionActive(execution.knowledgeAbort.signal);
@@ -5675,11 +5684,27 @@ export class PiNativeConversationRuntime {
       occurredAt
     };
     const publish = async (published: Readonly<PiChatRuntimeEvent>) => {
+      if (published.type === "model_progress") {
+        const projection = active.projection;
+        const running = projection.runState === "running" || projection.runState === "finalizing";
+        if (projection.piSessionId === published.piSessionId
+          && (!running || !projection.productRunId || projection.productRunId === published.productRunId)) {
+          if (!projection.productRunId || !running) projection.productRunId = published.productRunId;
+          if (projection.activeLeafId === null && published.activeLeafId !== null) projection.activeLeafId = published.activeLeafId;
+          if (Number.isFinite(published.occurredAt) && published.occurredAt >= 0) projection.updatedAt = Math.max(projection.updatedAt, published.occurredAt);
+        }
+        await execution.channel.emit(published);
+        return;
+      }
       active.projection = this.projector.projectRuntimeEvent({
         current: active.projection,
-        event: published
+        event: published,
+        ownsIntermediateView: true
       });
-      hideInternalSkillPromptPrefixes(active.projection);
+      const tail = active.projection.messages.at(-1);
+      if (published.type !== "message_update" || tail?.role !== "assistant" || piRuntimeMessageKeyFromProjectedMessageId(tail.id) !== published.messageKey) {
+        hideInternalSkillPromptPrefixes(active.projection);
+      }
       if (published.type.startsWith("tool_execution_")) {
         active.projection = this.projector.decorateToolProductState(
           active.projection,
@@ -5790,6 +5815,7 @@ export class PiNativeConversationRuntime {
     const contextLedger = latestPiContextLedger(
       active.sessionManager.getBranch()
     );
+    const { diagnostics, drafts } = await readDurablePiConversationSupportState(this.catalog, active.catalog.conversationId);
     return {
       catalog: active.catalog,
       activeLeafId: active.projection.activeLeafId,
@@ -5797,10 +5823,8 @@ export class PiNativeConversationRuntime {
         ...message,
         ...(message.approval ? { approval: { ...message.approval } } : {})
       })),
-      diagnostics: await this.catalog.diagnostics(
-        active.catalog.conversationId
-      ),
-      drafts: await this.catalog.drafts(active.catalog.conversationId),
+      diagnostics,
+      drafts,
       ...(contextLedger ? { contextLedger } : {})
     };
   }
@@ -6097,6 +6121,19 @@ export async function recordDurablePiAnswerSave(input: {
   });
 }
 
+export async function readDurablePiConversationSupportState(
+  catalog: FileConversationCatalog, conversationId: string
+): Promise<PiConversationSupportState> {
+  const support = await catalog.readSupportState(conversationId);
+  if (!support) {
+    throw new PiNativeConversationRuntimeError(
+      "conversation_not_found",
+      `Conversation ${conversationId} 不存在`
+    );
+  }
+  return support;
+}
+
 /**
  * Rebuild the durable UI projection without constructing AgentSession or any
  * Provider/model runtime. Both the local-data service and the production
@@ -6106,13 +6143,7 @@ export async function recordDurablePiAnswerSave(input: {
 export async function readDurablePiConversationProjection(
   options: ReadDurablePiConversationProjectionOptions
 ): Promise<PiConversationProjection> {
-  const catalog = await options.catalog.get(options.conversationId);
-  if (!catalog) {
-    throw new PiNativeConversationRuntimeError(
-      "conversation_not_found",
-      `Conversation ${options.conversationId} 不存在`
-    );
-  }
+  const { catalog, diagnostics, drafts } = await readDurablePiConversationSupportState(options.catalog, options.conversationId);
   const now = options.now ?? Date.now;
   const projector = options.projector ?? new PiChatUiProjector();
   const opened = await openDurableConversationSession({
@@ -6125,8 +6156,6 @@ export async function readDurablePiConversationProjection(
   });
   const runs = await options.productRuns.list(options.conversationId);
   const last = runs.at(-1);
-  const diagnostics = await options.catalog.diagnostics(options.conversationId);
-  const drafts = await options.catalog.drafts(options.conversationId);
   const toolProductState = await options.loadToolProductState?.({
     conversationId: catalog.conversationId,
     piSessionId: catalog.piSessionId

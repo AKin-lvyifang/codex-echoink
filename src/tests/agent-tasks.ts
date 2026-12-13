@@ -1,3 +1,6 @@
+import { taskPreviewIntersections } from "./visible-card-observer";
+import { bindRowGroups } from "../ui/variable-row-groups";
+import { VisibleCards } from "../ui/visible-cards";
 import { installObsidianDom } from "./obsidian-dom";
 import { runTaskCardDenialTests } from "./task-card-denial";
 import { PiTurnInteractionBroker } from "../plugin/pi-turn-interaction-broker";
@@ -14,10 +17,11 @@ import { synchronizeLegacyAgentIdentity } from "../agents/migration";
 import { TaskNavigationState, consumeAcceptedTaskDraft } from "../ui/codex-view/task-navigation-state";
 import { agentTaskCounts, groupAgentTasks, localDateLabel, taskActivityAt, taskCardHintSummary, taskSummary, taskStateLabel } from "../agents/task-presentation";
 import { animateTaskDetailEntry, renderTaskDetailHeader } from "../ui/codex-view/task-detail";
-import { renderAgentTaskList } from "../ui/codex-view/task-list";
+import { disposeAgentTaskListWindow, renderAgentTaskList, restoreAgentTaskListPosition } from "../ui/codex-view/task-list";
+import { TaskPreviews, type TaskPreviewRequest } from "../ui/codex-view/task-previews";
 import { InteractionDockController } from "../ui/codex-view/interaction-dock";
 import { CodexMessageListRenderer } from "../ui/codex-view/message-list";
-import { disposeOriginControls } from "../settings/origin-controls";
+import { createOriginButton, createStaticOriginButton, disposeOriginControls } from "../settings/origin-controls";
 import { prepareDocument } from "./settings-search-dom";
 import { createAgentRunFixture } from "./agent-runs";
 import { addComposerNoteMentionSelection, composerNoteMentionSelections } from "../ui/codex-view/note-mentions";
@@ -57,10 +61,14 @@ export async function runAgentTaskTests(root: string): Promise<void> {
     descriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
     Object.defineProperty(globalThis, key, { value: (dom.window as any)[key], configurable: true });
   }
-  prepareDocument(dom.window as any);
+  const domHarness = prepareDocument(dom.window as any);
   const f = await createAgentRunFixture(path.join(root, "runtime"), createHost);
   f.plugin.app.vault = { getRoot: () => ({ children: [] }), getAbstractFileByPath: () => null };
   try {
+    moveTaskListBetweenWindows(dom.window.document);
+    await previewVisibility(dom.window.document, f.settings.agentRegistry.agents.find(agent => agent.id === "sol")!);
+    await windowedTaskList(dom.window.document, f.settings.agentRegistry.agents.find(agent => agent.id === "sol")!, domHarness.flush);
+    await taskCatalogSnapshot(f);
     await runTaskCardDenialTests(f, dom.window.document);
     await maintenanceDisplayProjection(f, dom.window.document);
     await pluginRemovalApprovalPresentation(path.join(root, "delete-approval-source"));
@@ -75,6 +83,293 @@ export async function runAgentTaskTests(root: string): Promise<void> {
     await f.service.dispose(); await f.runtime.shutdown(); f.approvalBroker.dispose();
     disposeOriginControls(dom.window.document.body); dom.window.close();
     for (const [key, descriptor] of descriptors) if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key);
+  }
+}
+
+function moveTaskListBetweenWindows(doc: Document): void {
+  const other = new JSDOM("<body></body>", { pretendToBeVisual: true });
+  const target = other.window.document;
+  const first = taskPreviewIntersections(doc), second = taskPreviewIntersections(target);
+  const viewport = doc.body.createDiv(), list = viewport.createDiv();
+  const moved = new Set<(win: Window) => void>();
+  list.onWindowMigrated = callback => { moved.add(callback); return () => moved.delete(callback); };
+  list.getClientRects = () => [{ height: 200 }] as unknown as DOMRectList;
+  const groups = bindRowGroups(list, Array.from({ length: 96 }, (_, i) => i), (parent, items) => {
+    parent.textContent = items.join(",");
+  }, { viewport, estimate: 40 });
+  const block = list.children[4] as HTMLElement;
+  block.dataset.task = "middle";
+  const card = list.createDiv({ attr: { "data-task": "preview" } });
+  const previews = new VisibleCards(list, "[data-task]", [card], () => {});
+  try {
+    const stale = first.defer("middle", "preview");
+    target.body.append(viewport);
+    for (const listener of moved) listener(target.defaultView!);
+    stale();
+    assert.equal(block.textContent, "", "late events from the old pop-out cannot mount rows");
+    assert.deepEqual([...previews.current()], []);
+    second.reveal("middle", "preview");
+    assert.match(block.textContent, /^48,49,50,/u, "the new window loads offscreen tasks on arrival");
+    assert.deepEqual([...previews.current()], [card]);
+    doc.body.append(viewport);
+    for (const listener of moved) listener(doc.defaultView!);
+    assert.deepEqual([...previews.current()], [], "visibility is measured again in the original window");
+    first.reveal("preview");
+    assert.deepEqual([...previews.current()], [card]);
+  } finally {
+    groups.dispose(); previews.dispose();
+    first.dispose(); second.dispose(); viewport.remove(); other.window.close();
+  }
+  assert.equal(moved.size, 0);
+}
+
+async function previewVisibility(doc: Document, agent: import("../agents/types").AgentDefinition): Promise<void> {
+  const intersections = taskPreviewIntersections(doc), preview = new TaskPreviews();
+  const root = doc.body.createDiv();
+  const entries = ["one", "two", "three", "offscreen"].map(id => task(id, { taskStatus: "completed", unreadAnswerAt: 1 }));
+  const calls: string[] = [], releases = new Map(entries.map(entry => [entry.conversationId, latch()]));
+  let action = "";
+  const settle = () => new Promise<void>(resolve => doc.defaultView!.setTimeout(resolve, 0));
+  try {
+    renderAgentTaskList(root, agent, entries, [], { onTask(id) { action = id; }, onEdit() {} });
+    const list = root.querySelector<HTMLElement>(".echoink-task-list-items")!;
+    list.getClientRects = () => [{ height: 200 }] as unknown as DOMRectList;
+    const one = list.querySelector<HTMLButtonElement>('[data-task-id="one"]')!;
+    const requests = new Map(entries.map(entry => [entry.conversationId, {
+      key: "en:1", async read() {
+        calls.push(entry.conversationId);
+        await releases.get(entry.conversationId)!.promise;
+        return `Summary for ${entry.conversationId}`;
+      }
+    }] satisfies [string, TaskPreviewRequest]));
+    preview.observe(list, 1, requests);
+    assert.deepEqual(calls, [], "mounting an offscreen task does not open its history");
+    intersections.reveal("one", "two", "three");
+    assert.deepEqual(calls, ["one", "two"], "visible previews are bounded");
+    list.scrollTop = 72;
+    one.focus();
+    releases.get("one")!.resolve();
+    await settle();
+    assert.deepEqual(calls, ["one", "two", "three"]);
+    assert.equal(list.querySelector('[data-task-id="one"]'), one, "the preview updates only the original card");
+    assert.equal(doc.activeElement, one);
+    assert.equal(list.scrollTop, 72);
+    assert.match(one.getAttribute("aria-label")!, /Summary for one/);
+    assert.match(one.getAttribute("aria-description")!, /有新结果/);
+    one.click(); assert.equal(action, "one");
+    root.hidden = true;
+    releases.get("two")!.resolve();
+    await settle();
+    assert.equal(preview.get("two", "en:1"), undefined, "hiding the list discards an in-flight result");
+    preview.pause();
+    releases.get("three")!.resolve();
+    await settle();
+    assert.equal(preview.get("three", "en:1"), undefined, "leaving the list discards an in-flight result");
+    assert.deepEqual(calls, ["one", "two", "three"], "offscreen tasks never ran in the background");
+    root.hidden = false;
+    one.blur();
+    preview.observe(list, 2, requests);
+    const staleVisibility = intersections.defer("offscreen");
+    preview.observe(list, 2, requests);
+    staleVisibility();
+    assert.deepEqual(calls, ["one", "two", "three"], "an observer callback queued before rebinding the same list cannot start an old read");
+  } finally {
+    preview.dispose(); intersections.dispose(); disposeOriginControls(root); root.remove();
+  }
+}
+
+async function taskCatalogSnapshot(f: any): Promise<void> {
+  const originalRead = f.catalog.readDocument, sessions = f.settings.sessions;
+  const original = await readFile(f.catalog.filePath, "utf8");
+  let reads = 0;
+  f.catalog.readDocument = function () { reads++; return originalRead.call(this); };
+  try {
+    const listed = await f.catalog.readSupportState("A");
+    assert.equal(reads, 1);
+    assert.equal(listed.catalog.title, "A");
+    reads = 0;
+    const projection = await f.runtime.readProjection("A");
+    assert.equal(projection.catalog.title, "A");
+    assert.equal(reads, 1, "opening an offline task reads one consistent catalog snapshot");
+    const external = JSON.parse(original);
+    external.entries.find((entry: any) => entry.conversationId === "A").title = "External title";
+    await writeFile(f.catalog.filePath, JSON.stringify(external));
+    assert.equal((await f.catalog.readSupportState("A")).catalog.title, "External title");
+    f.settings.sessions = [];
+    reads = 0;
+    assert.equal((await f.plugin.listPiConversations()).find((entry: any) => entry.conversationId === "A").title, "External title");
+    assert.equal(reads, 1, "list and task sync share the single current disk snapshot");
+    await writeFile(f.catalog.filePath, "{ malformed catalog");
+    await assert.rejects(f.catalog.readSupportState("A"), { code: "store-corrupt" });
+  } finally {
+    await writeFile(f.catalog.filePath, original);
+    f.catalog.readDocument = originalRead; f.settings.sessions = sessions;
+  }
+}
+
+async function windowedTaskList(doc: Document, agent: import("../agents/types").AgentDefinition, frame: () => Promise<void>): Promise<void> {
+  const root = doc.body.createDiv(), buttons = doc.body.createDiv();
+  const win = doc.defaultView!, existingObserver = win.ResizeObserver;
+  let resize: ResizeObserverCallback | undefined;
+  win.ResizeObserver = class {
+    constructor(callback: ResizeObserverCallback) { resize = callback; }
+    observe() {}
+    disconnect() { resize = undefined; }
+  } as unknown as typeof ResizeObserver;
+  const entries = Array.from({ length: 500 }, (_, index) => task(`window-${index}`, {
+    taskStatus: index ? "completed" : "interrupted", updatedAt: 1_700_000_000_000 - index * 3_600_000, unreadAnswerAt: index === 0 ? 1 : undefined
+  }));
+  const mounted = () => [...root.querySelectorAll<HTMLButtonElement>("[data-task-id]")];
+  let selected = "", menu = "";
+  try {
+    const styles = { cls: "echoink-task-card", attr: { type: "button", "data-test": "styles" } };
+    const attributes = (button: HTMLButtonElement) => Object.fromEntries(Array.from(button.attributes, attr => [attr.name, attr.value]));
+    assert.deepEqual(attributes(createStaticOriginButton(buttons, styles)), attributes(createOriginButton(buttons, styles)));
+    const actions = { onTask(id: string) { selected = id; }, onEdit() {}, onTaskMenu(_event: MouseEvent, id: string) { menu = id; } };
+    renderAgentTaskList(root, agent, entries, [], actions, Date.now(), "en");
+    const canvas = root.querySelector<HTMLElement>(".echoink-task-window-canvas")!;
+    const list = root.querySelector<HTMLElement>(".echoink-task-list-items")!;
+    Object.defineProperty(list, "clientHeight", { value: 420 });
+    assert.ok(mounted().length < 25 && mounted().length > 1);
+    const first = mounted()[0];
+    assert.equal(first.dataset.taskId, "window-0");
+    assert.equal(first.getAttribute("aria-posinset"), "1");
+    assert.equal(first.getAttribute("aria-setsize"), "500");
+    assert.match(first.getAttribute("aria-description")!, /new result/);
+    assert.equal(root.querySelector(".echoink-task-group-label")?.textContent, "In progress");
+    first.click();
+    first.dispatchEvent(new win.MouseEvent("contextmenu", { bubbles: true }));
+    assert.equal(selected, "window-0"); assert.equal(menu, "window-0");
+    first.focus();
+    list.scrollTop = parseFloat(canvas.style.height) / 2;
+    list.dispatchEvent(new win.Event("scroll"));
+    await frame();
+    assert.equal(doc.activeElement, first);
+    assert.ok(mounted().some(card => Number(card.getAttribute("aria-posinset")) > 215));
+    const previous = mounted().at(-1)!;
+    const next = Number(previous.getAttribute("aria-posinset")) + 1;
+    previous.focus();
+    const tab = new win.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    previous.dispatchEvent(tab);
+    assert.equal(tab.defaultPrevented, true);
+    assert.equal(doc.activeElement?.getAttribute("aria-posinset"), String(next), "Tab crosses the current rendered window");
+    const reverse = mounted()[0];
+    const prior = Number(reverse.getAttribute("aria-posinset")) - 1;
+    reverse.focus();
+    const shiftTab = new win.KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true });
+    reverse.dispatchEvent(shiftTab);
+    assert.equal(shiftTab.defaultPrevented, true);
+    assert.equal(doc.activeElement?.getAttribute("aria-posinset"), String(prior), "Shift+Tab can return through an earlier window");
+    restoreAgentTaskListPosition(root, parseFloat(canvas.style.height) - list.clientHeight, "window-499");
+    assert.equal(doc.activeElement?.getAttribute("aria-posinset"), "500");
+    assert.ok(mounted().some(card => card.dataset.taskId === "window-499"));
+    const oldHeight = parseFloat(canvas.style.height);
+    const sample = canvas.querySelector<HTMLElement>('div[aria-hidden] button')!;
+    sample.getBoundingClientRect = () => ({ height: 82 } as DOMRect);
+    resize?.([], {} as ResizeObserver);
+    await frame();
+    assert.ok(parseFloat(canvas.style.height) > oldHeight, "the scroll extent follows the measured font/row size");
+    assert.equal(doc.activeElement?.getAttribute("aria-posinset"), "500");
+    disposeAgentTaskListWindow(root);
+    assert.equal(root.querySelector(".echoink-task-window-canvas"), null);
+    assert.equal(resize, undefined);
+  } finally {
+    disposeAgentTaskListWindow(root); disposeOriginControls(root); disposeOriginControls(buttons);
+    root.remove(); buttons.remove(); win.ResizeObserver = existingObserver;
+  }
+}
+
+export async function runTaskPreviewPerf(root: string, baseline: string | null): Promise<void> {
+  const dom = new JSDOM("<!doctype html><body></body>", { url: "https://local.test/", pretendToBeVisual: true });
+  installObsidianDom(dom.window);
+  for (const key of ["window", "document", "HTMLElement", "HTMLButtonElement", "Element", "Node", "MutationObserver", "navigator", "Event", "CustomEvent", "KeyboardEvent"]) {
+    Object.defineProperty(globalThis, key, { value: (dom.window as any)[key], configurable: true });
+  }
+  prepareDocument(dom.window as any);
+  dom.window.HTMLElement.prototype.getClientRects = () => [{ height: 200 }] as unknown as DOMRectList;
+  const intersections = taskPreviewIntersections(dom.window.document);
+  const f = await createAgentRunFixture(path.join(root, "runtime"), createHost);
+  f.plugin.app.vault = { getRoot: () => ({ children: [] }), getAbstractFileByPath: () => null };
+  f.plugin.getKnowledgeSurfaceService = () => null;
+  const entries = Array.from({ length: 99 }, (_, index) => task(`preview-${index}`, { updatedAt: 100 + index,
+    ...(index ? { taskStatus: "completed", taskCompletedAt: 100 + index } : { taskStatus: "interrupted", taskInterruptedAt: 100 }) }));
+  const settle = () => new Promise<void>(resolve => dom.window.setTimeout(resolve, 0));
+  async function measure(page: ReturnType<typeof defaultTaskWorkspace>["page"]) {
+    f.settings.sessions = [];
+    f.settings.activeSessionId = "";
+    f.settings.taskWorkspace = { ...defaultTaskWorkspace(), page };
+    const view: any = new CodexView({} as never, f.plugin);
+    view.register = () => undefined;
+    view.contentEl = dom.window.document.body.createDiv();
+    view.inputEl = dom.window.document.createElement("textarea");
+    let toolbarRenders = 0, readInterruptions = 0, initialMessageCount = 0, catalogListings = 0;
+    const reads: string[] = [];
+    f.plugin.listPiConversations = async () => { catalogListings++; return entries; };
+    f.plugin.listAgentTaskEntries = async (_includeDeleted: boolean, source?: Promise<readonly PiConversationCatalogEntry[]>) =>
+      await (source ?? f.plugin.listPiConversations());
+    view.renderToolbar = () => { toolbarRenders++; };
+    view.renderAttachments = () => undefined;
+    view.resetVirtualWindow = () => undefined;
+    view.closeComposerMenus = () => undefined;
+    view.renderMessages = ({ forceBottom }: { forceBottom: boolean }) => {
+      if (forceBottom) initialMessageCount = view.sessionById("preview-0")?.messages.length ?? 0;
+    };
+    f.plugin.readPiConversationProjection = async (id: string) => {
+      reads.push(id);
+      const entry = entries.find(item => item.conversationId === id)!;
+      const messages = Array.from({ length: id === "preview-0" ? 200 : 2 }, (_, index) => ({
+        id: `${id}-message-${index}`, role: index % 2 ? "assistant" : "user",
+        text: `Synthetic message ${index}`, createdAt: index + 1, status: "completed"
+      }));
+      return { catalog: entry, activeLeafId: null, messages, diagnostics: [], drafts: [] };
+    };
+    f.plugin.readTaskInterruption = async () => {
+      readInterruptions++;
+      return { taskId: "preview-0", at: 100, reason: "process_unknown", stage: "Synthetic", uncertainOperations: [] };
+    };
+    try {
+      const start = performance.now();
+      await view.onOpen();
+      await settle();
+      const opened = { durationMs: Math.round(performance.now() - start), catalogListings, projections: reads.length, readInterruptions, toolbarRenders, initialMessageCount };
+      if (!baseline) assert.equal(catalogListings, 1);
+      if (!baseline && page.kind === "detail") {
+        assert.deepEqual(reads, ["preview-0"]);
+        assert.equal(readInterruptions, 1);
+        assert.equal(initialMessageCount, 200);
+      }
+      if (page.kind === "list") {
+        const rendered = [...view.taskListEl.querySelectorAll("[data-task-id]")] as HTMLElement[];
+        assert.ok(baseline ? rendered.length === 99 : rendered.length < 25);
+        if (!baseline) assert.equal(reads.length, 0);
+        const visible = rendered.slice(0, 4).map(card => card.dataset.taskId!);
+        intersections.reveal(...visible);
+        await settle();
+        if (!baseline) assert.deepEqual([...reads].sort(), visible.sort());
+        return { opened, mountedCards: rendered.length, projectionsAfterFourVisible: reads.length };
+      }
+      return { opened, projectionsAfterFourVisible: reads.length };
+    } finally { await view.onClose(); view.contentEl.remove(); }
+  }
+  try {
+    const list = await measure({ kind: "list", agentId: "sol" });
+    const detail = await measure({ kind: "detail", taskId: "preview-0" });
+    const longRoot = dom.window.document.body.createDiv();
+    const completed = Array.from({ length: 2000 }, (_, index) => task(`long-${index}`, {
+      taskStatus: "completed", taskCompletedAt: 1_700_000_000_000 - index * 3_600_000, resultSummary: "Already recorded"
+    }));
+    function renderLong() {
+      const start = performance.now();
+      renderAgentTaskList(longRoot, f.settings.agentRegistry.agents.find(agent => agent.id === "sol")!, completed, [], { onTask() {}, onEdit() {} }, Date.now(), "en");
+      return { mountedCards: longRoot.querySelectorAll("[data-task-id]").length, durationMs: Math.round(performance.now() - start) };
+    }
+    let longList;
+    try { longList = { tasks: 2000, first: renderLong(), repeat: renderLong() }; }
+    finally { disposeAgentTaskListWindow(longRoot); disposeOriginControls(longRoot); longRoot.remove(); }
+    console.log(JSON.stringify({ implementation: baseline ?? "working tree", tasks: entries.length, list, detail, longList }));
+  } finally {
+    await f.service.dispose(); await f.runtime.shutdown(); f.approvalBroker.dispose();
+    intersections.dispose(); disposeOriginControls(dom.window.document.body); dom.window.close();
   }
 }
 
@@ -472,7 +767,28 @@ async function navigationAndSubmission(f: any, doc: Document): Promise<void> {
     assert.equal((await f.catalog.list()).length, before + 1, "detail send continues the original Conversation");
     assert.equal((await f.productRuns.list(originalId)).length, 2);
     await f.plugin.setPiConversationTaskMetadata(originalId, { taskStatus: "interrupted", taskInterruptedAt: Date.now() });
-    await view.reloadTaskCatalog(); await view.openTaskDetail(originalId);
+    await view.reloadTaskCatalog();
+    const previousRead = f.plugin.readTaskInterruption, recoveredRead = latch();
+    let interruptionReads = 0;
+    f.plugin.readTaskInterruption = async (id: string) => {
+      if (id === originalId && ++interruptionReads === 1) throw new Error("injected task interruption read failure");
+      try { return await previousRead.call(f.plugin, id); }
+      finally { if (id === originalId) recoveredRead.resolve(); }
+    };
+    const tick = () => new Promise<void>(resolve => doc.defaultView!.setTimeout(resolve, 0));
+    try {
+      await view.openTaskDetail(originalId); await tick();
+      assert.match(view.taskInterruptionEl.textContent, /未能读取中断记录|interruption details could not be read/u);
+      view.renderTaskInterruptionCard();
+      assert.equal(interruptionReads, 1, "renders within the same visit do not keep retrying a failed read");
+      await view.openAgentTaskList(created.agentId);
+      assert.equal(view.taskInterruption, undefined, "leaving detail releases the previous interruption");
+      assert.equal(view.taskInterruptionEl.childElementCount, 0, "the hidden card releases its actions");
+      await view.openTaskDetail(originalId); await recoveredRead.promise; await tick();
+      assert.equal(interruptionReads, 2, "reopening the same interrupted task retries its failed read");
+      assert.equal(view.taskInterruption?.info?.taskId, originalId);
+      assert.doesNotMatch(view.taskInterruptionEl.textContent, /未能读取中断记录|interruption details could not be read/u);
+    } finally { f.plugin.readTaskInterruption = previousRead; }
     assert.equal(view.inputEl.parentElement.hidden, false, "interrupted detail keeps its reply Composer available");
     assert.equal((await f.productRuns.list(originalId)).length, 2, "opening an interrupted task never resumes it");
     view.inputEl.value = "P4-REPLY-KEPT-ON-FAILURE"; view.saveTaskComposerDraft();
@@ -509,6 +825,23 @@ async function navigationAndSubmission(f: any, doc: Document): Promise<void> {
     assert.equal((await f.productRuns.list(home.id)).length, 1, "the existing Home automatic start retains its created Conversation");
     assert.equal(f.settings.taskWorkspace.page.taskId, home.id);
     assert.equal((await f.catalog.list()).length, before + 2, "Home starts exactly its own single task");
+    await view.openTaskDetail(originalId);
+    const firstBody = view.sessionById(originalId).messages;
+    const history = firstBody.map((message: any) => [message.id, message.text]);
+    assert.ok(history.length > 1);
+    const queued = f.item(originalId, "preserve queued task history");
+    f.service.turnQueue.enqueue(queued);
+    await view.openTaskDetail(home.id);
+    assert.equal(view.sessionById(originalId).messages, firstBody, "an unsent queue still uses the previous body");
+    f.service.turnQueue.removeQueuedItem(originalId, queued.id);
+    await view.openTaskDetail(originalId);
+    assert.equal(view.sessionById(home.id).messages.length, 0, "the previous settled body is released on task navigation");
+    await view.openTaskDetail(home.id);
+    assert.equal(view.sessionById(originalId).messages.length, 0);
+    await view.openTaskDetail(originalId);
+    assert.deepEqual(view.sessionById(originalId).messages.map((message: any) => [message.id, message.text]), history,
+      "the same Pi history reopens after its previous UI copy has been discarded");
+    await view.openTaskDetail(home.id);
     await derivationRouting(f, view, home.id);
     await asyncDraftAndSurfaceIsolation(f, view);
   } finally { detach(); if (!view.viewLifecycleAbortController.signal.aborted) await view.onClose(); view.contentEl.remove(); }

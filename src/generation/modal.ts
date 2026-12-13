@@ -13,7 +13,7 @@ import { buildVaultNoteMentionCatalog } from "../ui/codex-view/note-mentions";
 import { mountGenerationNotePicker } from "./note-picker";
 import { ConversationContentLocationError } from "../knowledge-base/conversation-content";
 
-export type GenerationModalService = Pick<GenerationService, "availableNotes" | "assessSources" | "disabledReason" | "createRequest" | "outputDirectory" | "recommend"> & Partial<Pick<GenerationService, "templateDisabledReason">>;
+export type GenerationModalService = Pick<GenerationService, "sourcePathFilter" | "assessSources" | "disabledReason" | "createRequest" | "outputDirectory" | "recommend"> & Partial<Pick<GenerationService, "templateDisabledReason">>;
 export interface GenerationModalOptions {
   sourcePaths: readonly string[];
   sessionId?: string;
@@ -150,9 +150,9 @@ export class GenerationModal extends Modal {
     setIcon(add.createSpan({ attr: { "aria-hidden": "true" } }), "plus");
     add.onclick = () => {
       if (this.pickerDispose || this.submitting) return;
-      const available = new Set(this.options.service.availableNotes());
-      const catalog = buildVaultNoteMentionCatalog(this.plugin.app).filter(item => available.has(item.vaultRelativePath));
-      this.pickerDispose = mountGenerationNotePicker(this.sourceListEl, { catalog, excludedPaths: this.paths, app: this.app, scope: this.scope,
+      const readCatalog = () => buildVaultNoteMentionCatalog(this.plugin.app, this.options.service.sourcePathFilter());
+      this.pickerDispose = mountGenerationNotePicker(this.sourceListEl, { readCatalog, excludedPaths: this.paths, app: this.app, scope: this.scope,
+        canInclude: path => this.options.service.sourcePathFilter()(path),
         onSelect: path => { if (!this.paths.includes(path)) this.paths.push(path); this.selectedPaths.add(path); this.renderSources(); this.sourcesChanged(); this.sourceListEl.querySelector<HTMLButtonElement>(".echoink-generation-add-note")?.focus(); },
         onClose: () => { this.pickerDispose?.(); this.pickerDispose = null; add.focus(); } });
     };

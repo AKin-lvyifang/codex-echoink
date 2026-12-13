@@ -3,6 +3,7 @@ import { appendRequestContext } from "../harness/pi/prompt-cache";
 import { lowCostRecallModel } from "../membership/recall-model";
 import { SHORT_SOCIAL_SYSTEM } from "../harness/short-social-turn";
 import { CAUSE } from "../core/error-copy";
+import { parseModelJson } from "../core/model-json";
 import { estimateTokenValueAsync } from "../harness/usage/token-estimator";
 import { withToolRoundLimit } from "../harness/pi-native/pi-tool-round-limit";
 import { settingsForRunningXiaoechoModel } from "./xiaoecho-running-provider";
@@ -37,7 +38,6 @@ import { AgentCapabilityDeniedError } from "../agents/capability-denial";
 import type { AgentCapabilityDecision } from "../agents/capability-core";
 import { requireInlineGeneration } from "../inline-agent/access";
 import { INLINE_PROPOSAL_CONTEXT_TYPE, INLINE_PROPOSAL_SYSTEM_PROMPT, inlineProposalContextContent, type InlineModelRequest } from "../inline-agent/protocol";
-import { estimateTokenValue } from "../harness/usage/token-estimator";
 import { createGenerationRuntimePort } from "./generation-production";
 import type { MaintenanceUpgradeClassification } from "../knowledge-base/maintenance-upgrade-contract";
 import { MAINTENANCE_KNOWLEDGE_TYPES } from "../knowledge-base/maintenance-page-metadata";
@@ -60,6 +60,7 @@ import { assertTaskResumeToolAllowed, type TaskResumePendingAction } from "./tas
 import type { CapabilityAccess } from "../membership/types";
 import { nativeRootJournalPaths, readNativeJournalSettings } from "../home/native-journal";
 import { bindVaultBodySearchEvents, VaultBodySearch } from "../knowledge-base/vault-body-search";
+import { subscribeVaultFileChanges } from "../platform/vault-events";
 import { KNOWLEDGE_SEARCH_KINDS, type KnowledgeSearchKind } from "../knowledge-base/search/contracts";
 import { getPiKnowledgeLinkingBatch, createPiKnowledgeLinkingTool, knowledgeLinkingInlineExtension, PI_KNOWLEDGE_LINKING_TOOL } from "../harness/pi-native/pi-knowledge-linking-tool";
 import { privateMaintenanceSourceScope } from "./pi-knowledge-maintenance-production";
@@ -306,6 +307,7 @@ import {
 import { DreamExperienceInboxStore } from "../harness/memory/dream-experience-inbox";
 import {
   SkillRuntimeCoordinator,
+  type SkillCatalogUse,
   type SkillReviewLlmPort
 } from "../harness/resources/skill-runtime";
 import {
@@ -367,12 +369,12 @@ export interface PiProductionPluginHost {
   resolveEchoInkAccountToken?(): Promise<string>;
   createSkillReviewLlmPort(): SkillReviewLlmPort | null;
   getSkillRuntimeCoordinator?(): SkillRuntimeCoordinator;
-  requireAvailableEchoInkSkill(skillId: string): Promise<Readonly<EchoInkResource>>;
+  requireAvailableEchoInkSkill(skillId: string, currentCatalog?: readonly EchoInkResource[]): Promise<Readonly<EchoInkResource>>;
   getVaultPath(): string;
   getPluginDataDirName(): string;
   saveSettings(force?: boolean): Promise<void>;
   persistPiNativeSettings(): Promise<void>;
-  buildRuntimeEchoInkResourceCatalog(): Promise<EchoInkResource[]>;
+  buildRuntimeEchoInkResourceCatalog(use?: SkillCatalogUse): Promise<EchoInkResource[]>;
   readPersistedEchoInkResourceSnapshot(): Promise<
   CodexForObsidianSettings["resources"]>;
   listEchoInkMcpTools(
@@ -434,19 +436,20 @@ export async function resolvePiProductionSkillById(
   capabilityContext?: AgentCapabilityContext
 ) {
   if (capabilityContext) requireAgentCapability(checkAgentSkill(capabilityContext, skillId));
-  await plugin.requireAvailableEchoInkSkill(skillId);
+  await plugin.requireAvailableEchoInkSkill(skillId, capabilityContext?.resources);
   return await skillRuntime.resolveById(skillId);
 }
 
 export async function selectPiProductionSkillForTask(
   plugin: PiProductionPluginHost,
-  skillRuntime: Pick<SkillRuntimeCoordinator, "selectForTask">,
+  skillRuntime: Pick<SkillRuntimeCoordinator, "maySelectForTask" | "selectForTask">,
   catalog: FileConversationCatalog,
   input: Readonly<{ text: string; conversationId: string; decision?: Readonly<{ skillId: string | null; fresh?: boolean }> }>
 ) {
+  if (!await skillRuntime.maySelectForTask(input)) return null;
   // Catalog refresh inspects this coordinator; finish it before selection holds
   // the mutation queue so its permission callback cannot re-enter that queue.
-  const context = await currentAgentCapabilityContext(plugin, catalog, input.conversationId);
+  const context = await currentAgentCapabilityContext(plugin, catalog, input.conversationId, { resource: "skill" });
   return await skillRuntime.selectForTask({
     text: input.text,
     isSkillAllowed: id => checkAgentSkill(context, id).allowed,
@@ -461,7 +464,7 @@ export async function listPiProductionDecisionSkills(
   catalog: FileConversationCatalog,
   conversationId: string
 ) {
-  const context = await currentAgentCapabilityContext(plugin, catalog, conversationId);
+  const context = await currentAgentCapabilityContext(plugin, catalog, conversationId, { resource: "skill" });
   return await skillRuntime.listDecisionOptions({ isSkillAllowed: id => checkAgentSkill(context, id).allowed });
 }
 
@@ -500,8 +503,8 @@ export async function classifyKnowledgeUpgradePage(plugin: PiProductionPluginHos
     options: { signal: input.signal, reasoning: selection.reasoning === "none" ? undefined : selection.reasoning, maxTokens: Math.min(2000, configured.requestMaxOutputTokens ?? model.maxTokens), temperature: 0, cacheRetention: "none", maxRetries: 0, timeoutMs: 120000 } });
   const result = await stream.result();
   if (input.signal.aborted || result.stopReason === "aborted") throw new Error("升级已停止。");
-  const text = result.content.filter(block => block.type === "text").map(block => block.type === "text" ? block.text : "").join("").trim().replace(/^```(?:json)?\s*/u, "").replace(/\s*```$/u, "");
-  let value: unknown; try { value = JSON.parse(text); } catch { throw new KnowledgeUpgradeClassificationError("未能获取该页的完整类型判断结果，原文件已保留。请点击“继续”重试。", "invalid-json", result.stopReason); }
+  const text = result.content.filter(block => block.type === "text").map(block => block.type === "text" ? block.text : "").join("");
+  let value: unknown; try { value = parseModelJson(text); } catch { throw new KnowledgeUpgradeClassificationError("未能获取该页的完整类型判断结果，原文件已保留。请点击“继续”重试。", "invalid-json", result.stopReason); }
   const parsed = value as Record<string, unknown>;
   if (!parsed || !MAINTENANCE_KNOWLEDGE_TYPES.includes(parsed.type as typeof MAINTENANCE_KNOWLEDGE_TYPES[number]) || typeof parsed.uncertain !== "boolean") throw new KnowledgeUpgradeClassificationError("未能获取该页的有效知识类型，原文件已保留。请点击“继续”重试。", "invalid-type", result.stopReason);
   return { type: parsed.type as MaintenanceUpgradeClassification["type"], uncertain: parsed.uncertain, ...(typeof parsed.reason === "string" ? { reason: parsed.reason.slice(0,500) } : {}) };
@@ -521,8 +524,8 @@ export async function proposeMaintenanceTreePlacement(plugin: PiProductionPlugin
       ...(configured.apiProtocol === "openai-completions" ? { onPayload: (payload: unknown) => ({ ...payload as Record<string, unknown>, response_format: { type: "json_object" } }) } : {}), cacheRetention: "none", maxRetries: 0, timeoutMs: 240000 } });
   const result = await stream.result();
   if (input.signal?.aborted || result.stopReason !== "stop") throw new Error("知识树归位未完成，成功页与原地图保留，可继续。");
-  const text = result.content.filter(block => block.type === "text").map(block => block.type === "text" ? block.text : "").join("").trim().replace(/^```(?:json)?\s*/u, "").replace(/\s*```$/u, "");
-  try { const value: unknown = JSON.parse(text); if (!value || typeof value !== "object" || !Array.isArray((value as Record<string, unknown>).placements) || !Array.isArray((value as Record<string, unknown>).gaps)) throw new Error(); return value as import("../knowledge-base/maintenance-p2-contract").MaintenanceTreePlan; } catch { throw new Error("归位模型未返回完整JSON，原地图保留，可继续。"); }
+  const text = result.content.filter(block => block.type === "text").map(block => block.type === "text" ? block.text : "").join("");
+  try { const value = parseModelJson(text); if (!value || typeof value !== "object" || !Array.isArray((value as Record<string, unknown>).placements) || !Array.isArray((value as Record<string, unknown>).gaps)) throw new Error(); return value as import("../knowledge-base/maintenance-p2-contract").MaintenanceTreePlan; } catch { throw new Error("归位模型未返回完整JSON，原地图保留，可继续。"); }
 }
 
 function createPiProductionModelDefinitionFromResolved(
@@ -567,24 +570,18 @@ export function bindKnowledgeIndexToVault(
   app: PiProductionPluginHost["app"],
   index: KnowledgeAgentIndex
 ): () => void {
-  const onChange = (file: { path: string }) => index.invalidate(file.path);
-  const events = [
-    app.vault.on("create", onChange),
-    app.vault.on("modify", onChange),
-    app.vault.on("delete", onChange),
-    app.vault.on("rename", (file, oldPath) => {
-      if ("children" in file) index.invalidateMaintenance();
-      onChange(file);
-      index.invalidate(oldPath);
-    })
-  ];
+  const releaseVault = subscribeVaultFileChanges(app.vault, event => {
+    if (event.kind === "rename" && "children" in event.file) index.invalidateMaintenance();
+    index.invalidate(event.path, event.file);
+    if (event.kind === "rename") index.invalidate(event.oldPath, event.file);
+  });
   const releaseMetadata = index.bodySearch ? bindVaultBodySearchEvents(app, index.bodySearch, { vaultEvents: false }) : () => {};
   index.invalidate();
   let released = false;
   return () => {
     if (released) return;
     released = true;
-    events.forEach((event) => app.vault.offref(event));
+    releaseVault();
     releaseMetadata();
     index.bodySearch?.dispose();
   };
@@ -679,7 +676,7 @@ export async function createPiProductionRuntimeBundle(
     // New calls already passed workspace permission checks. WAL recovery
     // also rechecks the current Agent before attempting a previously authorized write.
     checkWriteTarget: async (conversationId, relativePath) => {
-      const context = await currentAgentCapabilityContext(plugin, catalog, conversationId, { permission: "workspace-write", mode: "agent", memoryMode: "normal" });
+      const context = await currentAgentCapabilityContext(plugin, catalog, conversationId, { access: { permission: "workspace-write", mode: "agent", memoryMode: "normal" } });
       const knowledge = checkPiKnowledgeAction(context, "write");
       return knowledge.allowed ? checkAgentTool(context, "note_update", { relativePath }) : knowledge;
     },
@@ -725,8 +722,9 @@ export async function createPiProductionRuntimeBundle(
     ?? new SkillRuntimeCoordinator(vaultRootPath, {
       reviewLlm: () => plugin.createSkillReviewLlmPort()
     });
-  await skillRuntime.inspectBuiltinSkills();
-  await skillRuntime.advanceLifecycle();
+  // Opening the first conversation doesn't need the online Skill catalog.
+  // Apply the existing aging rules only when the Vault has learned Skills.
+  await skillRuntime.maintainRecordedSkills();
   const releaseKnowledgeIndexEvents = bindKnowledgeIndexToVault(plugin.app, knowledgeAgentIndex);
   let runtime: PiNativeConversationRuntime | null = null;
   try {
@@ -740,7 +738,7 @@ export async function createPiProductionRuntimeBundle(
         : undefined,
       resolveAgentRunSnapshot: entry => resolveAgentRunSnapshot(plugin.settings, entry.agentId),
       assertAgentActionAllowed: async ({ catalog: entry, action, access }) => {
-        const context = await currentAgentCapabilityContext(plugin, catalog, entry.conversationId, access);
+        const context = await currentAgentCapabilityContext(plugin, catalog, entry.conversationId, { access });
         requireAgentCapability(checkPiKnowledgeAction(context, action === "knowledge-write" ? "write" : "read"));
       },
       generation: createGenerationRuntimePort({
@@ -750,11 +748,11 @@ export async function createPiProductionRuntimeBundle(
         directoryReady: async directory => (await import("./conversation-content-settings")).rememberConversationContentDirectory(plugin, directory, "generation"),
         domain: vaultDomainService, writeExecution,
         assertRead: async (relativePath, identity) => {
-          const context = await currentAgentCapabilityContext(plugin, catalog, identity.conversationId, identity.access);
+          const context = await currentAgentCapabilityContext(plugin, catalog, identity.conversationId, { access: identity.access });
           requireAgentCapability(checkAgentTool(context, "note_read", { relativePath }));
         },
         assertWrite: async (relativePath, identity) => {
-          const context = await currentAgentCapabilityContext(plugin, catalog, identity.conversationId, identity.access);
+          const context = await currentAgentCapabilityContext(plugin, catalog, identity.conversationId, { access: identity.access });
           requireAgentCapability(checkAgentTool(context, "note_create", { relativePath }));
         },
         authorization: identity => createPiVaultProductionAuthorizationPort({
@@ -783,7 +781,7 @@ export async function createPiProductionRuntimeBundle(
         },
         resolveById: async ({ id, catalog: entry }) => {
           if (!entry) throw new Error("agent_capability_catalog_required");
-          const context = await currentAgentCapabilityContext(plugin, catalog, entry.conversationId);
+          const context = await currentAgentCapabilityContext(plugin, catalog, entry.conversationId, { resource: "skill" });
           return await resolvePiProductionSkillById(plugin, skillRuntime, id, context);
         },
         recordUse: async (skillId, usedAt) => {
@@ -1356,18 +1354,18 @@ function parsePiKnowledgeReference(value: unknown): PiKnowledgeReference | null 
   });
 }
 
-/** Fail closed at the final Provider boundary; the full snapshot must survive unchanged. */
-export function createInlineProposalDispatchGuard(input: Readonly<{
+interface InlineProposalDispatchGuardInput {
   currentRequest(): Readonly<InlineModelRequest> | null;
   effectiveInputBudget: number;
   assertAccess?(): void;
-}>): (context: Readonly<Context>, execution: Readonly<{ runId: string }>, additionalInputTokens?: number) => void {
+}
+
+/** Verify the snapshot, then admit the measured input immediately before dispatch. */
+export function createInlineProposalDispatchGuard(input: Readonly<InlineProposalDispatchGuardInput>) {
   let dispatchedRunId: string | undefined;
-  return (context, execution, additionalInputTokens = 0) => {
+  return (context: Readonly<Context>, execution: Readonly<{ runId: string }>) => {
     const request = input.currentRequest();
     if (!request) return;
-    input.assertAccess?.();
-    if (dispatchedRunId === execution.runId) throw new Error("正文提案不能自动追问工具或重试模型，请手动重试。");
     if (context.tools?.length) throw new Error("正文提案的模型工具列表必须为空。");
     if (!context.systemPrompt?.startsWith(INLINE_PROPOSAL_SYSTEM_PROMPT)) throw new Error("正文提案上下文未正确初始化，本轮未发送。");
     const snapshot = inlineProposalContextContent(request);
@@ -1376,10 +1374,14 @@ export function createInlineProposalDispatchGuard(input: Readonly<{
       : message.content.some(part => part.type === "text" && part.text.includes(snapshot))))) {
       throw new Error("正文快照不完整，本轮未发送。");
     }
-    if (estimateTokenValue(context) + additionalInputTokens + 1024 > input.effectiveInputBudget) {
-      throw new Error("正文全文与记忆已超出当前模型的处理上限，本次未发送。请更换处理上限更高的模型。");
-    }
-    dispatchedRunId = execution.runId;
+    return (tokens: number) => {
+      input.assertAccess?.();
+      if (dispatchedRunId === execution.runId) throw new Error("正文提案不能自动追问工具或重试模型，请手动重试。");
+      if (tokens + 1024 > input.effectiveInputBudget) {
+        throw new Error("正文全文与记忆已超出当前模型的处理上限，本次未发送。请更换处理上限更高的模型。");
+      }
+      dispatchedRunId = execution.runId;
+    };
   };
 }
 
@@ -2257,7 +2259,7 @@ async function discoverPiMcpTools(input: {
 }, executionSecurity: PiMcpExecutionSecurityPort, assertInvocationAllowed?: (call: import("../harness/pi-native/pi-mcp-custom-tool-adapter").PiMcpDomainToolCallInput) => Promise<void>): Promise<PiMcpCustomToolSnapshot> {
   try {
     return await new PiMcpCustomToolAdapter({
-      loadCatalog: async () => await input.plugin.buildRuntimeEchoInkResourceCatalog(),
+      loadCatalog: async () => await input.plugin.buildRuntimeEchoInkResourceCatalog("execution"),
       connections: () => input.plugin.settings.resources.mcpConnections,
       listTools: async (resourceId, timeoutMs, signal) =>
         await input.plugin.listEchoInkMcpTools(resourceId, timeoutMs, signal),
@@ -2344,8 +2346,20 @@ async function createProductionAgentSession(input: {
       : undefined,
     observeRequest: async (context, execution, additionalInputTokens) => {
       assertExpertRuntimeAvailable();
-      assertInlineDispatch(context, execution, additionalInputTokens);
-      await contextLedger.recordProviderRequestAsync(context, execution, additionalInputTokens);
+      const signal = execution.options.signal;
+      signal?.throwIfAborted();
+      const admit = prepareInlineDispatch(context, execution);
+      if (!admit) {
+        await contextLedger.recordProviderRequestAsync(context, execution, additionalInputTokens, undefined, signal);
+      } else {
+        const check = (tokens: number) => {
+          signal?.throwIfAborted();
+          admit(tokens);
+        };
+        const ledger = await contextLedger.recordProviderRequestAsync(context, execution, additionalInputTokens, check, signal);
+        if (!ledger) check(await estimateTokenValueAsync(context, signal) + additionalInputTokens);
+      }
+      signal?.throwIfAborted();
     },
     resolveAuthToken: async () =>
       await preparedProvider.resolveAuthToken(),
@@ -2391,7 +2405,7 @@ async function createProductionAgentSession(input: {
     throw error;
   }
 
-  const assertInlineDispatch = createInlineProposalDispatchGuard({
+  const prepareInlineDispatch = createInlineProposalDispatchGuard({
     currentRequest: () => input.input.currentInlineProposalRequest?.() ?? null,
     effectiveInputBudget: contextBudget.effectiveInputBudget,
     assertAccess: () => requireInlineGeneration(input.plugin)
@@ -2411,7 +2425,9 @@ async function createProductionAgentSession(input: {
     : companyPort && companyRole === "worker" ? createCompanyWorkerTools(companyPort, input.input.catalog.conversationId) : [];
   const companySecurity = companyTools.length ? new CompanyToolSecurity(companyTools.map(tool => tool.name)) : null;
   // The task ID exists before a run is bound (Skill loading happens during activation).
-  const liveCapabilityContext = async () => await currentAgentCapabilityContext(input.plugin, input.catalog, input.input.catalog.conversationId, input.input.currentWorkspaceAccess?.());
+  const liveCapabilityContext = (resource?: CatalogUse) => currentAgentCapabilityContext(
+    input.plugin, input.catalog, input.input.catalog.conversationId, { access: input.input.currentWorkspaceAccess?.(), resource }
+  );
   const assertToolAllowed = async (name: string, args: Readonly<Record<string, unknown>>, resolvedTarget?: unknown, currentOperation?: Readonly<{ productRunId: string; toolCallId: string }>) => {
     assertExpertRuntimeAvailable();
     if (input.input.currentInlineProposalRequest?.()) throw new Error("inline_proposal_tool_scope_blocked");
@@ -2419,7 +2435,7 @@ async function createProductionAgentSession(input: {
     if (input.input.currentEnglishDiaryRequest?.() && name !== "english_diary_generate") throw new Error("english_diary_task_scope_required");
     if (systemTask && !KNOWLEDGE_SYSTEM_TOOLS.some(tool => tool === name)) throw new Error("梳理会话只允许读取全文和提交提案。");
     const descriptor = mcpSnapshot.toolSecurity.find(tool => tool.name === name);
-    const context = await liveCapabilityContext();
+    const context = await liveCapabilityContext(descriptor ? "mcp" : undefined);
     const access = context.access;
     if (name === "approval_decide") {
       if (!approvalTool || context.agentId !== GENERAL_ASSISTANT_ID || context.companyRole !== "router"
@@ -2496,8 +2512,8 @@ async function createProductionAgentSession(input: {
   const mcpSecurity = createPiMcpToolSecurity({
     currentExecutionContext: () => input.input.currentToolExecutionContext(),
     isToolAllowed: async (descriptor, args) => {
-      if (!await isPiMcpToolCurrentlyAllowed(input.plugin, descriptor)) return false;
-      const context = await liveCapabilityContext();
+      const context = await liveCapabilityContext("mcp");
+      if (!mcpToolMatchesCatalog(input.plugin, descriptor, context.resources)) return false;
       return checkAgentTool(context, descriptor.name, args, undefined, {
         resourceId: descriptor.resourceId, toolName: descriptor.toolName, readOnly: descriptor.readOnly,
         externalOnly: isPiMcpExternalOnly(context, descriptor), executable: piMcpSchemaHasExecutableTarget(descriptor.inputSchema), inputSchema: descriptor.inputSchema
@@ -2886,7 +2902,7 @@ async function createProductionAgentSession(input: {
           if (item.kind === "skill") {
             const coordinator = input.plugin.getSkillRuntimeCoordinator?.();
             if (!coordinator) throw new Error("技能不可用");
-            const context = await liveCapabilityContext();
+            const context = await liveCapabilityContext("skill");
             if (item.action === "find") return lookupSkillOptions(await coordinator.listDecisionOptions({ isSkillAllowed: id => checkAgentSkill(context, id).allowed }), item.query);
             if (!item.id) throw new Error("请提供技能 ID");
             const selected = await coordinator.resolveById(item.id, id => checkAgentSkill(context, id).allowed);
@@ -3058,13 +3074,13 @@ async function createProductionAgentSession(input: {
     currentInlineProposalRequest: () => input.input.currentInlineProposalRequest?.() ?? null,
     currentGenerationContext: () => input.input.currentGenerationContext?.() ?? null,
     assertCurrentSkillsAllowed: async () => {
-      const context = await liveCapabilityContext();
       const paths = input.input.skillPath ? [input.input.skillPath] : [...(input.input.skillPaths ?? [])];
+      const turn = input.input.currentSkillTurnContext?.();
+      const context = await liveCapabilityContext(paths.length || turn ? "skill" : undefined);
       for (const skillPath of paths) {
         const id = await input.plugin.getSkillRuntimeCoordinator?.().assertResolvedPath(skillPath);
         requireAgentCapability(id ? checkAgentSkill(context, id) : checkAgentSkillPath(context, skillPath));
       }
-      const turn = input.input.currentSkillTurnContext?.();
       if (turn) requireAgentCapability(checkAgentSkill(context, turn.skillId));
       for (const note of input.input.currentNoteMentionTurnContext?.()?.noteMentions ?? []) {
         requireAgentCapability(checkAgentTool(context, "note_read", { relativePath: note.vaultRelativePath }));
@@ -3115,7 +3131,7 @@ async function createProductionAgentSession(input: {
       ? [input.input.skillPath]
       : [...(input.input.skillPaths ?? [])],
     assertSkillAllowed: async skillPath => {
-      const context = await liveCapabilityContext();
+      const context = await liveCapabilityContext("skill");
       const id = await input.plugin.getSkillRuntimeCoordinator?.().assertResolvedPath(skillPath);
       requireAgentCapability(id ? checkAgentSkill(context, id) : checkAgentSkillPath(context, skillPath));
     },
@@ -3275,7 +3291,7 @@ async function createProductionAgentSession(input: {
   ]);
   const planToolNames = systemTask ? [...KNOWLEDGE_SYSTEM_TOOLS] : [
     RESOURCE_LOOKUP,
-    "workspace_read",
+    ...workspaceTools.filter(tool => tool.name === "workspace_read").map(tool => tool.name),
     "explore_concept",
     "todo_query",
     "pdf_reading_query",
@@ -3299,7 +3315,7 @@ async function createProductionAgentSession(input: {
   ]
     .filter((warning): warning is string => Boolean(warning))
     .map((warning) => redactEchoInkLocalSecretsV1(warning));
-  const publicationResources = await input.plugin.buildRuntimeEchoInkResourceCatalog();
+  const publicationResources = mcpSnapshot.toolSecurity.length ? await input.plugin.buildRuntimeEchoInkResourceCatalog("execution") : [];
   return {
     providerSettingsId: configured.provider.id,
     providerDisplayName: configured.provider.name,
@@ -3422,10 +3438,17 @@ export function createPiAgentCapabilityContext(plugin: PiProductionPluginHost, a
     isRootJournalPath: value => nativeRootJournalPaths(plugin.app, [value]).length > 0
   };
 }
-async function currentAgentCapabilityContext(plugin: PiProductionPluginHost, catalog: FileConversationCatalog, conversationId: string, access?: Readonly<PiWorkspaceAccess> | null): Promise<AgentCapabilityContext> {
+// Agent identity, folder settings and module switches are always live. Only
+// Skill and MCP checks consume the separate on-disk resource catalog.
+type CatalogUse = "skill" | "mcp";
+async function currentAgentCapabilityContext(
+  plugin: PiProductionPluginHost, catalog: FileConversationCatalog, conversationId: string,
+  { access, resource }: { access?: Readonly<PiWorkspaceAccess> | null; resource?: CatalogUse } = {}
+): Promise<AgentCapabilityContext> {
   const entry = await catalog.get(conversationId);
   if (!entry) throw new Error("agent_capability_catalog_missing");
-  const context = createPiAgentCapabilityContext(plugin, entry.agentId ?? "sol", await plugin.buildRuntimeEchoInkResourceCatalog(), access);
+  const resources = resource ? await plugin.buildRuntimeEchoInkResourceCatalog("execution") : [];
+  const context = createPiAgentCapabilityContext(plugin, entry.agentId ?? "sol", resources, access);
   if (entry.companyRole === "router" && entry.agentId !== GENERAL_ASSISTANT_ID) throw new Error("agent_capability_router_identity_invalid");
   return withCompanyContext(plugin, context, entry.companyRole, conversationId);
 }
@@ -3468,7 +3491,8 @@ export async function assertTaskResumeCapabilities(
   access: Readonly<PiWorkspaceAccess>, previousSnapshot: AgentRunSnapshot | undefined,
   actions: readonly TaskResumePendingAction[], requiredCapabilities: readonly string[] = []
 ): Promise<void> {
-  const context = await currentAgentCapabilityContext(plugin, catalog, conversationId, access);
+  const resource = actions.some(action => action.resourceId && action.externalToolName) ? "mcp" : undefined;
+  const context = await currentAgentCapabilityContext(plugin, catalog, conversationId, { access, resource });
   const fail = (reason: string, capability: string): never => {
     throw new AgentCapabilityDeniedError(reason, capability, plugin.settings.settingsLanguage);
   };
@@ -3540,8 +3564,13 @@ export async function isPiMcpToolCurrentlyAllowed(
   plugin: PiProductionPluginHost,
   descriptor: Readonly<PiMcpToolSecurityDescriptor>
 ): Promise<boolean> {
-  const resource = (await plugin.buildRuntimeEchoInkResourceCatalog())
-    .find((candidate) => candidate.id === descriptor.resourceId);
+  return mcpToolMatchesCatalog(plugin, descriptor, await plugin.buildRuntimeEchoInkResourceCatalog("execution"));
+}
+
+function mcpToolMatchesCatalog(
+  plugin: PiProductionPluginHost, descriptor: Readonly<PiMcpToolSecurityDescriptor>, resources: readonly EchoInkResource[]
+): boolean {
+  const resource = resources.find(candidate => candidate.id === descriptor.resourceId);
   if (!resource || resource.kind !== "mcp-server") return false;
   const record = resolveMcpConnectionRecord(resource, plugin.settings.resources);
   if (!record || !isMcpBrokerConnectable(

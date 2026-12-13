@@ -1,4 +1,5 @@
-import { estimateTokenValue } from "../harness/usage/token-estimator";
+import { parseModelJson } from "../core/model-json";
+import { countTextTokens, countTextTokensAsync } from "../harness/usage/token-estimator";
 import { JSON_CANVAS_GENERATION_REFERENCE } from "../harness/resources/obsidian-skills";
 import type { GenerationAttempt, GenerationRequest, GenerationSource, GenerationTemplate } from "./types";
 import { normalizeGenerationPath } from "./sources";
@@ -66,13 +67,32 @@ export function generationContextMessage(request: GenerationRequest, sources: re
   return { customType: GENERATION_CONTEXT_TYPE, content: JSON.stringify(content), display: false, details: { requestId: request.id } };
 }
 export function parseGenerationModelJson(text: string): unknown {
-  const cleaned = text.trim().replace(/^```(?:json)?\s*/iu, "").replace(/\s*```$/u, "");
-  try { return JSON.parse(cleaned) as unknown; } catch { throw new Error("模型未返回有效内容，未写入文件。请重试；如问题持续，请更换模型。"); }
+  try { return parseModelJson(text); } catch { throw new Error("模型未返回有效内容，未写入文件。请重试；如问题持续，请更换模型。"); }
 }
 
 /** Hard preflight called by the runtime before entering Pi's extension runner. */
 export function assertGenerationInputBudget(request: GenerationRequest, sources: readonly GenerationSource[], inputBudget: number, userText = generationModelPrompt(request), attempt: GenerationAttempt = { kind: "initial" }, drawingSchema = ""): void {
+  requireGenerationInputBudget(inputBudget);
+  const tokens = generationInputParts(request, sources, userText, attempt, drawingSchema).map(countTextTokens).reduce((sum, count) => sum + count, 0);
+  enforceGenerationInputBudget(tokens, inputBudget);
+}
+
+export async function assertGenerationInputBudgetAsync(request: GenerationRequest, sources: readonly GenerationSource[], inputBudget: number, userText = generationModelPrompt(request), attempt: GenerationAttempt = { kind: "initial" }, drawingSchema = "", signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  requireGenerationInputBudget(inputBudget);
+  const counts = await Promise.all(generationInputParts(request, sources, userText, attempt, drawingSchema).map(text => countTextTokensAsync(text, signal)));
+  signal?.throwIfAborted();
+  enforceGenerationInputBudget(counts.reduce((sum, count) => sum + count, 0), inputBudget);
+}
+
+function generationInputParts(request: GenerationRequest, sources: readonly GenerationSource[], userText: string, attempt: GenerationAttempt, drawingSchema: string): readonly string[] {
+  return [generationSystemPrompt(request, attempt, drawingSchema), generationContextMessage(request, sources, attempt).content, userText];
+}
+
+function requireGenerationInputBudget(inputBudget: number): void {
   if (!Number.isSafeInteger(inputBudget) || inputBudget <= 0) throw new Error("当前模型的处理上限未知。请在 设置 → 模型服务 中更换模型后重试。");
-  const tokens = estimateTokenValue(generationSystemPrompt(request, attempt, drawingSchema)) + estimateTokenValue(generationContextMessage(request, sources, attempt).content) + estimateTokenValue(userText);
+}
+
+function enforceGenerationInputBudget(tokens: number, inputBudget: number): void {
   if (tokens + 1024 > inputBudget) throw new Error("资料长度已超出当前模型的处理上限。请减少资料，或更换处理上限更高的模型。");
 }

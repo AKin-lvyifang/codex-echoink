@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { AGENT_MODULE_CAPABILITIES, checkAgentCapability, checkAgentSkill, checkAgentSkillPath, checkAgentTool, requireAgentCapability, resolveAgentRunSnapshot, vaultSkillCapabilityId, mcpToolCapabilityId, type AgentCapabilityContext } from "../agents/capability-policy";
-import { createPiAgentCapabilityContext, createPiKnowledgeInlineExtension, createProductionPiKnowledgeRuntime, isPiMcpExternalOnly, isPiMcpToolCurrentlyAllowed, piMcpSchemaHasExecutableTarget, selectPiProductionSkillForTask, type PiProductionPluginHost } from "../plugin/pi-production-runtime-composition";
+import { assertTaskResumeCapabilities, createPiKnowledgeCapabilityPolicy, createPiAgentCapabilityContext, createPiKnowledgeInlineExtension, createProductionPiKnowledgeRuntime, isPiMcpExternalOnly, isPiMcpToolCurrentlyAllowed, piMcpSchemaHasExecutableTarget, selectPiProductionSkillForTask, type PiProductionPluginHost } from "../plugin/pi-production-runtime-composition";
 import { EchoInkResourceCatalogService } from "../plugin/resource-catalog-service";
 import { createControlledPiToolRegistration, createControlledVaultResourceLoader } from "../harness/pi-native/controlled-resources";
 import { SkillRuntimeCoordinator } from "../harness/resources/skill-runtime";
@@ -489,11 +489,21 @@ async function productionSkillSelectionTests(root: string): Promise<void> {
       return await resources.buildRuntimeCatalog();
     }
   } as unknown as PiProductionPluginHost;
-  const select = async (text: string) => {
+  const policy = createPiKnowledgeCapabilityPolicy(host, catalog);
+  const previousBindings = fixture.plugin.settings.knowledgeBase.folderBindings;
+  const bindings = emptyKnowledgeFolderBindings();
+  fixture.plugin.settings.knowledgeBase.folderBindings = bindings;
+  assert.equal(await policy.isConversationKnowledgeAllowed(conversationId, false), false);
+  bindings.roles.wiki = { ...bindings.roles.wiki, enabled: true, readPaths: ["Wiki"], writePath: "Wiki" };
+  assert.equal(await policy.isConversationKnowledgeAllowed(conversationId, false), true, "the next local check uses live module settings");
+  await assertTaskResumeCapabilities(host, catalog, conversationId, { permission: "workspace-write", mode: "agent", memoryMode: "normal" }, undefined, []);
+  assert.equal(scans, 0, "knowledge and plain task inspection require no Skill or MCP scan");
+  fixture.plugin.settings.knowledgeBase.folderBindings = previousBindings;
+  const select = async (text: string, decision?: { skillId: string | null; fresh?: boolean }) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
-        selectPiProductionSkillForTask(host, skillRuntime, catalog, { text, conversationId }),
+        selectPiProductionSkillForTask(host, skillRuntime, catalog, { text, conversationId, decision }),
         new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => reject(new Error("production_skill_selection_timeout: resource scan and Skill selection must not wait on each other")), 3_000);
         })
@@ -502,15 +512,18 @@ async function productionSkillSelectionTests(root: string): Promise<void> {
   };
   const ordinary = await select("请读取「原始资料（raw）/P2验收-输入.md」，只回复里面的代号和已确认决定。");
   assert.equal(ordinary, null, "an ordinary file-read request completes without selecting a Skill");
-  assert.equal(scans, 1, "selection builds the real resource catalog once before entering the Skill queue");
-  assert.ok(fixture.plugin.settings.resources.catalog.some((resource: EchoInkResource) => resource.metadata?.resourceId === "knowledge-review" && resource.metadata?.fileStatus === "ready"), "the actual scan inspected builtin files on the shared coordinator");
   const request = "请帮我做一次知识复盘。";
+  assert.equal(await select(request, { skillId: null }), null);
+  assert.equal(scans, 0, "ordinary and model-declined requests never consult the full catalog");
   const selected = await select(request);
+  assert.equal(scans, 1, "a real match refreshes the catalog outside the Skill queue");
+  assert.ok(fixture.plugin.settings.resources.catalog.some((resource: EchoInkResource) => resource.metadata?.resourceId === "knowledge-review" && resource.metadata?.fileStatus === "ready"), "the actual scan inspected builtin files on the shared coordinator");
   assert.ok(selected?.skills.some(skill => skill.id === "knowledge-review"), "a matching permitted Skill is selected through production wiring");
   // 2026-11-25: module capabilities can no longer be revoked per Agent; an explicit Skill opt-out still applies live.
   fixture.plugin.settings.agentRegistry.agents[0].disabledCapabilityIds = ["skill:knowledge-review"];
   assert.equal(await select(request), null, "revoking the Skill denies it on the next selection");
-  assert.equal(scans, 3, "every selection refreshes current resources outside the Skill queue");
+  assert.equal(await select("what is knowledge", { skillId: "knowledge-review" }), null, "a model pick still respects a disabled Skill");
+  assert.equal(scans, 3, "both matching and explicitly chosen Skills recheck current availability");
   console.log("PASS production Skill selection with real catalog/coordinator: ordinary read completes, matching Skill selects, revoked capability denies");
 }
 

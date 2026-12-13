@@ -349,6 +349,9 @@ async function skillScenarios(fallbackClient?: DecisionClient) {
     assert.equal(await coordinator.selectForTask({ text: "记一下早餐12块", decision: { skillId: null } }), null, "the judgment can choose no skill");
     assert.equal((await coordinator.selectForTask({ text: "记一下早餐12块", decision: { skillId: "two-layer-explanation" }, isSkillAllowed: id => id !== "two-layer-explanation" }))?.id,
       "finance-operations", "a disallowed pick falls back to the old rules");
+    const short = "what is my budget?";
+    assert.equal(await coordinator.selectForTask({ text: short }), null, "the original simple-task fallback still applies without a judgment");
+    assert.equal((await coordinator.selectForTask({ text: short, decision: { skillId: "finance-operations" } }))?.id, "finance-operations");
     const fresh = await coordinator.selectForTask({ text: "今天上海天气怎么样", decision: { skillId: null, fresh: true } });
     assert.equal(fresh?.id, "evidence-freshness-audit");
     assert.equal(fresh?.requiresFreshnessVerification, true);
@@ -390,7 +393,9 @@ async function mobileScenarios() {
     const ids = async (text: string, decision?: { skillId: string | null; fresh?: boolean }) => (await skills.resolveRunSkills("task", "sol", text, undefined, false, decision)).map(item => item.id);
     assert.deepEqual(await ids("咖啡钱十八，微信付的"), [], "the regex misses it");
     assert.deepEqual(await ids("咖啡钱十八，微信付的", { skillId: "finance-operations" }), ["finance-operations"]);
+    assert.deepEqual(await ids("what is my budget?", { skillId: "finance-operations" }), ["finance-operations"]);
     assert.deepEqual(await ids("记一下早餐12块", { skillId: null }), [], "the judgment can choose no skill");
+    assert.equal(skills.hasRunSkills("task"), false, "an earlier selection does not carry over to a turn that declined Skills");
     assert.deepEqual(await ids("记一下早餐12块", { skillId: "obsidian-cli" }), ["finance-operations"], "a disallowed pick falls back to the regex");
     assert.deepEqual(await ids("记一下早餐12块"), ["finance-operations"], "no judgment keeps the regex");
   } finally { await rm(root, { recursive: true, force: true }); }

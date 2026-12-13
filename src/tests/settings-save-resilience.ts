@@ -4,12 +4,27 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { openTestNoticeMessages } from "obsidian";
 import { DEFAULT_SETTINGS, type CodexForObsidianSettings } from "../settings/settings";
-import { EchoInkSettingsStore, settingsForDataSave } from "../plugin/settings-store";
+import { EchoInkSettingsStore, settingsForDataSave, snapshotApiProviderSettings } from "../plugin/settings-store";
 
 const retryDelays = new Set([200, 1_000, 3_000]);
 
 export async function runSettingsSaveResilienceTests(): Promise<void> {
   const cases: Array<[string, () => Promise<void>]> = [
+    ["live transcript is never serialized while saving settings or switching providers", async () => {
+      const f = fixture();
+      const message = f.settings.sessions[0].messages[0];
+      Object.defineProperty(message, "text", { enumerable: true, get() { throw new Error("unexpected body read"); } });
+      const snapshot = snapshotApiProviderSettings(f.settings);
+      assert.deepEqual(snapshot.apiProviders, f.settings.apiProviders);
+      assert.notEqual(snapshot.apiProviders, f.settings.apiProviders);
+      const saved = settingsForDataSave(f.settings);
+      assert.notEqual(saved.sessions[0], f.settings.sessions[0]);
+      assert.deepEqual(saved.sessions[0].messages, []);
+      await f.store.saveSettings(true);
+      assert.equal(f.writes, 1);
+      assert.deepEqual(f.disk, saved);
+      assert.equal(f.settings.sessions[0].messages[0], message);
+    }],
     ["streaming bodies do not conflict", async () => {
       const f = fixture();
       f.plugin.loadData = async () => {

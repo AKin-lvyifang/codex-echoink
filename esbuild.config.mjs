@@ -7,8 +7,9 @@ import path from "node:path";
 import process from "process";
 import { reactDomScriptResourcesPlugin } from "./scripts/react-dom-script-resources.mjs";
 import { assemblePlatformBundle, membershipBuildDefines } from "./scripts/mobile-build.mjs";
-import { financeBrandsPlugin, agentAvatarAssetsPlugin, profileStringsPlugin, profileModulesPlugin } from "./scripts/bundle-shared-assets.mjs";
+import { financeBrandsPlugin, agentAvatarAssetsPlugin, profileStringsPlugin, profileModulesPlugin, sharedTokenRanksPlugin } from "./scripts/bundle-shared-assets.mjs";
 import { piBraceExpansionPlugin } from "./scripts/pi-brace-expansion.mjs";
+import { piLockfileLazyPlugin } from "./scripts/pi-lockfile-lazy.mjs";
 import { radixIconsEsmPlugin, pinyinDictionaryCompressionPlugin } from "./scripts/bundle-static-data.mjs";
 import { piDesktopProviderTransportPlugin } from "./scripts/pi-desktop-provider-transport.mjs";
 import { piCodexDesktopTransportPlugin } from "./scripts/pi-codex-desktop-transport.mjs";
@@ -653,6 +654,7 @@ var __echoInkPiModuleUrl = require("node:url").pathToFileURL(
     usageTokenWorkerPlugin,
     workbenchSvgTextPlugin(),
     ...(!isPiImageBundleProbe ? [profileModulesPlugin()] : []),
+    ...(!isPiImageBundleProbe ? [sharedTokenRanksPlugin] : []),
     financeBrandsPlugin(true),
     agentAvatarAssetsPlugin(true),
     profileStringsPlugin(true),
@@ -660,6 +662,7 @@ var __echoInkPiModuleUrl = require("node:url").pathToFileURL(
     pinyinDictionaryCompressionPlugin,
     reactDomScriptResourcesPlugin,
     piBraceExpansionPlugin,
+    piLockfileLazyPlugin,
     piOpenAICodexOAuthPlugin,
     piCodexDesktopTransportPlugin,
     piDesktopProviderTransportPlugin,

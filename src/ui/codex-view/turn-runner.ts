@@ -54,7 +54,7 @@ import { enabledSkillResources } from "../../resources/registry";
 import type { EchoInkResource } from "../../resources/types";
 import type { CodexViewTurnContext, MessageRenderFollowContext, QueuedTurnOutcome, QueuedTurnSource } from "./runner-context";
 import {
-  projectPiImageAttachments,
+  projectOwnedPiImageAttachments,
   recordPiDocumentReplayForEntry,
   recordPiImageAttachmentsForEntry,
   rememberPiConversationProjection,
@@ -1167,6 +1167,7 @@ export async function startChatTurn(view: CodexViewTurnContext, session: StoredS
           liveProjection = projector.projectRuntimeEvent({
             current: liveProjection!,
             event,
+            ownsIntermediateView: true,
             vaultPath: view.plugin.getVaultPath()
           });
           const changedMessage = applyPiChatLiveProjection(
@@ -1510,7 +1511,7 @@ function applyPiConversationProjection(
   } else {
     delete target.defaultSkillId;
   }
-  target.messages = projectPiImageAttachments(
+  target.messages = projectOwnedPiImageAttachments(
     target,
     clonePiChatMessages(projection.messages)
   );
@@ -1530,7 +1531,7 @@ function applyPiChatLiveProjection(
   changedEvent?: Readonly<PiChatRuntimeEvent>
 ): ChatMessage | undefined {
   session.piSessionId = projection.piSessionId;
-  session.messages = projectPiImageAttachments(
+  session.messages = projectOwnedPiImageAttachments(
     session,
     clonePiChatMessages(projection.messages)
   );
@@ -1560,8 +1561,9 @@ function piChatPendingInteraction(
     && view.plugin.piTurnInteractionBinding?.({ conversationId: session.id, piSessionId: projection.piSessionId,
       productRunId: current.turnId, interactionId: current.interactionId })) return current;
   if (runId && view.plugin.piAgentApprovalBinding) {
-    for (const message of projection.messages.slice().reverse()) {
-      if (message.runId !== runId) continue;
+    for (let index = projection.messages.length - 1; index >= 0; index--) {
+      const message = projection.messages[index];
+      if (message.runId !== runId || !message.id.includes(":tool:")) continue;
       const toolCallId = piToolCallIdFromProjectedMessageId(message.id);
       if (!toolCallId) continue;
       const binding = view.plugin.piAgentApprovalBinding({ conversationId: session.id, piSessionId: projection.piSessionId, productRunId: runId, toolCallId });
@@ -1598,7 +1600,7 @@ function changedPiChatMessageForRuntimeEvent(
     || event.type === "tool_execution_end"
   ) {
     return messages.find((message) =>
-      piToolCallIdFromProjectedMessageId(message.id) === event.toolCallId
+      message.id.includes(":tool:") && piToolCallIdFromProjectedMessageId(message.id) === event.toolCallId
     );
   }
   if (event.type === "message_start" || event.type === "message_update") {

@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { TFolder } from "obsidian";
 import { assertGenerationInputBudget, createGenerationRequest, freezeGenerationRequest, GENERATION_REQUEST_ENTRY, GENERATION_RESULT_ENTRY } from "../generation/request";
 import { readGenerationSources, isGenerationSourcePath } from "../generation/sources";
-import { generationFileStem, generationReportMarkdown } from "../generation/output";
+import { generationFileStem, generationReportMarkdown, prepareGenerationOutput } from "../generation/output";
 import { buildAgentTurns, isAgentProcessItemType } from "../ui/codex-view/agent-turn-process";
 import { piToolCallIdFromProjectedMessageId } from "../harness/pi-native/pi-chat-ui-projector";
 import { GENERATION_ATTEMPT_ENTRY, generationStageMessage, projectGenerationEntries } from "../generation/projection";
@@ -51,6 +51,12 @@ export async function runGenerationTests(testRoot: string): Promise<void> {
     await symlink(path.join(root, "资料/原文.md"), path.join(root, "资料/链接.md"));
     assert.equal((await readGenerationSources(root, ["资料/链接.md"])).sources.length, 0);
     const markdown = generationReportMarkdown(request, "报告正文", ["资料/原文.md"]); assert.match(markdown, /\[\[资料\/原文\|原文\]\]/u); assert.match(markdown, /生成时间/u);
+    const body = "# 施工总结 ###\n\n正文保持原样。\n\n```md\n# 这是例子\n```";
+    const recovered = prepareGenerationOutput(request, assessment.sources, JSON.stringify({ markdown: body }));
+    assert.equal(recovered.title, "施工总结");
+    assert.ok(recovered.content.endsWith(body + "\n"));
+    assert.equal(recovered.characterCount, Array.from(body).length);
+    assert.throws(() => prepareGenerationOutput(request, assessment.sources, JSON.stringify({ markdown: "# 第一份\n\n# 第二份" })), /报告格式无效/u);
     assertLocalReportTime(request);
     const result = { requestId: request.id, outputKind: "markdown" as const, writeState: "verified" as const, path: "输出/报告/主题 · 简报.md", readFailures: [{ path: "资料/缺失.md", reason: "未找到" }] };
     const entries = [{ type: "custom", customType: GENERATION_REQUEST_ENTRY, data: { productRunId: "r1", request } }, { type: "custom", customType: GENERATION_RESULT_ENTRY, data: { productRunId: "r1", result } }];
@@ -196,11 +202,19 @@ async function assertConversationLocations(root: string): Promise<void> {
     getMarkdownFiles: () => notes.map(path => ({ path })),
     createFolder: async (name: string) => { await mkdir(path.join(root, name)); created.push(name); files.set(name, new TFolder()); }
   } };
-  const plugin = { app, settings: { knowledgeBase: { get folderBindings() { return bindings; } } }, getVaultPath: () => root };
+  let rootReads = 0;
+  const plugin = { app, settings: { knowledgeBase: { get folderBindings() { rootReads++; return bindings; } } }, getVaultPath: () => root };
   const service = new GenerationService(plugin as never);
   assert.equal(service.outputDirectory("markdown"), "资料/报告"); assert.equal(service.outputDirectory("canvas"), "资料/导图");
+  rootReads = 0;
   assert.deepEqual(service.availableNotes(), ["资料/原文.md", "输出/旧复盘.md"]);
+  assert.equal(rootReads, 1, "listing available notes reads output settings once");
+  rootReads = 0;
   assert.deepEqual(service.sourcesFromPath("资料"), ["资料/原文.md"]);
+  assert.equal(rootReads, 1, "choosing a folder reads output settings once");
+  const canInclude = service.sourcePathFilter();
+  assert.equal(canInclude("资料/报告/旧报告.md"), false);
+  assert.equal(canInclude("归档/旧报告.md"), true);
   assert.deepEqual(service.sourcesFromSession({ messages: notes.map(vaultRelativePath => ({ role: "user", noteMentions: [{ vaultRelativePath }] })) } as never), ["资料/原文.md", "输出/旧复盘.md"]);
 
   bindings = emptyKnowledgeFolderBindings();

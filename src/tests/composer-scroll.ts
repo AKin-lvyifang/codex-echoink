@@ -11,6 +11,16 @@ export function runComposerScrollTests(): void {
   try {
     const scheduled: (() => void)[] = [], passes: string[] = [];
     const scheduler = new MessageScrollFollowController();
+    for (const pair of [[true, true], [false, true], [true, false]]) {
+      let queued = 0;
+      for (const viewportOnly of pair) scheduler.scheduleRender({ fromScroll: true, viewportOnly }, fn => scheduled.push(fn), options => {
+        queued++;
+        assert.equal(!!options.viewportOnly, pair.every(Boolean), "scrolling never suppresses a pending content update");
+      });
+      assert.equal(scheduled.length, 1);
+      scheduled.shift()!();
+      assert.equal(queued, 1);
+    }
     scheduler.recordAutomaticScroll(0, 31);
     scheduler.handleScroll(false, 31);
     assert.equal(scheduler.paused, false, "new content below an automatic scroll does not masquerade as the reader scrolling away");

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { Platform } from "obsidian";
+import { EventEmitter } from "node:events";
+import { Platform, type WorkspaceLeaf, type WorkspaceWindow } from "obsidian";
 import { attachTestConversationRunService } from "./conversation-run-host";
 import type CodexForObsidianPlugin from "../main";
 import { QuickChatWindowController } from "../plugin/quick-chat-window";
@@ -15,6 +16,10 @@ import {
 export async function runQuickChatWindowTests(): Promise<void> {
   migrationRetainsNoteReferencesWithTheDraft();
   const registrations = new Map<string, () => void>();
+  const appEvents = new EventEmitter();
+  const otherListener = () => undefined;
+  appEvents.on("before-quit", otherListener);
+  appEvents.on("will-quit", otherListener);
   const bridge: QuickGlobalShortcutBridge = {
     register(accelerator, callback) {
       if (registrations.has(accelerator)) return false;
@@ -29,24 +34,25 @@ export async function runQuickChatWindowTests(): Promise<void> {
   const controllers: QuickChatWindowController[] = [];
   const createController = () => {
     const settings = { quickChat: { enabled: true, hotkey: "CommandOrControl+Shift+E" } };
+    const cleanup: (() => void)[] = [];
     const plugin = {
       settings,
+      register: (dispose: () => void) => { cleanup.push(dispose); },
       registerEvent: () => undefined,
       app: { workspace: { on: () => ({}) } }
     } as unknown as CodexForObsidianPlugin;
     const controller = new QuickChatWindowController(plugin);
     controllers.push(controller);
-    return { controller, settings };
+    return { controller, settings, cleanup, plugin };
   };
   try {
     Platform.isDesktopApp = true;
-    Object.defineProperty(globalThis, "window", {
-      configurable: true,
-      value: { require: () => ({ globalShortcut: bridge }) }
-    });
+    const ownerWindow = Object.assign(new EventTarget(), { require: () => ({ globalShortcut: bridge, app: appEvents }) });
+    Object.defineProperty(globalThis, "window", { configurable: true, value: ownerWindow });
     const first = createController();
     const second = createController();
     assert.deepEqual(first.controller.applySettings(), { ok: true, reason: "" });
+    assert.deepEqual(appEvents.listeners("before-quit"), [otherListener], "the accelerator alone does not need an app quit hook");
     const firstCallback = registrations.get(first.settings.quickChat.hotkey);
     assert.deepEqual(second.controller.applySettings(), { ok: false, reason: "occupied" });
     assert.equal(registrations.get(first.settings.quickChat.hotkey), firstCallback,
@@ -80,6 +86,59 @@ export async function runQuickChatWindowTests(): Promise<void> {
     assert.equal(registrations.has(reloaded.settings.quickChat.hotkey), false);
     reloaded.settings.quickChat.enabled = true;
     assert.deepEqual(reloaded.controller.applySettings(), { ok: true, reason: "" });
+    ownerWindow.dispatchEvent(new Event("unload"));
+    assert.equal(registrations.has(reloaded.settings.quickChat.hotkey), false, "renderer reload releases its shortcut");
+    assert.equal(registrations.get("CommandOrControl+Shift+X"), otherPluginCallback);
+
+    const { controller, plugin, cleanup } = createController();
+    const native = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false,
+      isVisible: () => true,
+      setAlwaysOnTop: () => undefined,
+      setVisibleOnAllWorkspaces: () => undefined
+    });
+    native.on("close", otherListener);
+    const popout = Object.assign(new EventTarget(), {
+      require: () => ({ getCurrentWindow: () => native }),
+      document: Object.assign(new EventTarget(), {
+        body: Object.assign(new EventTarget(), {
+          classList: { add: () => undefined, remove: () => undefined }
+        })
+      })
+    });
+    const adopt = (controller as unknown as {
+      adopt(target: WorkspaceWindow, leaf: WorkspaceLeaf): void;
+    }).adopt.bind(controller);
+    const target = { win: popout } as unknown as WorkspaceWindow;
+    const leaf = { view: new CodexView({} as WorkspaceLeaf, plugin) } as WorkspaceLeaf;
+    let migrations = 0;
+    controller.returnToSidebar = async () => { migrations++; };
+    let prevented = 0;
+    const nativeClose = () => native.emit("close", { preventDefault() { prevented++; } });
+
+    adopt(target, leaf);
+    assert.equal(appEvents.listenerCount("before-quit"), 2);
+    assert.equal(appEvents.listenerCount("will-quit"), 2);
+    nativeClose();
+    assert.equal(migrations, 1, "ordinary close returns to the sidebar");
+    assert.equal(prevented, 1);
+    appEvents.emit("before-quit");
+    nativeClose();
+    assert.equal(migrations, 1, "app quit allows native close without migration");
+    assert.equal(prevented, 1);
+    popout.dispatchEvent(new Event("unload"));
+    assert.deepEqual(native.listeners("close"), [otherListener]);
+    assert.deepEqual(appEvents.listeners("before-quit"), [otherListener]);
+    assert.deepEqual(appEvents.listeners("will-quit"), [otherListener]);
+
+    adopt(target, leaf);
+    appEvents.emit("will-quit");
+    nativeClose();
+    assert.equal(migrations, 1, "the will-quit fallback also leaves native close alone");
+    cleanup.forEach(dispose => dispose());
+    assert.deepEqual(native.listeners("close"), [otherListener], "plugin disable releases only its own popout hook");
+    assert.deepEqual(appEvents.listeners("before-quit"), [otherListener]);
+    assert.deepEqual(appEvents.listeners("will-quit"), [otherListener]);
   } finally {
     for (const controller of controllers) controller.dispose();
     Platform.isDesktopApp = wasDesktop;

@@ -11,20 +11,25 @@ import type { BodySearchDocument, KnowledgeLinkCue, KnowledgeSearchKind } from "
 import type { KnowledgeLink, KnowledgeRelation, KnowledgeRelationPage } from "./knowledge-relations";
 import type { KnowledgeAgentReadResult, KnowledgeAgentSearchRequest, KnowledgeAgentSearchResult } from "./knowledge-agent-index";
 import { isPrivateNoteSourcePath } from "./note-source-policy";
+import { subscribeVaultFileChanges, subscribeVaultMetadataChanges } from "../platform/vault-events";
+
+const MARKDOWN_SOURCE = /\.(?:md|markdown)$/iu;
+type JournalSearchSettings = { folder: string; format: string; formatHistory: readonly string[] };
+export type VaultSearchEventEntry = Readonly<{ path: string; children?: readonly VaultSearchEventEntry[] }>;
 
 export interface KnowledgeBodySearchPort {
   allowsPath(path: string): boolean;
   scopeKey(): string;
-  invalidate(path?: string): void;
+  invalidate(path?: string, entry?: VaultSearchEventEntry): boolean | void;
   dispose(): void;
   search(request: Readonly<KnowledgeAgentSearchRequest>): Promise<KnowledgeAgentSearchResult>;
   read(input: Readonly<{ vaultRelativePath: string; expectedContentRevision?: string }>): Promise<KnowledgeAgentReadResult>;
 }
 
-export function knowledgeSearchPathKind(relativePath: string, bindings?: KnowledgeFolderBindings | null, excludedRoots: readonly string[] = [], journal?: { folder: string; format: string; formatHistory: readonly string[] }): KnowledgeSearchKind | null {
+export function knowledgeSearchPathKind(relativePath: string, bindings?: KnowledgeFolderBindings | null, excludedRoots: readonly string[] = [], journalSettings?: JournalSearchSettings | (() => JournalSearchSettings)): KnowledgeSearchKind | null {
   const parts = relativePath.split("/");
   if (!relativePath || relativePath.startsWith("/") || /[\\:]/u.test(relativePath) || Array.from(relativePath).some(character => character.charCodeAt(0) <= 31)
-    || parts.some(part => !part || part.startsWith(".")) || !/\.(?:md|markdown)$/iu.test(relativePath)
+    || parts.some(part => !part || part.startsWith(".")) || !MARKDOWN_SOURCE.test(relativePath)
     || isPrivateNoteSourcePath(relativePath, excludedRoots)) return null;
   // Disabled bindings still own their paths. Never reclassify them as notes.
   const matches = bindings ? KNOWLEDGE_ROOT_ROLES.flatMap(role => bindings.roles[role].readPaths
@@ -36,11 +41,14 @@ export function knowledgeSearchPathKind(relativePath: string, bindings?: Knowled
       && bindings.roles[match.role].enabled && bindings.roles[match.role].searchEnabled !== false);
     if (shared) role = shared.role;
   }
-  if (!role && journal?.folder && relativePath.startsWith(`${journal.folder}/`)) role = "journal";
-  if (!role && journal?.folder === "" && parseJournalDate(relativePath, "", journal.format, journal.formatHistory)) role = "journal";
-  if (!role && bindings && (parts.length === 1 || journal?.folder === "")) {
-    if (bindings.roles.journal.native && !bindings.roles.journal.readPaths.length && (journal ? parseJournalDate(relativePath, "", journal.format, journal.formatHistory) : /^\d{4}-\d{2}-\d{2}\.(?:md|markdown)$/u.test(relativePath))) role = "journal";
-    else if (bindings.roles.templates.native && !bindings.roles.templates.readPaths.length) role = "templates";
+  if (!role) {
+    const journal = typeof journalSettings === "function" ? journalSettings() : journalSettings;
+    if (journal?.folder && relativePath.startsWith(`${journal.folder}/`)) role = "journal";
+    if (journal?.folder === "" && parseJournalDate(relativePath, "", journal.format, journal.formatHistory)) role = "journal";
+    if (!role && bindings && (parts.length === 1 || journal?.folder === "")) {
+      if (bindings.roles.journal.native && !bindings.roles.journal.readPaths.length && (journal ? parseJournalDate(relativePath, "", journal.format, journal.formatHistory) : /^\d{4}-\d{2}-\d{2}\.(?:md|markdown)$/u.test(relativePath))) role = "journal";
+      else if (bindings.roles.templates.native && !bindings.roles.templates.readPaths.length) role = "templates";
+    }
   }
   if (role === "templates" || role === "assets") return null;
   if (role && bindings && (!bindings.roles[role].enabled || bindings.roles[role].searchEnabled === false)) return null;
@@ -49,21 +57,16 @@ export function knowledgeSearchPathKind(relativePath: string, bindings?: Knowled
 
 /** Bind public host events once per owning runtime; release is idempotent. */
 export function bindVaultBodySearchEvents(app: App, target: Pick<KnowledgeBodySearchPort, "invalidate">,
-  options: Readonly<{ vaultEvents?: boolean }> = {}): () => void {
-  const releases: (() => void)[] = [];
-  const changed = (file: { path: string }) => target.invalidate(file.path);
-  if (options.vaultEvents !== false && app.vault.on) {
-    const refs = [app.vault.on("create", changed), app.vault.on("modify", changed), app.vault.on("delete", changed)];
-    refs.forEach(ref => releases.push(() => app.vault.offref(ref)));
-    const ref = app.vault.on("rename", (file, oldPath) => { changed(file); target.invalidate(oldPath); });
-    releases.push(() => app.vault.offref(ref));
-  }
-  if (app.metadataCache?.on) {
-    const ref = app.metadataCache.on("changed", changed);
-    releases.push(() => app.metadataCache.offref(ref));
-  }
-  let released = false;
-  return () => { if (released) return; released = true; releases.forEach(release => release()); };
+  options: Readonly<{ vaultEvents?: boolean; onInvalidated?: () => void }> = {}): () => void {
+  const releaseVault = options.vaultEvents === false ? undefined : subscribeVaultFileChanges(app.vault, event => {
+    const changed = target.invalidate(event.path, event.file);
+    const previous = event.kind === "rename" && target.invalidate(event.oldPath, event.file);
+    if (changed || previous) options.onInvalidated?.();
+  });
+  const releaseMetadata = subscribeVaultMetadataChanges(app, ({ file, path }) => {
+    if (file && path !== undefined && target.invalidate(path, file)) options.onInvalidated?.();
+  });
+  return () => { releaseVault?.(); releaseMetadata(); };
 }
 
 /** Public Vault API adapter with a bounded, ephemeral search index. */
@@ -72,17 +75,26 @@ export class VaultBodySearch implements KnowledgeBodySearchPort {
   private disposed = false;
   private indexedScope?: string;
   private observedPaths = new Set<string>();
-  private readonly activeReads = new Set<{ path: string; invalidated: boolean }>();
+  private readonly activeReads = new Map<string, Set<{ invalidated: boolean }>>();
   private readonly memory = new BodySearchMemoryIndex();
   constructor(private readonly app: App, private readonly bindings: () => KnowledgeFolderBindings | null | undefined,
     private readonly options: Readonly<{ excludedRoots?: () => readonly string[]; resolveSourcePath?: (path: string) => Promise<string>; onJournalSearch?: () => void | Promise<void>; journalSettings?: () => ReturnType<typeof readNativeJournalSettings> }> = {}) {}
-  invalidate(path?: string): void {
-    if (this.disposed) return;
+  invalidate(path?: string, entry?: VaultSearchEventEntry): boolean {
+    if (this.disposed) return false;
     const normalized = path?.replace(/\\/gu, "/").replace(/\/+$/u, "");
-    if (normalized !== undefined && !this.relevantEvent(normalized)) return;
+    if (normalized !== undefined && !this.relevantEvent(normalized, entry)) return false;
     this.generation += 1;
-    for (const reading of this.activeReads) if (normalized === undefined || this.containsPath(normalized, reading.path)) reading.invalidated = true;
+    if (normalized === undefined) this.observedPaths.clear();
+    if (normalized !== undefined && entry instanceof TFile) {
+      for (const reading of this.activeReads.get(normalized) ?? []) reading.invalidated = true;
+      this.memory.invalidateFile(normalized);
+      return true;
+    }
+    for (const [path, readers] of this.activeReads) {
+      if (normalized === undefined || this.containsPath(normalized, path)) for (const reading of readers) reading.invalidated = true;
+    }
     this.memory.invalidate(normalized);
+    return true;
   }
   dispose(): void {
     if (this.disposed) return;
@@ -107,17 +119,39 @@ export class VaultBodySearch implements KnowledgeBodySearchPort {
     return null;
   }
   private journal() { return this.options.journalSettings?.() ?? readNativeJournalSettings(this.app, undefined, this.bindings()); }
-  allowsPath(path: string): boolean { return knowledgeSearchPathKind(path, this.bindings(), this.excludedRoots(), this.journal()) !== null; }
+  allowsPath(path: string): boolean { return knowledgeSearchPathKind(path, this.bindings(), this.excludedRoots(), () => this.journal()) !== null; }
   scopeKey(): string { return JSON.stringify([this.bindings(), this.excludedRoots() ?? [], this.journal()]); }
   private containsPath(directory: string, path: string): boolean { return !directory || directory === path || path.startsWith(`${directory}/`); }
-  private relevantEvent(path: string): boolean {
-    if (this.allowsPath(path)) return true;
-    // Deleted/renamed directories may no longer exist in the live Vault listing.
-    // Recheck current policy so remembered paths cannot bypass private/disabled roots.
+  private relevantEvent(path: string, entry?: VaultSearchEventEntry): boolean {
+    if (MARKDOWN_SOURCE.test(path) && this.allowsPath(path)) return true;
+    if (entry instanceof TFile) return false;
+    if (path.split("/").some(part => part.startsWith(".")) || isPrivateNoteSourcePath(path, this.excludedRoots())) return false;
+
+    // Obsidian supplies the entry even after it leaves its old path. Path-only
+    // callers can still use the live tree or the paths already seen by a search.
+    if (!entry?.children) {
+      try { entry = this.app.vault.getAbstractFileByPath(path) ?? entry; }
+      catch { /* A scoped host may refuse a lookup outside its readable paths. */ }
+      if (entry && !entry.children) return false;
+    }
+    if (entry?.children && this.folderHasSearchSource(path, entry)) return true;
     const affected = (source: string) => this.containsPath(path, source) && this.allowsPath(source);
     for (const source of this.observedPaths) if (affected(source)) return true;
-    for (const reading of this.activeReads) if (affected(reading.path)) return true;
-    return this.app.vault.getMarkdownFiles().some(file => affected(file.path));
+    for (const source of this.activeReads.keys()) if (affected(source)) return true;
+    return false;
+  }
+  private folderHasSearchSource(path: string, entry: VaultSearchEventEntry): boolean {
+    const folders = [entry.children!];
+    const currentPrefix = entry.path && `${entry.path}/`;
+    const eventPrefix = path && `${path}/`;
+    while (folders.length) {
+      for (const child of folders.pop()!) {
+        if (child.children) { folders.push(child.children); continue; }
+        const source = child.path.startsWith(currentPrefix) ? eventPrefix + child.path.slice(currentPrefix.length) : child.path;
+        if (this.containsPath(path, source) && MARKDOWN_SOURCE.test(source) && this.allowsPath(source)) return true;
+      }
+    }
+    return false;
   }
   private allowed(filePath: string): KnowledgeSearchKind {
     this.assertOpen();
@@ -145,8 +179,10 @@ export class VaultBodySearch implements KnowledgeBodySearchPort {
     const canonicalPath = this.options.resolveSourcePath ? await this.sourcePath(file.path) : file.path;
     input.check?.();
     const version = JSON.stringify([file.stat.mtime, file.stat.size, file.basename]);
-    const reading = { path: input.vaultRelativePath, invalidated: false };
-    this.activeReads.add(reading);
+    const reading = { invalidated: false };
+    const readers = this.activeReads.get(input.vaultRelativePath) ?? new Set();
+    readers.add(reading);
+    this.activeReads.set(input.vaultRelativePath, readers);
     try {
       const content = await this.app.vault.read(file);
       input.check?.();
@@ -161,7 +197,10 @@ export class VaultBodySearch implements KnowledgeBodySearchPort {
       if (input.expectedContentRevision && input.expectedContentRevision !== contentRevision) throw Object.assign(new Error("Source changed"), { code: "source_changed" });
       return { entryId: `body:${file.path}`, vaultRelativePath: file.path, kind, title: file.basename,
         contentRevision, content, recordedAt: Math.trunc(file.stat.mtime), verificationStatus: "local_revision_verified", rawSources: [] };
-    } finally { this.activeReads.delete(reading); }
+    } finally {
+      readers.delete(reading);
+      if (!readers.size) this.activeReads.delete(input.vaultRelativePath);
+    }
   }
   async search(request: Readonly<KnowledgeAgentSearchRequest>): Promise<KnowledgeAgentSearchResult> {
     if (!request.candidateSearch) return this.searchPage(request);

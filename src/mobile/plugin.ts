@@ -1,4 +1,5 @@
 import { WorkbenchNotices } from "../membership/workbench-notices";
+import { subscribeVaultFileChanges } from "../platform/vault-events";
 import { settingsErrorText } from "../core/error-copy";
 import { ReleaseUpdateController } from "../settings/release-update";
 import { isEmptyEchoInkPluginData } from "../settings/plugin-data";
@@ -155,9 +156,11 @@ export default class EchoInkMobilePlugin extends Plugin {
       this.startXiaoechoCatalog();
       await this.initializeTaskData(() => this.startTaskServices());
       this.registerTaskLifecycle();
-      const noteSync = (file: { path: string }, kind: "create" | "modify" | "delete" | "rename", oldPath?: string) => { this.company?.overview?.noteVaultChange(file.path); this.company?.requests?.noteVaultChange(file.path); this.cloudSync?.noteVaultChange(file.path, kind, oldPath); };
-      this.registerEvent(this.app.vault.on("create", file => noteSync(file, "create"))); this.registerEvent(this.app.vault.on("modify", file => noteSync(file, "modify")));
-      this.registerEvent(this.app.vault.on("delete", file => noteSync(file, "delete"))); this.registerEvent(this.app.vault.on("rename", (file, oldPath) => noteSync(file, "rename", oldPath)));
+      this.register(subscribeVaultFileChanges(this.app.vault, event => {
+        this.company?.overview?.noteVaultChange(event.path);
+        this.company?.requests?.noteVaultChange(event.path);
+        this.cloudSync?.noteVaultChange(event.path, event.kind, event.kind === "rename" ? event.oldPath : undefined, event.isFile);
+      }));
       await this.services.initializeFinance();
       this.applyAppearanceTheme();
       this.register(this.accountService.subscribe(() => { this.applyAppearanceTheme(); this.services.lifestyle.refresh(); this.services.notifyHomeSurfacesChanged(); }));

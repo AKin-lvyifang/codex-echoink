@@ -1,5 +1,11 @@
 // Explicit entry inventory. New *-tests.mjs files must be assigned a group.
 export const local = [
+  "scripts/diary-event-perf-tests.mjs",
+  "scripts/editor-idle-perf-tests.mjs",
+  "scripts/model-json-tests.mjs",
+  "scripts/pi-lockfile-lazy-tests.mjs",
+  "scripts/shared-token-ranks-tests.mjs",
+  "scripts/startup-perf-tests.mjs",
   "scripts/mobile-knowledge-maintenance-tests.mjs",
   "scripts/current-date-context-tests.mjs",
   "scripts/chat-knowledge-candidates-tests.mjs",

@@ -467,3 +467,8 @@ export async function loadPdfJs(): Promise<unknown> {
 }
 
 export function sanitizeHTMLToDom(html: string): DocumentFragment { return document.createRange().createContextualFragment(html); }
+
+export function getFrontMatterInfo(text: string) {
+  const match = /^---\r?\n(?:[^\n]*\r?\n)*?---(?:\r?\n|$)/u.exec(text);
+  return { exists: match !== null, contentStart: match?.[0].length ?? 0 };
+}

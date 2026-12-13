@@ -80,16 +80,38 @@ export class HomeWorkbenchDataService {
   ) {}
 
   getJournalDirectory(): string {
-    return readNativeJournalSettings(this.app, this.journalDirectoryProvider(), this.bindings()).folder;
+    return this.getJournalSettings().folder;
+  }
+
+  getJournalSettings(): ReturnType<typeof readNativeJournalSettings> {
+    return readNativeJournalSettings(this.app, this.journalDirectoryProvider(), this.bindings());
+  }
+
+  journalDateForFile(file: TFile, settings: ReturnType<typeof readNativeJournalSettings>): string | null {
+    if (!settings.available || !this.includeNotePath(file.path)) return null;
+    return journalDateFromPath(file.path, settings.folder, settings.format, settings.formatHistory);
+  }
+
+  *journalFiles(settings = this.getJournalSettings()): Generator<{ file: TFile; date: string }, void> {
+    if (!settings.available) return;
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      const date = this.journalDateForFile(file, settings);
+      if (date) yield { file, date };
+    }
   }
 
   /** Metadata only: the journal page reads bodies solely for its visible rows. */
-  async buildJournalRecords() {
-    const settings = readNativeJournalSettings(this.app, this.journalDirectoryProvider(), this.bindings());
-    const readable = settings.available && (!settings.folder || this.app.vault.getAbstractFileByPath(settings.folder) instanceof TFolder);
-    const records = readable ? this.app.vault.getMarkdownFiles()
-      .filter(file => this.includeNotePath(file.path) && journalDateFromPath(file.path, settings.folder, settings.format, settings.formatHistory))
-      .map(file => this.recordForFile(file, settings.folder, settings.format, settings.formatHistory)) : [];
+  async buildJournalRecords(nextSlice?: () => Promise<() => boolean>) {
+    const settings = this.getJournalSettings();
+    const records: HomeVaultFileRecord[] = [];
+    if (settings.available) {
+      let hasTime = nextSlice ? await nextSlice() : undefined;
+      for (const file of this.app.vault.getMarkdownFiles()) {
+        if (nextSlice && !hasTime?.()) hasTime = await nextSlice();
+        const date = this.journalDateForFile(file, settings);
+        if (date) records.push(this.recordForFile(file, date));
+      }
+    }
     return { settings, records };
   }
 
@@ -98,8 +120,8 @@ export class HomeWorkbenchDataService {
   }
 
   existingJournalForDate(date: Date): TFile | null {
-    if (!readNativeJournalSettings(this.app, this.journalDirectoryProvider(), this.bindings()).available) return null;
-    const settings = readNativeJournalSettings(this.app, this.journalDirectoryProvider(), this.bindings());
+    const settings = this.getJournalSettings();
+    if (!settings.available) return null;
     const path = preferredJournalPath(this.app.vault.getMarkdownFiles().map(file => file.path), date, settings.folder, settings.format, settings.formatHistory);
     const file = path ? this.app.vault.getAbstractFileByPath(path) : null;
     return file instanceof TFile ? file : null;
@@ -117,10 +139,10 @@ export class HomeWorkbenchDataService {
     const journalDirectory = journalSettings.folder;
     const files = this.app.vault.getMarkdownFiles();
     const records = files.filter((file) => this.includeNotePath(file.path)).map((file) =>
-      this.recordForFile(file, journalDirectory, journalSettings.format, journalSettings.formatHistory)
+      this.recordForFile(file, journalDateFromPath(file.path, journalDirectory, journalSettings.format, journalSettings.formatHistory))
     );
     const byDate = new Map<string, HomeActivityDay>();
-    for (const event of this.activityService?.snapshot().events ?? []) {
+    for (const event of this.activityService?.snapshot(false).events ?? []) {
       if (!this.includeNotePath(event.path)) continue;
       const day = byDate.get(event.date) ?? { date: event.date, count: 0, fileCount: 0, checkCount: 0, level: "low" as const };
       day.count++; day.fileCount++;
@@ -232,8 +254,7 @@ export class HomeWorkbenchDataService {
     return { status: "saved", path: targetPath, file };
   }
 
-  private recordForFile(file: TFile, journalDirectory: string, journalFormat: string, history: readonly string[] = []): HomeVaultFileRecord {
-    const journalDate = journalDateFromPath(file.path, journalDirectory, journalFormat, history);
+  private recordForFile(file: TFile, journalDate: string | null): HomeVaultFileRecord {
     const cache = journalDate
       ? this.app.metadataCache.getFileCache(file)
       : null;

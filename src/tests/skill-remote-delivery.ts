@@ -8,6 +8,8 @@ import path from "node:path";
 import { SkillContentResolver, SKILL_PRODUCT_RULES, skillLocalPath } from "../harness/resources/skill-content";
 import { renderBuiltinSkill, getBuiltinSkillDefinition, isRemoteOnlySkill, REMOTE_ONLY_SKILL_IDS } from "../harness/resources/builtin-skills";
 import { SkillRuntimeCoordinator } from "../harness/resources/skill-runtime";
+import { EchoInkResourceCatalogService } from "../plugin/resource-catalog-service";
+import { defaultResourceSettings } from "../resources/registry";
 import { createControlledVaultResourceLoader } from "../harness/pi-native/controlled-resources";
 import { skillPluginVersionSupported } from "../membership/skill-delivery";
 import { MobileSkillsService } from "../mobile/skills";
@@ -38,6 +40,32 @@ export async function runRemoteSkillDeliveryTests(): Promise<void> {
       assert.equal(requiresProductFreshnessVerification("核对现在的政策与当前价格"), true);
       assert.equal(requiresProductFreshnessVerification("记一下我今天早餐花了12块"), false);
       assert.match(SKILL_PRODUCT_RULES, /推进/u); assert.match(SKILL_PRODUCT_RULES, /版本冲突保护/u);
+    });
+    await test("local execution never waits for display metadata, including after a restart", async () => {
+      const config = { resources: defaultResourceSettings() };
+      const vault = path.join(root, "local");
+      const start = () => {
+        const content = new SkillContentResolver({ files: nodeSkillFiles(vault), cacheRoot: ".test-cache",
+          account: () => free.service, pluginVersion: "2.8.8", platform: "desktop", now: free.now });
+        const coordinator = new SkillRuntimeCoordinator(vault, { content });
+        const service = new EchoInkResourceCatalogService({ settings: config, getVaultPath: () => vault,
+          getSkillRuntimeCoordinator: () => coordinator,
+          withEchoInkResourceMutation: async <T>(run: () => Promise<T>) => await run(),
+          saveEchoInkResourceMutation: async () => {} } as never);
+        return { service, coordinator };
+      };
+      const { coordinator, service } = start();
+      const count = () => free.calls.filter(call => call.path.endsWith("/catalog")).length;
+      const before = count();
+      await service.buildRuntimeCatalog("execution");
+      assert.equal((await coordinator.resolveById("obsidian-cli")).id, "obsidian-cli");
+      assert.equal(count(), before);
+      const loaded = (await service.buildRuntimeCatalog()).find(row => row.metadata?.resourceId === "deep-understanding");
+      assert.equal(count(), before + 1);
+      assert.ok(loaded?.metadata?.remoteCatalog);
+      const after = (await start().service.buildRuntimeCatalog("execution")).find(row => row.id === loaded.id);
+      assert.deepEqual(after?.metadata?.remoteCatalog, loaded.metadata.remoteCatalog);
+      assert.equal(count(), before + 1);
     });
     const f = await account(), vault = path.join(root, "paid"), files = nodeSkillFiles(vault);
     const resolver = (platform: "desktop" | "ios" | "android" = "desktop") => new SkillContentResolver({ files, cacheRoot: ".configured/plugins/codex-echoink/skill-cache", account: () => f.service, pluginVersion: "2.8.8", platform, now: f.now });

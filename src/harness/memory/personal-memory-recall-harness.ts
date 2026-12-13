@@ -1,6 +1,6 @@
 import { buildMemoryNavigation } from "./memory-navigation";
 import { MEMORY_ASSOCIATION_ADMISSION_THRESHOLD, type MemoryAssociationJudgment } from "./memory-association";
-import { prepareMemoryCatalog, normalizeMemoryDirectoryNames } from "./memory-catalog";
+import { selectDecisionCatalog, normalizeMemoryDirectoryNames } from "./memory-catalog";
 import type { MemoryRecallReceipt, MemoryRecallAttempt } from "./memory-recall-receipt";
 import { estimateTokenValue } from "../usage/token-estimator";
 import { estimateTokenValueAsync } from "../usage/token-estimator";
@@ -200,11 +200,11 @@ export class PersonalMemoryRecallHarness {
       if (decisions && catalog.length) {
         const startedAt = Date.now();
         // Drex owns its model budget/chunking. A small chat model must not trim the cloud catalog.
-        const sent = await prepareMemoryCatalog(catalog, { tokenBudget: Number.POSITIVE_INFINITY,
-          ...(this.options.completeCatalog ? {} : { maxEntries: 1_000 }) });
-        const cloudBatches = this.options.completeCatalog && sent.entries.length > 250
-          ? Array.from({ length: Math.ceil(sent.entries.length / 250) }, (_, index) => sent.entries.slice(index * 250, (index + 1) * 250))
-          : [sent.entries];
+        const sent = selectDecisionCatalog(catalog, this.options.completeCatalog ? Infinity : 1_000);
+        const sentIds = sent.map(entry => entry.id);
+        const cloudBatches = this.options.completeCatalog && sent.length > 250
+          ? Array.from({ length: Math.ceil(sent.length / 250) }, (_, index) => sent.slice(index * 250, (index + 1) * 250))
+          : [sent];
         const cloudResults: NonNullable<Awaited<ReturnType<typeof decisions.judgeMemory>>>[] = [];
         for (const memories of cloudBatches) {
           if (!memories.length || input.signal?.aborted) break;
@@ -218,11 +218,11 @@ export class PersonalMemoryRecallHarness {
           selected: cloudResults.flatMap(response => response.selected),
           probabilities: Object.assign({}, ...cloudResults.map(response => response.probabilities)) as Record<string, number>
         } : null;
-        const invalidProbabilities = judged && !sent.entries.every(entry => typeof judged!.probabilities?.[entry.id] === "number"
+        const invalidProbabilities = judged && !sent.every(entry => typeof judged!.probabilities?.[entry.id] === "number"
           && Number.isFinite(judged!.probabilities[entry.id]) && judged!.probabilities[entry.id] >= 0 && judged!.probabilities[entry.id] <= 1);
         if (invalidProbabilities) judged = null;
         const diagnostic = decisions.diagnostic?.(input.decisionTurnId!);
-        attempts.push({ catalogCount: catalog.length, sentCount: sent.entries.length, sentIds: sent.entries.map(entry => entry.id), ...(sent.prefiltered ? { prefilterReason: sent.reason } : {}), route: "decisions", status: judged ? "selected" : "fallback", selectedIds: judged?.selected ?? [],
+        attempts.push({ catalogCount: catalog.length, sentCount: sent.length, sentIds, ...(sent.length < catalog.length ? { prefilterReason: "protocol_limit" } : {}), route: "decisions", status: judged ? "selected" : "fallback", selectedIds: judged?.selected ?? [],
           ...(diagnostic?.threshold === undefined ? {} : { threshold: diagnostic.threshold }),
           ...(diagnostic?.orderEnsemble ? { orderEnsemble: diagnostic.orderEnsemble } : {}),
           ...(!judged ? { reason: invalidProbabilities ? "invalid_response" : diagnostic?.reason ?? "unavailable" } : !judged.selected.length && localMatch ? { reason: "empty_local_hit" } : {}),
@@ -232,7 +232,7 @@ export class PersonalMemoryRecallHarness {
           const ids = judged.selected.filter(id => known.has(id));
           judgedEmpty = ids.length === 0;
           if (ids.length || !localMatch || !this.options.directory) {
-            associationJudgment = { route: "decisions", seenIds: sent.entries.map(entry => entry.id), probabilities: judged.probabilities };
+            associationJudgment = { route: "decisions", seenIds: sentIds, probabilities: judged.probabilities };
             directorySelection = Object.freeze({ status: "selected" as const, ids: Object.freeze(ids),
             stats: Object.freeze({ catalogCount: catalog.length, included: catalog.length, truncated: 0, tokens: 0, elapsedMs: Date.now() - startedAt }) });
           }

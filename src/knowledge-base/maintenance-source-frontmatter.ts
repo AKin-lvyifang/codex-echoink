@@ -79,23 +79,52 @@ export function readMaintenanceSourceStatus(markdown: string): unknown {
   return readMaintenanceSourceStateProperty(markdown).value;
 }
 
+export interface MaintenanceFrontmatterProperty { present: boolean; value?: unknown; error?: string }
+export type MaintenanceFrontmatterPropertyReader = (key: string) => MaintenanceFrontmatterProperty;
+
+function sourceFrontmatterProperty(pair: Pair | undefined, key: string): MaintenanceFrontmatterProperty {
+  if (!pair) return { present: false };
+  if (!isScalar(pair.key) || pair.key.anchor || pair.key.tag) return { present: true, error: `${key}属性不能安全读取，保留原值` };
+  const value = pair.value;
+  if (value === null) return { present: true, value: null };
+  if (isScalar(value) && !value.anchor && !value.tag) return { present: true, value: value.value };
+  if (isSeq(value) && !value.anchor && !value.tag && value.items.every(item => isScalar(item) && !item.anchor && !item.tag)) {
+    return { present: true, value: value.items.map(item => isScalar(item) ? item.value : null) };
+  }
+  return { present: true, error: `${key}属性不是明确的普通值，保留原值` };
+}
+
+function unreadableSourceFrontmatterProperty(): MaintenanceFrontmatterProperty {
+  return { present: true, error: "文件头无法明确解析，保留原文件" };
+}
+
 /** Read one property without treating an empty or unsupported value as absence. */
-export function readMaintenanceFrontmatterProperty(markdown: string, key: string): { present: boolean; value?: unknown; error?: string } {
+export function readMaintenanceFrontmatterProperty(markdown: string, key: string): MaintenanceFrontmatterProperty {
   try {
     const parsed = parseSourceFrontmatter(markdown);
     if (!parsed || !isMap(parsed.document.contents)) return { present: false };
     const pair = parsed.document.contents.items.find(item => isScalar(item.key) && item.key.value === key);
-    if (!pair) return { present: false };
-    if (!isScalar(pair.key) || pair.key.anchor || pair.key.tag) return { present: true, error: `${key}属性不能安全读取，保留原值` };
-    const value = pair.value;
-    if (value === null) return { present: true, value: null };
-    if (isScalar(value) && !value.anchor && !value.tag) return { present: true, value: value.value };
-    if (isSeq(value) && !value.anchor && !value.tag && value.items.every(item => isScalar(item) && !item.anchor && !item.tag)) {
-      return { present: true, value: value.items.map(item => isScalar(item) ? item.value : null) };
-    }
-    return { present: true, error: `${key}属性不是明确的普通值，保留原值` };
+    return sourceFrontmatterProperty(pair, key);
   } catch {
-    return { present: true, error: "文件头无法明确解析，保留原文件" };
+    return unreadableSourceFrontmatterProperty();
+  }
+}
+
+/** Temporary reader for callers that inspect several properties of one document. */
+export function readMaintenanceFrontmatter(markdown: string): {
+  keys: Iterable<string>;
+  malformed: boolean;
+  read: MaintenanceFrontmatterPropertyReader;
+} {
+  try {
+    const parsed = parseSourceFrontmatter(markdown);
+    const fields = new Map<string, Pair>();
+    if (parsed && isMap(parsed.document.contents)) for (const pair of parsed.document.contents.items) {
+      if (isScalar(pair.key) && typeof pair.key.value === "string") fields.set(pair.key.value, pair);
+    }
+    return { keys: fields.keys(), malformed: false, read: key => sourceFrontmatterProperty(fields.get(key), key) };
+  } catch {
+    return { keys: [], malformed: true, read: unreadableSourceFrontmatterProperty };
   }
 }
 

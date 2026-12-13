@@ -2,9 +2,41 @@
 
 只向命名的 disposable Vault 注入临时测量代码。测量埋点仅在内存中，不修改源码或产物。第一批实现另由功能分支提交。默认目标是 `~/EchoInk-TestVaults/测试仓库-运行丝滑度验收`，端口 `19463`；每次连接先读回 Vault 身份，拒绝真实 Vault。Node 22 或以上即可运行 CDP 脚本，不依赖 Playwright。
 
+## 普通笔记打字与跨插件对照
+
+先在安装了依赖的工作树运行。Node 需要 22 或更新版本。下面的 PowerShell 示例把结果和独立配置放在临时目录，测试库仍由 `prepare.mjs` 从只读样板复制。只在副本里运行，日常 Obsidian 不参与。每次换构建都给副本和结果目录换一个名字。
+
+```powershell
+$env:ECHOINK_PERF_VAULT = Join-Path $HOME 'EchoInk-TestVaults\测试仓库-普通编辑验收'
+$env:ECHOINK_PERF_OUT = Join-Path $env:TEMP 'echoink-editor-sample'
+$env:ECHOINK_PERF_PORT = '19463'
+$env:ECHOINK_PERF_ROUNDS = '5'
+$env:ECHOINK_PERF_NOTES = '7000'
+node scripts/runtime-smoothness/prepare.mjs
+node scripts/runtime-smoothness/configure-loopback.mjs
+```
+
+`prepare.mjs` 构建并部署三件套，保留设置。另一步 `configure-loopback.mjs` 只给刚准备好的副本换本机固定回复配置，关闭云同步和自动打开工作台。本项测试不会发起对话，无须启动模型服务。Windows 默认找 `%LOCALAPPDATA%\Obsidian\Obsidian.exe`，安装位置不同时在准备前设置 `ECHOINK_OBSIDIAN_BIN`。macOS、Linux 也可以通过同名环境变量运行。
+
+用准备脚本最后输出的 `launch` 数组启动独立 Obsidian。第一项是可执行程序，其余各项是参数，完整保留独立配置目录和调试端口。在副本里完成首次引导，允许载入社区插件，暂时关掉所有社区插件。关闭弹窗。回到刚才的终端运行下方命令。
+
+```powershell
+node scripts/runtime-smoothness/desktop-matrix.mjs --keys
+```
+
+如果样板里有 Notebook Navigator，脚本按核心插件、只开 EchoInk、只开 Navigator、两个都开四组对比，交替正反顺序。没有 Navigator 时测前两组。每组重载页面，以免前一组的全局样式注册影响下一组。脚本只往副本的 `EchoInk-performance-fixture` 加合成文档。笔记数参数是目标下限，已超过时保留原数，结果按实际数量记录。
+
+结果在 `desktop-matrix.json`。每轮都保留启用时间、启用后 1.5 秒内的最长主线程任务、垃圾回收后的脚本堆差、120 次光标移动和 100 次输入的同步总耗时。附加参数 `--keys` 会让宿主再接收 24 次方向键和 24 次逐字插入，核对内容后还原，记录事件到两帧的时间。它测不到物理键盘和屏幕的延迟。脚本会保持窗口聚焦，不采后台 CPU。另设 `ECHOINK_PERF_CPU=4` 可在渲染进程中模拟较慢的 CPU，配合 `ECHOINK_PERF_NAME` 单独保存。这个结果只作压力观察，和原速、Windows 电脑或实际磁盘速度分开看。完整进程启动须另测，尤其要记录原生日记目录是否存在。结束后正常退出这份 Obsidian，按准备时的记录清理自己的副本和独立配置目录。
+
+## 工作台长列表
+
+用上面的独立副本，开启 EchoInk，打开工作台概览并等首屏显示。运行 `node scripts/runtime-smoothness/workbench-lists.mjs 2000`。数字表示当天完成的合成任务数，至少 240。切换版本后重新载入副本，每次设置不同的 `ECHOINK_PERF_NAME` 保存结果。
+
+脚本只在本次视图里替换列表和摘要，测量期间推迟无关提醒带来的整页刷新，结束时恢复并重新读取。它会测首次展示、原样刷新、改一项和移一项。另用 240 项检查长短列表切换时的焦点、中段摘要、末行和回滚后的重复读取。同步时间只覆盖脚本执行，两帧时间还受显示刷新节奏影响。两项都不包含从磁盘载入全部历史的耗时。
+
 ## 准备与顺序
 
-1. 在目标工作树安装依赖后运行 `node scripts/runtime-smoothness/prepare.mjs`。它先生产构建，再复制样板，部署三件套，不覆盖 `data.json`；目标已存在会退出。输出的 `launch` 参数用于在独立终端启动 `/Applications/Obsidian.app`，必须保留独立 profile 与 `--use-mock-keychain`。不要启动样板。
+1. 在目标工作树安装依赖后运行 `node scripts/runtime-smoothness/prepare.mjs`。它先复制样板，再生产构建并部署三件套，不覆盖 `data.json`；目标已存在会退出。输出的 `launch` 参数用于在独立终端启动 `/Applications/Obsidian.app`，必须保留独立 profile 与 `--use-mock-keychain`。不要启动样板。
 2. 另一终端运行 `node scripts/runtime-smoothness/fake-provider.mjs`，仅监听 `127.0.0.1:19464`。真实模型调用是 0。它给主调用回放 1285 字符思考、1883 字符回答，10/12 字符一段，默认 40ms；标题请求返回短标题。
 3. 插件首次加载前运行 `ECHOINK_PERF_NAME=startup-first node scripts/runtime-smoothness/startup.mjs`，记录启动。再次测启动需先重载独立 renderer，不能把卸载重装当作冷进程。
 4. 在该副本内将唯一 DeepSeek 服务商的 Base URL 改为 `http://127.0.0.1:19464/v1`，Key 改为任意假值，保存；关闭新手引导，打开工作台与侧栏。不要打印旧 Key。也可通过 `cdp.mjs` 在内存配置后调用 `saveSettings(true)`。`stream.mjs` 会拒绝存在非本机 Base URL 的配置。
@@ -280,3 +312,20 @@ node scripts/runtime-smoothness/mobile-navigation.mjs nav ipad 1 --diagnostic
 输入反馈记录按住时透明度/pressed 标记、松开后的原生焦点与 tap highlight。输入框应保持 opacity 1，焦点和光标由宿主负责；不要给它恢复 .65 来凑按压覆盖率。录像沿 mobile-record，始终另设输出目录。
 
 已有批4完整证据后，离线复核：`node scripts/runtime-smoothness/mobile-batch4-summary.mjs --check`。它对照 paired-before/final 的三次首屏、输入与可见视口代理，重解析正式流/导航/滚动 trace，合并 CPU 与主流程摘要；raw trace 只留本机。
+
+## 桌面 Life 模式
+
+从 `~/EchoInk-TestVaults/20-特殊场景/大规模` 复制独立的 `测试仓库-Life性能-<阶段>验收`。沿本文件的桌面验收流程安装三件套，保留副本的插件数据。每个版本使用独立 Obsidian profile 和调试端口。测启动时，插件必须在该进程首次启用。实机脚本会改写副本中的测试日记、待办和设置，日记模型口使用假响应。
+
+```sh
+export ECHOINK_PERF_VAULT="$HOME/EchoInk-TestVaults/测试仓库-Life性能-after验收"
+export ECHOINK_PERF_PORT=19782
+export ECHOINK_PERF_OUT=/tmp/echoink-life-after
+node scripts/runtime-smoothness/startup.mjs
+node scripts/runtime-smoothness/life.mjs
+node scripts/runtime-smoothness/life.mjs checks
+node scripts/runtime-smoothness/life.mjs retention
+node scripts/runtime-smoothness/life.mjs idle
+```
+
+默认命令发送原生鼠标按下与释放，记录首帧按压、双 rAF 首屏、足迹及两个统计完成时间，随后采样 20 次开关和 20 次模式往返。 `checks` 检查分钟文本、窗口暂停和恢复、脚注换行、关闭资源及一年满载记录。 `retention` 用弱引用追踪关闭后的 Life 实例。 `idle` 在字数及知识库完成后采满 61 秒，包含晴天娃娃进入暂停的阶段。空闲采样期间暂停其他构建、测试和 trace 分析。每轮用独立输出目录保存。

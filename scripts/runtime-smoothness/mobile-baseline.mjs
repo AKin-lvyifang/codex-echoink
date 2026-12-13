@@ -1,19 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
-import {connect,delay,device,size,attach,fake,vault,out} from './mobile-common.mjs';
+import {connect,delay,device,size,attach,fake,vault} from './mobile-common.mjs';
+import {configureLoopback} from './configure-loopback.mjs';
 const mode=process.argv[2]??'setup',c=mode==='configure'?null:await connect();
 try{
   if(mode==='configure'){
-    const file=path.join(vault,'.obsidian/plugins/codex-echoink/data.json'),data=JSON.parse(await fs.readFile(file,'utf8'));
-    const provider={id:'mobile-perf-local',name:'本机固定回放',providerId:'deepseek',authMode:'api-key',apiProtocol:'openai-completions',baseUrl:fake+'/v1',apiKey:'fake-local-only',mobileStreaming:true,defaultModelId:'deepseek-chat',models:[{id:'deepseek-chat',displayName:'固定回放',input:['text'],contextWindow:64000,maxOutputTokens:4096,reasoning:true,reasoningEnabled:true,toolCalling:true}]};
-    Object.assign(data,{apiProviders:[provider],activeApiProviderId:provider.id,defaultModel:'deepseek-chat',autoOpenHome:false,syncMirrorEnabled:false,cloudSync:{enabled:false},smartJudgment:{enabled:false},mobileMemory:{dreamEnabled:false,autoArchive:false}});
-    for(const agent of data.agentRegistry?.agents??[]){delete agent.model;delete agent.modelBinding;}
-    await fs.writeFile(file,JSON.stringify(data));
-    const preparedFile=path.join(out,'prepared-environment.json'),prepared=JSON.parse(await fs.readFile(preparedFile,'utf8'));
-    prepared.sourceCommit=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
-    await fs.writeFile(preparedFile,JSON.stringify(prepared,null,2));
-    console.log('Configured only the disposable copy with a fake loopback provider; no key output');
+    await configureLoopback(fake);
   }else if(mode==='deploy'){
     const plugin=path.join(vault,'.obsidian/plugins/codex-echoink'),data=path.join(plugin,'data.json'),before=await fs.stat(data),artifacts=[],buildRoot=process.env.ECHOINK_PERF_BUILD_ROOT??process.cwd();
     for(const [name,source] of [['main.js','dist/main.js'],['manifest.json','manifest.json'],['styles.css','styles.css']]){

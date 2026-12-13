@@ -25,9 +25,7 @@ try {
   if (!fileMenu) throw new Error("Production generation file-menu registration is missing");
   const result = await esbuild.build({ stdin: { contents: `import {runGenerationTemplateTests} from "./src/tests/generation-templates";
     import {runGenerationUiTests,runGenerationModalTests,runGenerationComposerEntryTests,runGenerationFileMenuTests} from "./src/tests/generation-ui";
-    import {Platform,Notice} from "obsidian";
-    class TFile { constructor(public path:string){} get extension(){return this.path.split(".").at(-1)??"";} }
-    class TFolder { constructor(public path:string){} }
+    import {Platform,Notice,TFile,TFolder} from "obsidian";
     const getGenerationService = plugin => plugin.generationService;
     ${fileMenu.getText(bootstrap)}
     export async function runTests(){runGenerationTemplateTests(); await runGenerationUiTests(); await runGenerationModalTests(); runGenerationComposerEntryTests(); await runGenerationFileMenuTests(registerGenerationFileMenu,TFile,TFolder); console.log("Generation templates, settings, modal, composer and file-menu UI checks passed");}`, resolveDir: root, loader: "ts" },
@@ -35,7 +33,7 @@ try {
     loader: { ".svg": "dataurl", ".webp": "dataurl", ".png": "dataurl", ".md": "text" },
     plugins: [{ name: "generation-ui-host", setup(build) {
       build.onResolve({ filter: /^obsidian$/ }, () => ({ path: "host", namespace: "generation-host" }));
-      build.onLoad({ filter: /.*/, namespace: "generation-host" }, () => ({ resolveDir: root, loader: "ts", contents: 'export {Scope,Setting} from "./src/tests/origin-obsidian-dom-shim"; import {Modal as HostModal} from "./src/tests/provider-discovery-dom-host"; import {Scope} from "./src/tests/origin-obsidian-dom-shim"; export class Modal extends HostModal { scope = new Scope(); } export {setIcon,setTooltip,Notice} from "./src/tests/provider-discovery-dom-host"; export {getIcon,displayTooltip} from "./src/tests/obsidian-shim"; export const Platform = {isDesktop:true,isDesktopApp:true,isMobile:false}; export class TFile{}; export class Menu{}; export function normalizePath(path){return path;}' }));
+      build.onLoad({ filter: /.*/, namespace: "generation-host" }, () => ({ resolveDir: root, loader: "ts", contents: 'export {Scope,Setting} from "./src/tests/origin-obsidian-dom-shim"; import {Modal as HostModal} from "./src/tests/provider-discovery-dom-host"; import {Scope} from "./src/tests/origin-obsidian-dom-shim"; export class Modal extends HostModal { scope = new Scope(); } export {setIcon,setTooltip,Notice} from "./src/tests/provider-discovery-dom-host"; export {getIcon,displayTooltip} from "./src/tests/obsidian-shim"; export const Platform = {isDesktop:true,isDesktopApp:true,isMobile:false}; export class TFile { constructor(public path = ""){} get extension(){return this.path.split(".").at(-1)??"";} } export class TFolder { children = []; constructor(public path = ""){} } export class Menu{}; export function normalizePath(path){return path;}' }));
     } }]
   });
   const testModule = { exports: {} };

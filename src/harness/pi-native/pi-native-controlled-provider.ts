@@ -17,7 +17,7 @@ import type {
 } from "../pi/production-pi-model-resolver";
 import type { ApiProviderProtocol } from "../../settings/provider-presets";
 import { stableToolOrder } from "../pi/prompt-cache";
-import { finishLimitedSocialReply, shortSocialOutputLimit } from "../short-social-turn";
+import { finishLimitedSocialReply, shortSocialOutputLimitAsync } from "../short-social-turn";
 import type { XiaoechoPurpose } from "../../membership/xiaoecho-turn";
 import { appendCurrentDateContext } from "../current-date-context";
 import {
@@ -321,7 +321,10 @@ function controlledProviderStream(
         options.supportsToolCalling !== false,
         execution.shortReply === true
       );
-      const shortLimit = execution.shortReply ? shortSocialOutputLimit(providerContext.systemPrompt, providerContext.messages) : undefined;
+      const shortLimit = execution.shortReply
+        ? await shortSocialOutputLimitAsync(providerContext.systemPrompt, providerContext.messages, streamOptions?.signal)
+        : undefined;
+      streamOptions?.signal?.throwIfAborted();
       options.observeRequest?.({
         execution,
         model: registeredModel,

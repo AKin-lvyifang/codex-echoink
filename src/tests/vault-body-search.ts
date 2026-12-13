@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { type App, TFile } from "obsidian";
+import { type App, TFile, TFolder } from "obsidian";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import * as path from "node:path";
-import { VaultBodySearch, knowledgeSearchPathKind } from "../knowledge-base/vault-body-search";
+import { VaultBodySearch, bindVaultBodySearchEvents, knowledgeSearchPathKind } from "../knowledge-base/vault-body-search";
 import { emptyKnowledgeFolderBindings } from "../knowledge-base/folder-bindings";
 import { KnowledgeAgentIndex } from "../knowledge-base/knowledge-agent-index";
 import { KnowledgeReferenceBuilder, KnowledgeRetriever, formatKnowledgeReferencesForPrompt } from "../knowledge-base/query";
@@ -1186,6 +1186,237 @@ export async function runVaultBodySearchCacheTests(): Promise<void> {
     assert.equal(reads, before);
   } finally { release(); }
   console.log("Public Vault memory reuse, production events, scope, partial failure and disposal: PASS");
+  await runVaultBodySearchEventScaleTests();
+}
+
+export async function runVaultBodySearchEventScaleTests(): Promise<void> {
+  const count = 7_000;
+  const bindings = emptyKnowledgeFolderBindings();
+  bindings.roles.templates.enabled = true;
+  bindings.roles.templates.readPaths = ["templates"];
+  const vaultEvents = new EventEmitter(), metadataEvents = new EventEmitter();
+  const counts = { markdownLists: 0, observedPathsVisited: 0, lookups: 0, rootLists: 0 };
+  const files = new Map<string, TFile | TFolder>();
+  const bodies = new Map<string, string>();
+  const note = (path: string, content = "stable") => {
+    const name = path.split("/").at(-1)!;
+    const extension = name.split(".").at(-1)!;
+    const file = Object.assign(new TFile(), { path, name, basename: name.slice(0, -extension.length - 1), extension,
+      stat: { mtime: 1, size: content.length, ctime: 1 } });
+    files.set(path, file);
+    bodies.set(path, content);
+    return file;
+  };
+  const folder = (path: string, children: (TFile | TFolder)[] = []) => {
+    const file = Object.assign(new TFolder(), { path, children });
+    files.set(path, file);
+    return file;
+  };
+  const nested = folder("notes/archive.md", [note("notes/archive.md/A.md"), note("notes/archive.md/B.md")]);
+  const notes = Array.from({ length: count - nested.children.length }, (_, i) => note(`notes/${i.toString().padStart(4, "0")}.md`));
+  const archive = folder("notes", [...notes, nested]);
+  let pause: (() => Promise<void>) | undefined;
+  const inaccessible = new Set<string>();
+  const events = (emitter: EventEmitter) => ({
+    on(name: string, callback: (...args: unknown[]) => void) { emitter.on(name, callback); return { name, callback }; },
+    offref({ name, callback }: { name: string; callback: (...args: unknown[]) => void }) { emitter.off(name, callback); },
+  });
+  const app = { vault: {
+    ...events(vaultEvents),
+    getRoot() { counts.rootLists++; return { children: [archive] }; },
+    getMarkdownFiles() { counts.markdownLists++; return [...files.values()].filter(file => file instanceof TFile && file.extension === "md"); },
+    getAbstractFileByPath(path: string) {
+      counts.lookups++;
+      if (inaccessible.has(path)) throw new Error("out of scope");
+      return files.get(path) ?? null;
+    },
+    async read(file: TFile) { const content = bodies.get(file.path)!; await pause?.(); return content; },
+  }, metadataCache: { ...events(metadataEvents), getFileCache: () => null } } as unknown as App;
+  const port = new VaultBodySearch(app, () => bindings, { excludedRoots: () => ["private"] });
+  const other = new VaultBodySearch(app, () => bindings, { excludedRoots: () => ["private"] });
+  const index = new KnowledgeAgentIndex({ vaultPath: "/synthetic-event-scale", storageRootPath: "/synthetic-event-state", bodySearch: port });
+  const secondIndex = new KnowledgeAgentIndex({ vaultPath: "/synthetic-event-scale", storageRootPath: "/synthetic-event-state", bodySearch: other });
+  const release = bindKnowledgeIndexToVault(app, index);
+  const releaseOther = bindVaultBodySearchEvents(app, { invalidate: (path, entry) => secondIndex.invalidate(path, entry) });
+  function pauseNextRead() {
+    let entered!: () => void, resume!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const ready = new Promise<void>(resolve => { resume = resolve; });
+    pause = async () => { entered(); await ready; };
+    return { started, resume() { pause = undefined; resume(); } };
+  }
+  try {
+    const request = { mode: "recent" as const, limit: 1 };
+    const page = await index.search(request);
+    await secondIndex.search(request);
+    assert.equal(page.total, count);
+    // Count visits to already observed notes separately from Vault listings.
+    for (const search of [port, other]) {
+      const observed = (search as unknown as { observedPaths: Set<string> }).observedPaths;
+      assert.equal(observed.size, count);
+      const iterator = observed[Symbol.iterator].bind(observed);
+      observed[Symbol.iterator] = function* () { for (const path of iterator()) { counts.observedPathsVisited++; yield path; } };
+    }
+    const before = { ...counts };
+    for (let i = 0; i < 100; i++) {
+      const attachment = note(`assets/${i}.txt`);
+      const oldPath = attachment.path;
+      files.delete(oldPath);
+      attachment.path = `assets/renamed-${i}.txt`;
+      files.set(attachment.path, attachment);
+      vaultEvents.emit("rename", attachment, oldPath);
+    }
+    const rename = { markdownLists: counts.markdownLists - before.markdownLists,
+      observedPathsVisited: counts.observedPathsVisited - before.observedPathsVisited,
+      lookups: counts.lookups - before.lookups, rootLists: counts.rootLists - before.rootLists };
+    console.log(`Vault body search event scale (7000 notes, 100 attachment renames, 2 subscribers): ${JSON.stringify(rename)}`);
+    assert.deepEqual(rename, { markdownLists: 0, observedPathsVisited: 0, lookups: 0, rootLists: 0 });
+    const afterRenames = { ...counts };
+    for (const path of ["templates/Template.md", "private/Hidden.md", ".cache/Hidden.md"]) {
+      const hidden = note(path);
+      vaultEvents.emit("create", hidden);
+      vaultEvents.emit("modify", hidden);
+      metadataEvents.emit("changed", hidden);
+      files.delete(path);
+      vaultEvents.emit("delete", hidden);
+    }
+    assert.deepEqual(counts, afterRenames, "excluded files and their metadata events do no inventory work");
+    assert.equal((await index.search({ ...request, cursor: page.continuationCursor! })).returned, 1);
+
+    const keyword = { query: "stable", limit: 1 };
+    assert.equal((await index.search(keyword)).coverage?.readFiles, count);
+    const warm = await index.search(keyword);
+    assert.equal(warm.coverage?.cachedFiles, count);
+    const { memory } = port as unknown as { memory: {
+      records: Map<string, unknown>; activeSearches: Set<{ paths: Set<string> }>;
+    } };
+    const { records } = memory;
+    assert.equal(records.size, count);
+    const batch = { cacheKeysVisited: 0, cacheLookups: 0 };
+    const keys = records.keys.bind(records);
+    const get = records.get.bind(records);
+    records.keys = function* () { for (const key of keys()) { batch.cacheKeysVisited++; yield key; } } as typeof records.keys;
+    records.get = (key) => { batch.cacheLookups++; return get(key); };
+    try {
+      for (const file of notes.slice(0, 100)) {
+        // The host event must invalidate even when size and mtime are identical.
+        bodies.set(file.path, "edited");
+        vaultEvents.emit("modify", file);
+      }
+    } finally { records.keys = keys; records.get = get; }
+    console.log(`Warm Vault body search (7000 cached notes, 100 Markdown modifications): ${JSON.stringify(batch)}`);
+    assert.equal(records.size, count - 100);
+    await assert.rejects(index.search({ ...keyword, cursor: warm.continuationCursor! }), { code: "cursor_stale" });
+    const refreshed = await index.search({ query: "edited", limit: 1 });
+    assert.equal(refreshed.total, 100);
+    assert.equal(refreshed.coverage?.readFiles, 100);
+    assert.equal(refreshed.coverage?.cachedFiles, count - 100);
+
+    const edited = notes[0];
+    vaultEvents.emit("modify", edited);
+    const duringEdit = pauseNextRead();
+    const staleEdit = assert.rejects(index.search(keyword), { code: "source_changed" });
+    await duringEdit.started;
+    const [active] = memory.activeSearches;
+    assert.equal(active.paths.size, count);
+    const inFlight = { activePathsVisited: 0, activePathLookups: 0 };
+    const iterate = active.paths[Symbol.iterator].bind(active.paths);
+    const has = active.paths.has.bind(active.paths);
+    active.paths[Symbol.iterator] = function* () { for (const key of iterate()) { inFlight.activePathsVisited++; yield key; } };
+    active.paths.has = (key) => { inFlight.activePathLookups++; return has(key); };
+    bodies.set(edited.path, "recent");
+    vaultEvents.emit("modify", edited);
+    duringEdit.resume();
+    await staleEdit;
+    console.log(`In-flight Vault body search (7000 active paths, 1 Markdown modification): ${JSON.stringify(inFlight)}`);
+    assert.deepEqual(batch, { cacheKeysVisited: 0, cacheLookups: 100 });
+    assert.deepEqual(inFlight, { activePathsVisited: 0, activePathLookups: 1 });
+
+    const restored = await index.search({ query: "recent", limit: 1 });
+    assert.equal(restored.hits[0].vaultRelativePath, edited.path);
+    assert.equal(restored.coverage?.readFiles, 1);
+    files.delete(edited.path);
+    vaultEvents.emit("delete", edited);
+    assert.equal(records.has(edited.path), false, "typed deletion immediately evicts the old record");
+    assert.equal(records.has(notes[1].path), true);
+    vaultEvents.emit("create", note(edited.path, "reborn"));
+    const replaced = await index.search({ query: "reborn", limit: 1 });
+    assert.equal(replaced.hits[0].vaultRelativePath, edited.path);
+    assert.equal(replaced.coverage?.readFiles, 1, "a same-path, same-metadata replacement is re-read");
+
+    port.invalidate(nested.path);
+    assert(nested.children.every(file => !records.has(file.path)), "manual path still invalidates descendants");
+    assert.equal(records.has(notes[1].path), true);
+    await index.search(keyword);
+    archive.children = archive.children.filter(child => child !== nested);
+    files.delete(nested.path);
+    for (const file of nested.children) { files.delete(file.path); bodies.delete(file.path); }
+    vaultEvents.emit("delete", nested);
+    assert(nested.children.every(file => !records.has(file.path)), "typed directory with a Markdown-looking name still invalidates descendants");
+    assert.equal(records.has(notes[1].path), true);
+
+    // A real directory with a dot in its name can introduce a searchable note.
+    const duringSearch = pauseNextRead();
+    const searching = assert.rejects(index.search(request), { code: "source_changed" });
+    await duringSearch.started;
+    const dotted = folder("2026.archive", [note("2026.archive/new.md")]);
+    const beforeFolderEvent = counts.markdownLists;
+    vaultEvents.emit("create", dotted);
+    assert.equal(counts.markdownLists, beforeFolderEvent, "searchable contents come from the folder tree");
+    duringSearch.resume();
+    await searching;
+
+    // Rename into an excluded root. Only the old path can invalidate this read.
+    const sourcePath = "2026.archive/new.md";
+    const duringRename = pauseNextRead();
+    const staleRename = assert.rejects(port.read({ vaultRelativePath: sourcePath }), { code: "source_changed" });
+    await duringRename.started;
+    files.delete(dotted.path); files.delete(sourcePath);
+    dotted.path = "private/2026.archive";
+    dotted.children = [note(`${dotted.path}/new.md`)];
+    files.set(dotted.path, dotted);
+    vaultEvents.emit("rename", dotted, "2026.archive");
+    // A same-size/-mtime file can already be back at the original path.
+    note(sourcePath, "change");
+    duringRename.resume();
+    await staleRename;
+    assert.equal((await port.read({ vaultRelativePath: sourcePath })).content, "change");
+
+    const duringReplace = pauseNextRead();
+    const staleReplace = assert.rejects(port.read({ vaultRelativePath: sourcePath }), { code: "source_changed" });
+    await duringReplace.started;
+    const old = files.get(sourcePath)!;
+    files.delete(sourcePath);
+    vaultEvents.emit("delete", old);
+    vaultEvents.emit("create", note(sourcePath, "recent"));
+    duringReplace.resume();
+    await staleReplace;
+    assert.equal((await port.read({ vaultRelativePath: sourcePath })).content, "recent");
+
+    // A deleted folder can arrive after its children have left the live tree.
+    const deletedPath = "deleted.archive/note.md";
+    const deleted = folder("deleted.archive", [note(deletedPath)]);
+    const duringDelete = pauseNextRead();
+    const staleDelete = assert.rejects(port.read({ vaultRelativePath: deletedPath }), { code: "source_changed" });
+    await duringDelete.started;
+    files.delete(deleted.path); files.delete(deletedPath);
+    deleted.children = [];
+    vaultEvents.emit("delete", deleted);
+    note(deletedPath, "recent");
+    duringDelete.resume();
+    await staleDelete;
+
+    // Path-only callers can invalidate a folder a scoped host won't look up.
+    const duringFallback = pauseNextRead();
+    const staleFallback = assert.rejects(port.read({ vaultRelativePath: sourcePath }), { code: "source_changed" });
+    await duringFallback.started;
+    inaccessible.add("2026.archive");
+    const beforeFallback = counts.markdownLists;
+    port.invalidate("2026.archive");
+    assert.equal(counts.markdownLists, beforeFallback);
+    duringFallback.resume();
+    await staleFallback;
+  } finally { release(); releaseOther(); other.dispose(); }
 }
 
 export async function runVaultBodySearchConcurrencyTests(): Promise<void> {

@@ -5,6 +5,7 @@ import { normalizePiWorkspacePermission } from "./pi-workspace-access";
 import { getDesktopUtil } from "../../platform/desktop-runtime";
 import { getDesktopFsPromises } from "../../platform/desktop-filesystem";
 import { getDesktopPath } from "../../platform/desktop-paths";
+import { loadProductRunIndex, saveProductRunIndex, type ProductRunIndexEntry } from "./product-run-index";
 
 import type {
   PiConversationCatalogEntry,
@@ -36,6 +37,8 @@ const { isDeepStrictEqual } = getDesktopUtil();
 
 const { readdir, stat } = getDesktopFsPromises();
 const path = getDesktopPath();
+const RUN_FILE_BATCH_SIZE = 16;
+const RUN_CACHE_LIMIT = 32;
 
 const PRODUCT_RUN_STATES = new Set<PiProductRunState>([
   "accepted",
@@ -67,25 +70,14 @@ interface ProductRunDocumentV1 {
   run: PiProductRunRecord;
 }
 
-/**
- * The ProductRun files remain authoritative. This index contains only the
- * identifiers needed to narrow a lookup or a per-conversation list without
- * parsing every durable run document again.
- */
-interface ProductRunMetadataIndexEntry {
-  productRunId: string;
-  conversationId: string;
-  createdAt: number;
-}
-
-interface CachedProductRun {
-  run: PiProductRunRecord;
-  fileStamp: string;
-}
-
 interface LoadedProductRunFile {
   run: PiProductRunRecord;
   fileStamp: string;
+}
+
+interface RunInventoryIssue {
+  entry?: ProductRunIndexEntry;
+  error: PiNativeFileStoreError;
 }
 
 export interface PiConversationCatalogBindingReader {
@@ -100,6 +92,7 @@ export interface FileProductRunStoreOptions {
   vaultId: string;
   catalog: PiConversationCatalogBindingReader;
   now?: () => number;
+  metadataCachePath?: string;
 }
 
 export type PiProductRunUpdate = Partial<Pick<
@@ -131,13 +124,16 @@ export class FileProductRunStore {
   private readonly layout: PiNativeVaultFileLayout;
   private readonly catalog: PiConversationCatalogBindingReader;
   private readonly now: () => number;
-  private readonly metadataById = new Map<
-    string,
-    ProductRunMetadataIndexEntry
-  >();
-  private readonly runIdsByConversation = new Map<string, Set<string>>();
-  private readonly runCache = new Map<string, CachedProductRun>();
-  private initialization: Promise<void> | null = null;
+  private readonly metadataCachePath?: string;
+  private readonly metadata = new Map<string, ProductRunIndexEntry>();
+  private readonly runCache = new Map<string, LoadedProductRunFile>();
+  private preparation: Promise<void> | null = null;
+  private cacheLoad: Promise<void> | null = null;
+  private inventoryFlight: { scan: Promise<unknown>; issues: RunInventoryIssue[] } | null = null;
+  private cacheWrite: Promise<void> | null = null;
+  private inventoryChecked = false;
+  private metadataDirty = false;
+  private inventoryRevision = 0;
 
   constructor(options: FileProductRunStoreOptions) {
     this.vaultId = requireNonEmptyString(options.vaultId, "vaultId");
@@ -150,35 +146,59 @@ export class FileProductRunStore {
     this.rootPath = this.layout.productRunsRootPath;
     this.catalog = options.catalog;
     this.now = options.now ?? Date.now;
+    this.metadataCachePath = options.metadataCachePath;
+  }
+
+  /** Prepare the local store without forcing every conversation's history to load. */
+  async prepare(prepareLayout = ensurePiNativeVaultFileLayout): Promise<void> {
+    this.preparation ??= Promise.all([prepareLayout(this.layout), this.loadMetadataCache()]).then(() => undefined).catch(error => {
+      this.preparation = null;
+      throw error;
+    });
+    await this.preparation;
   }
 
   async initialize(): Promise<void> {
-    if (!this.initialization) {
-      const initialization = serializePiNativeFileWrite(
-        this.storageRootPath,
-        async () => {
-          await ensurePiNativeVaultFileLayout(this.layout);
-          await this.rebuildMetadataIndex();
-        }
-      );
-      this.initialization = initialization;
-      try {
-        await initialization;
-      } catch (error) {
-        if (this.initialization === initialization) {
-          this.initialization = null;
-        }
-        throw error;
-      }
-      return;
+    await this.prepare();
+    if (!this.inventoryChecked) {
+      try { await this.scanMatchingRuns(() => false, cloneProductRun, false); }
+      catch (error) { this.inventoryChecked = false; throw error; }
     }
-    await this.initialization;
+    await this.flushMetadataCache();
+  }
+
+  async flushMetadataCache(): Promise<void> {
+    const file = this.metadataCachePath;
+    if (!file) return;
+    if (this.inventoryFlight) await this.inventoryFlight.scan.catch(() => undefined);
+    if (this.cacheWrite) await this.cacheWrite;
+    if (!this.inventoryChecked || !this.metadataDirty) return;
+    this.metadataDirty = false;
+    // No update rewrites the snapshot. It is saved after restoration or at disposal.
+    const write = serializePiNativeFileWrite(file, () => saveProductRunIndex(file, this.metadata.values())).catch(() => {
+      this.metadataDirty = true;
+    });
+    this.cacheWrite = write;
+    try { await write; }
+    finally { if (this.cacheWrite === write) this.cacheWrite = null; }
+  }
+
+  private async loadMetadataCache(): Promise<void> {
+    const file = this.metadataCachePath;
+    if (!file) return;
+    this.cacheLoad ??= loadProductRunIndex(file).then(entries => {
+      for (const entry of entries) if (!this.metadata.has(entry.fileName)) {
+        this.metadata.set(entry.fileName, entry);
+        this.inventoryRevision++;
+      }
+    });
+    await this.cacheLoad;
   }
 
   async create(
     input: Readonly<PiProductRunRecord>
   ): Promise<Readonly<PiProductRunRecord>> {
-    await this.ensureMetadataIndex();
+    await this.prepare();
     const candidate = normalizeProductRun(input);
     return await serializePiNativeFileWrite(
       this.storageRootPath,
@@ -211,7 +231,7 @@ export class FileProductRunStore {
     productRunId: string,
     update: Readonly<PiProductRunUpdate>
   ): Promise<Readonly<PiProductRunRecord>> {
-    await this.ensureMetadataIndex();
+    await this.prepare();
     const normalizedRunId = requireNonEmptyString(
       productRunId,
       "productRunId"
@@ -264,7 +284,7 @@ export class FileProductRunStore {
 
   /** Initial maintenance activity shares this run; its own clock never advances run lifecycle time. */
   async setMaintenanceActivity(productRunId: string, activity: NonNullable<PiProductRunRecord["maintenanceActivity"]>): Promise<void> {
-    await this.ensureMetadataIndex();
+    await this.prepare();
     const id = requireNonEmptyString(productRunId, "productRunId");
     const normalized = parseMaintenanceInitialActivity(activity);
     await serializePiNativeFileWrite(this.storageRootPath, async () => {
@@ -278,77 +298,157 @@ export class FileProductRunStore {
   async read(
     productRunId: string
   ): Promise<Readonly<PiProductRunRecord> | null> {
-    await this.ensureMetadataIndex();
+    await this.prepare();
     const normalizedRunId = requireNonEmptyString(
       productRunId,
       "productRunId"
     );
-    const indexed = this.metadataById.get(normalizedRunId);
-    if (indexed) return await this.readIndexedRun(indexed);
+    const name = this.runFileName(normalizedRunId);
+    const entry = this.metadata.get(name);
 
     // A file created outside this process may not be present in the warm
     // index yet. Probe only its deterministic path; never rescan every file
     // for a point lookup.
     const loaded = await this.loadProductRunFile(
-      this.runFilePath(normalizedRunId),
-      `ProductRun ${normalizedRunId}`
+      path.join(this.rootPath, name),
+      `ProductRun ${normalizedRunId}`,
+      this.runCache.get(name)
     );
-    if (!loaded) return null;
+    if (!loaded) {
+      if (entry && this.metadata.get(name) === entry) this.removeIndexedRun(name);
+      return null;
+    }
     if (loaded.run.productRunId !== normalizedRunId) {
       throw new PiNativeFileStoreError(
         "store-corrupt",
         `ProductRun ${normalizedRunId} 的文件名与记录身份不匹配`
       );
     }
-    this.rememberRun(loaded);
+    if (this.metadata.get(name) === entry) this.rememberRun(name, loaded);
     return cloneProductRun(loaded.run);
   }
 
   async list(
     conversationId?: string
   ): Promise<Readonly<PiProductRunRecord>[]> {
-    await this.ensureMetadataIndex();
-    const normalizedConversationId = conversationId === undefined
+    await this.prepare();
+    const key = conversationId === undefined
       ? undefined
-      : requireNonEmptyString(conversationId, "conversationId");
+      : stablePathToken(requireNonEmptyString(conversationId, "conversationId"));
+    const select = (entry: ProductRunIndexEntry) => key === undefined || entry.conversationKey === key;
+    if (!this.inventoryChecked) return await this.scanMatchingRuns(select, cloneProductRun);
     await this.synchronizeMetadataIndex();
-    const indexed = normalizedConversationId === undefined
-      ? [...this.metadataById.values()]
-      : [...(this.runIdsByConversation.get(normalizedConversationId) ?? [])]
-        .map((productRunId) => this.metadataById.get(productRunId))
-        .filter((entry): entry is ProductRunMetadataIndexEntry => Boolean(entry));
-    const runs: PiProductRunRecord[] = [];
-    for (const entry of indexed.sort(compareProductRunIndexEntries)) {
-      const run = await this.readIndexedRun(entry);
-      if (!run) continue;
-      if (
-        normalizedConversationId === undefined
-        || run.conversationId === normalizedConversationId
-      ) {
-        runs.push(run);
-      }
+    return await this.readIndexedMatches(select, cloneProductRun);
+  }
+
+  /** Only verify positive hints here. Unknown and old runs are checked by the final reader. */
+  async recentlyActiveConversations(ids: ReadonlySet<string>, cutoff: number, live: () => boolean): Promise<ReadonlySet<string>> {
+    const recent = new Set<string>();
+    if (!ids.size || !live()) return recent;
+    await this.prepare();
+    if (!live()) return recent;
+    const pending = new Map([...ids].map(id => [stablePathToken(id), id]));
+    const possible: string[] = [];
+    for (const entry of this.metadata.values()) {
+      if (pending.has(entry.conversationKey) && entry.updatedAt !== undefined && entry.updatedAt >= cutoff) possible.push(entry.fileName);
     }
-    return runs.sort((left, right) =>
-      left.createdAt - right.createdAt
-      || left.productRunId.localeCompare(right.productRunId)
-    );
+    await scanRunFiles(possible, async name => {
+      const entry = this.metadata.get(name);
+      if (!entry || !live()) return;
+      const id = pending.get(entry.conversationKey);
+      if (!id) return;
+      const current = await this.readArchiveRunActivity(entry);
+      if (current?.conversationKey === entry.conversationKey && (current.updatedAt ?? 0) >= cutoff) {
+        recent.add(id);
+        pending.delete(entry.conversationKey);
+      }
+    });
+    return recent;
+  }
+
+  /** One scan shares a directory inventory, never the decision to archive.
+   * Refresh selected files outside the write queue. latest() also sees
+   * in-process writes published between that refresh and the catalog edit. */
+  archiveActivityReader() {
+    let directoryStamp: string | undefined;
+    let revision = -1;
+    const filesByConversation = new Map<string, string[]>();
+    const filesFor = (id: string) => {
+      if (revision !== this.inventoryRevision) {
+        filesByConversation.clear();
+        for (const { conversationKey, fileName } of this.metadata.values()) {
+          const files = filesByConversation.get(conversationKey);
+          if (files) files.push(fileName);
+          else filesByConversation.set(conversationKey, [fileName]);
+        }
+        revision = this.inventoryRevision;
+      }
+      return filesByConversation.get(stablePathToken(id)) ?? [];
+    };
+    const activity = {
+      latest: (id: string) => {
+        let latest = 0;
+        for (const name of filesFor(id)) {
+          const entry = this.metadata.get(name);
+          if (entry) latest = Math.max(latest, entry.updatedAt ?? Infinity);
+        }
+        return latest;
+      }
+    };
+    return async (ids: readonly string[], live: () => boolean) => {
+      await this.prepare();
+      for (let attempt = 0; attempt < 2 && live(); attempt++) {
+        const before = await productRunFileStampIfPresent(this.rootPath);
+        if (!this.inventoryChecked) await this.scanMatchingRuns(() => false, cloneProductRun);
+        else if (before === null || before !== directoryStamp) await this.synchronizeMetadataIndex();
+        // Existing files may change without modifying the directory itself.
+        await scanRunFiles(ids.flatMap(filesFor), async name => {
+          const entry = this.metadata.get(name);
+          if (entry && live()) await this.readArchiveRunActivity(entry);
+        });
+        const after = await productRunFileStampIfPresent(this.rootPath);
+        if (before === after) {
+          directoryStamp = before ?? undefined;
+          return activity;
+        }
+        // A rename can replace a known file without changing its name.
+        // Retry the selected stamps too, not just the directory listing.
+        directoryStamp = undefined;
+      }
+      // Still changing. Leave this group to the next maintenance pass.
+      return { latest: (_id: string) => Infinity };
+    };
+  }
+
+  private async readArchiveRunActivity(entry: ProductRunIndexEntry): Promise<ProductRunIndexEntry | null> {
+    const fileStamp = await productRunFileStampIfPresent(path.join(this.rootPath, entry.fileName));
+    if (fileStamp === null) {
+      if (this.metadata.get(entry.fileName) === entry) this.removeIndexedRun(entry.fileName);
+      return null;
+    }
+    if (entry.fileStamp === fileStamp && entry.updatedAt !== undefined) return entry;
+    return (await this.readIndexedRun(entry, fileStamp))?.entry ?? null;
   }
 
   /** Inspection does not create storage directories or modify run records. */
   async listReadOnly(conversationId?: string): Promise<Readonly<PiProductRunRecord>[]> {
-    const id = conversationId === undefined ? undefined : requireNonEmptyString(conversationId, "conversationId");
-    let names: string[];
-    try { names = await readdir(this.rootPath); }
-    catch (error) { if (isNodeErrorWithCode(error, "ENOENT")) return []; throw error; }
-    const runs: PiProductRunRecord[] = [];
-    for (const name of names.sort()) {
-      if (!name.endsWith(".json")) continue;
-      const loaded = await this.loadProductRunFile(path.join(this.rootPath, name), `ProductRun file ${name}`);
-      if (!loaded) continue;
-      this.assertFileNameMatchesRun(name, loaded.run);
-      if (id === undefined || loaded.run.conversationId === id) runs.push(cloneProductRun(loaded.run));
-    }
-    return runs.sort((a, b) => a.createdAt - b.createdAt || a.productRunId.localeCompare(b.productRunId));
+    const key = conversationId === undefined ? undefined : stablePathToken(requireNonEmptyString(conversationId, "conversationId"));
+    return await this.scanMatchingRuns(entry => key === undefined || entry.conversationKey === key, cloneProductRun);
+  }
+
+  async listInitialMaintenanceRuns(visible: ReadonlySet<string>): Promise<Pick<PiProductRunRecord, "productRunId" | "conversationId" | "createdAt" | "maintenanceActivity">[]> {
+    const keys = new Set([...visible].map(stablePathToken));
+    const runs = await this.scanMatchingRuns(
+      entry => entry.initialActivity && keys.has(entry.conversationKey),
+      run => ({
+        productRunId: run.productRunId,
+        conversationId: run.conversationId,
+        createdAt: run.createdAt,
+        maintenanceActivity: structuredClone(run.maintenanceActivity)
+      })
+    );
+    await this.flushMetadataCache();
+    return runs;
   }
 
   /** A provenance lookup must not initialize or scan the historical run index. */
@@ -367,191 +467,208 @@ export class FileProductRunStore {
     );
   }
 
-  private async ensureMetadataIndex(): Promise<void> {
-    await this.initialize();
-  }
-
-  private async rebuildMetadataIndex(): Promise<void> {
-    let names: string[];
-    try {
-      names = await readdir(this.rootPath);
-    } catch (error) {
-      if (isNodeErrorWithCode(error, "ENOENT")) {
-        this.metadataById.clear();
-        this.runIdsByConversation.clear();
-        this.runCache.clear();
-        return;
-      }
-      throw error;
-    }
-    const loadedRuns: LoadedProductRunFile[] = [];
-    for (const name of names.sort()) {
-      if (!name.endsWith(".json")) continue;
-      const loaded = await this.loadProductRunFile(
-        path.join(this.rootPath, name),
-        `ProductRun file ${name}`
-      );
-      if (!loaded) continue;
-      this.assertFileNameMatchesRun(name, loaded.run);
-      loadedRuns.push(loaded);
-    }
-    this.metadataById.clear();
-    this.runIdsByConversation.clear();
-    this.runCache.clear();
-    for (const loaded of loadedRuns) {
-      this.indexRun(loaded.run);
-    }
-  }
-
   /**
    * Discover only added or removed files between warm calls. Existing files
    * keep their metadata entry; `readIndexedRun` checks their stamp before a
    * cached body is reused.
    */
   private async synchronizeMetadataIndex(): Promise<void> {
-    let names: string[];
+    const { names, known } = await this.reconcileFileNames();
+    await scanRunFiles(names.filter(name => !known.has(name)), async name => {
+      const loaded = await this.loadProductRunFile(path.join(this.rootPath, name), `ProductRun file ${name}`);
+      if (!loaded) return;
+      const entry = this.runMetadata(loaded.run, loaded.fileStamp, name);
+      if (!this.metadata.has(name)) this.indexRun(entry);
+    });
+  }
+
+  private async listRunFileNames(): Promise<string[]> {
     try {
-      names = await readdir(this.rootPath);
+      return (await readdir(this.rootPath)).filter(name => name.endsWith(".json")).sort();
     } catch (error) {
-      if (isNodeErrorWithCode(error, "ENOENT")) {
-        this.metadataById.clear();
-        this.runIdsByConversation.clear();
-        this.runCache.clear();
-        return;
-      }
+      if (isNodeErrorWithCode(error, "ENOENT")) return [];
       throw error;
-    }
-    const jsonNames = names.filter((name) => name.endsWith(".json"));
-    const existingNames = new Set(jsonNames);
-    for (const productRunId of [...this.metadataById.keys()]) {
-      if (!existingNames.has(this.runFileName(productRunId))) {
-        this.removeIndexedRun(productRunId);
-      }
-    }
-    const knownNames = new Set(
-      [...this.metadataById.keys()].map((productRunId) =>
-        this.runFileName(productRunId)
-      )
-    );
-    for (const name of jsonNames.sort()) {
-      if (knownNames.has(name)) continue;
-      const loaded = await this.loadProductRunFile(
-        path.join(this.rootPath, name),
-        `ProductRun file ${name}`
-      );
-      if (!loaded) continue;
-      this.assertFileNameMatchesRun(name, loaded.run);
-      this.rememberRun(loaded);
     }
   }
 
+  private async reconcileFileNames(): Promise<{ names: string[]; known: Map<string, ProductRunIndexEntry> }> {
+    const known = new Map(this.metadata);
+    const names = await this.listRunFileNames();
+    const existing = new Set(names);
+    for (const [name, entry] of known) {
+      if (!existing.has(name) && this.metadata.get(name) === entry) this.removeIndexedRun(name);
+    }
+    return { names, known };
+  }
+
+  /** Check every stamp so an external edit or corrupt file is still observed. */
+  private async scanMatchingRuns<T extends Pick<PiProductRunRecord, "createdAt" | "productRunId">>(
+    select: (entry: ProductRunIndexEntry) => boolean,
+    project: (run: PiProductRunRecord) => T,
+    tolerateUnrelatedCorruption = true
+  ): Promise<T[]> {
+    const pending = this.inventoryFlight;
+    if (pending) {
+      await pending.scan;
+      assertInventorySelection(pending.issues, select, tolerateUnrelatedCorruption);
+      // Requests that overlapped the initial scan share its inventory. Check
+      // their selected files again so an in-flight replacement stays visible.
+      return await this.readIndexedMatches(select, project);
+    }
+    if (this.inventoryChecked) return await this.readMatchingRuns(select, project, tolerateUnrelatedCorruption);
+    const issues: RunInventoryIssue[] = [];
+    const scan = this.readMatchingRuns(select, project, tolerateUnrelatedCorruption, issues);
+    const flight = { scan, issues };
+    this.inventoryFlight = flight;
+    try {
+      const runs = await scan;
+      assertInventorySelection(issues, select, tolerateUnrelatedCorruption);
+      return runs;
+    } finally {
+      if (this.inventoryFlight === flight) this.inventoryFlight = null;
+    }
+  }
+
+  private async readIndexedMatches<T extends Pick<PiProductRunRecord, "createdAt" | "productRunId">>(
+    select: (entry: ProductRunIndexEntry) => boolean,
+    project: (run: PiProductRunRecord) => T
+  ): Promise<T[]> {
+    const runs: T[] = [];
+    for (const entry of [...this.metadata.values()].filter(select)) {
+      const current = await this.readIndexedRun(entry);
+      if (current && select(current.entry)) runs.push(project(current.run));
+    }
+    return runs.sort(compareProductRunIndexEntries);
+  }
+
+  private async readMatchingRuns<T extends Pick<PiProductRunRecord, "createdAt" | "productRunId">>(
+    select: (entry: ProductRunIndexEntry) => boolean,
+    project: (run: PiProductRunRecord) => T,
+    tolerateUnrelatedCorruption: boolean,
+    inventoryIssues?: RunInventoryIssue[]
+  ): Promise<T[]> {
+    await this.loadMetadataCache();
+    const { names, known } = await this.reconcileFileNames();
+    const runs: T[] = [];
+    await scanRunFiles(names, async name => {
+      const previous = known.get(name), filePath = path.join(this.rootPath, name);
+      const fileStamp = await productRunFileStampIfPresent(filePath);
+      if (fileStamp === null) {
+        if (previous && this.metadata.get(name) === previous) this.removeIndexedRun(name);
+        return;
+      }
+      const unchanged = previous?.fileStamp === fileStamp ? previous : undefined;
+      if (unchanged && !select(unchanged)) return;
+      try {
+        const cached = unchanged && this.runCache.get(name);
+        const loaded = await this.loadProductRunFile(filePath, `ProductRun file ${name}`, cached, fileStamp);
+        if (!loaded) return;
+        const entry = loaded === cached && unchanged ? unchanged : this.runMetadata(loaded.run, loaded.fileStamp, name);
+        const current = this.metadata.get(name) === previous;
+        if (current) this.indexRun(entry);
+        if (select(entry)) {
+          runs.push(project(loaded.run));
+          if (current) this.cacheRun(name, loaded);
+        }
+      } catch (error) {
+        if (error instanceof PiNativeFileStoreError && error.code === "store-corrupt") {
+          if (inventoryIssues) { inventoryIssues.push({ entry: previous, error }); return; }
+          if (tolerateUnrelatedCorruption && previous && !select(previous)) return;
+        }
+        throw error;
+      }
+    });
+    this.inventoryChecked = true;
+    return runs.sort(compareProductRunIndexEntries);
+  }
+
   private async readIndexedRun(
-    entry: ProductRunMetadataIndexEntry
-  ): Promise<PiProductRunRecord | null> {
+    entry: ProductRunIndexEntry,
+    fileStamp?: string
+  ): Promise<{ run: PiProductRunRecord; entry: ProductRunIndexEntry } | null> {
+    const name = entry.fileName;
     const loaded = await this.loadProductRunFile(
-      this.runFilePath(entry.productRunId),
-      `ProductRun ${entry.productRunId}`,
-      this.runCache.get(entry.productRunId)
+      path.join(this.rootPath, name),
+      `ProductRun file ${name}`,
+      this.runCache.get(name),
+      fileStamp
     );
     if (!loaded) {
-      this.removeIndexedRun(entry.productRunId);
+      if (this.metadata.get(name) === entry) this.removeIndexedRun(name);
       return null;
     }
-    if (loaded.run.productRunId !== entry.productRunId) {
-      throw new PiNativeFileStoreError(
-        "store-corrupt",
-        `ProductRun ${entry.productRunId} 的文件名与记录身份不匹配`
-      );
+    const next = this.runMetadata(loaded.run, loaded.fileStamp, name);
+    if (this.metadata.get(name) === entry) {
+      this.indexRun(next);
+      this.cacheRun(name, loaded);
     }
-    this.rememberRun(loaded);
-    return cloneProductRun(loaded.run);
+    return { run: loaded.run, entry: next };
   }
 
   private async loadProductRunFile(
     filePath: string,
     label: string,
-    cached?: CachedProductRun
+    cached?: LoadedProductRunFile,
+    fileStamp?: string
   ): Promise<LoadedProductRunFile | null> {
-    let fileStamp: string;
-    try {
-      fileStamp = await productRunFileStamp(filePath);
-    } catch (error) {
-      if (isNodeErrorWithCode(error, "ENOENT")) return null;
-      throw error;
-    }
-    if (cached?.fileStamp === fileStamp) {
-      return {
-        run: cloneProductRun(cached.run),
-        fileStamp
-      };
-    }
+    const stamp = fileStamp ?? await productRunFileStampIfPresent(filePath);
+    if (stamp === null) return null;
+    if (cached?.fileStamp === stamp) return cached;
     const value = await readJsonFileIfPresent(filePath, label);
     if (value === null) return null;
     return {
       run: parseProductRunDocument(value, this.vaultId).run,
-      fileStamp
+      fileStamp: stamp
     };
   }
 
-  private rememberRun(loaded: LoadedProductRunFile): void {
-    this.indexRun(loaded.run);
-    this.runCache.set(loaded.run.productRunId, {
-      run: cloneProductRun(loaded.run),
-      fileStamp: loaded.fileStamp
-    });
+  private rememberRun(name: string, loaded: LoadedProductRunFile): void {
+    this.indexRun(this.runMetadata(loaded.run, loaded.fileStamp, name));
+    this.cacheRun(name, loaded);
   }
 
-  private indexRun(run: PiProductRunRecord): void {
-    const next: ProductRunMetadataIndexEntry = {
-      productRunId: run.productRunId,
-      conversationId: run.conversationId,
-      createdAt: run.createdAt
+  private cacheRun(name: string, loaded: LoadedProductRunFile): void {
+    this.runCache.delete(name);
+    this.runCache.set(name, loaded);
+    const oldest = this.runCache.keys().next();
+    if (this.runCache.size > RUN_CACHE_LIMIT && !oldest.done) this.runCache.delete(oldest.value);
+  }
+
+  private runMetadata(run: PiProductRunRecord, fileStamp?: string, name?: string): ProductRunIndexEntry {
+    const fileName = this.runFileName(run.productRunId);
+    if (name !== undefined && name !== fileName) {
+      throw new PiNativeFileStoreError("store-corrupt", `ProductRun file ${name} 的文件名与记录身份不匹配`);
+    }
+    const activity = run.maintenanceActivity;
+    return {
+      fileName,
+      conversationKey: stablePathToken(run.conversationId),
+      fileStamp,
+      updatedAt: run.updatedAt,
+      initialActivity: !!activity && !activity.recordId && (activity.progress.status !== "completed" || (activity.progress.batch?.total ?? 1) > 1)
     };
-    const previous = this.metadataById.get(run.productRunId);
-    if (previous && previous.conversationId !== next.conversationId) {
-      const previousIds = this.runIdsByConversation.get(
-        previous.conversationId
-      );
-      previousIds?.delete(run.productRunId);
-      if (previousIds?.size === 0) {
-        this.runIdsByConversation.delete(previous.conversationId);
-      }
-    }
-    this.metadataById.set(run.productRunId, next);
-    const conversationIds = this.runIdsByConversation.get(next.conversationId)
-      ?? new Set<string>();
-    conversationIds.add(run.productRunId);
-    this.runIdsByConversation.set(next.conversationId, conversationIds);
   }
 
-  private removeIndexedRun(productRunId: string): void {
-    const previous = this.metadataById.get(productRunId);
-    if (previous) {
-      const conversationIds = this.runIdsByConversation.get(
-        previous.conversationId
-      );
-      conversationIds?.delete(productRunId);
-      if (conversationIds?.size === 0) {
-        this.runIdsByConversation.delete(previous.conversationId);
-      }
+  private indexRun(next: ProductRunIndexEntry): void {
+    const name = next.fileName, previous = this.metadata.get(name);
+    if (this.runCache.get(name)?.fileStamp !== next.fileStamp) this.runCache.delete(name);
+    if (previous && previous.fileStamp === next.fileStamp && previous.conversationKey === next.conversationKey
+      && previous.initialActivity === next.initialActivity && previous.updatedAt === next.updatedAt) return;
+    if (previous?.conversationKey !== next.conversationKey) this.inventoryRevision++;
+    this.metadataDirty = true;
+    this.metadata.set(name, next);
+  }
+
+  private removeIndexedRun(name: string): void {
+    if (this.metadata.delete(name)) {
+      this.metadataDirty = true;
+      this.inventoryRevision++;
     }
-    this.metadataById.delete(productRunId);
-    this.runCache.delete(productRunId);
+    this.runCache.delete(name);
   }
 
   private runFileName(productRunId: string): string {
     return `${stablePathToken(productRunId)}.json`;
-  }
-
-  private assertFileNameMatchesRun(
-    name: string,
-    run: PiProductRunRecord
-  ): void {
-    if (name === this.runFileName(run.productRunId)) return;
-    throw new PiNativeFileStoreError(
-      "store-corrupt",
-      `ProductRun file ${name} 的文件名与记录身份不匹配`
-    );
   }
 
   private async requireCatalogBinding(
@@ -596,28 +713,45 @@ export class FileProductRunStore {
         `ProductRun ${run.productRunId} 语义回读不一致`
       );
     }
-    const fileStamp = await productRunFileStamp(this.runFilePath(
-      run.productRunId
-    ));
-    this.rememberRun({
-      run: readback.run,
-      fileStamp
-    });
+    // Another process can replace the file after atomic publication. Index the
+    // identity now and let the first disk read associate its body with a stamp.
+    this.indexRun(this.runMetadata(readback.run));
     return readback.run;
   }
 }
 
 function compareProductRunIndexEntries(
-  left: ProductRunMetadataIndexEntry,
-  right: ProductRunMetadataIndexEntry
+  left: Pick<PiProductRunRecord, "createdAt" | "productRunId">,
+  right: Pick<PiProductRunRecord, "createdAt" | "productRunId">
 ): number {
   return left.createdAt - right.createdAt
     || left.productRunId.localeCompare(right.productRunId);
 }
 
+function assertInventorySelection(
+  issues: readonly RunInventoryIssue[],
+  select: (entry: ProductRunIndexEntry) => boolean,
+  tolerateUnrelatedCorruption: boolean
+): void {
+  const failed = issues.find(issue => !tolerateUnrelatedCorruption || !issue.entry || select(issue.entry));
+  if (failed) throw failed.error;
+}
+
 async function productRunFileStamp(filePath: string): Promise<string> {
-  const details = await stat(filePath);
-  return [details.mtimeMs, details.ctimeMs, details.size].join(":");
+  const details = await stat(filePath, { bigint: true });
+  return [details.dev, details.ino, details.mtimeNs, details.ctimeNs, details.size].join(":");
+}
+
+async function productRunFileStampIfPresent(filePath: string): Promise<string | null> {
+  try { return await productRunFileStamp(filePath); }
+  catch (error) { if (isNodeErrorWithCode(error, "ENOENT")) return null; throw error; }
+}
+
+async function scanRunFiles(names: readonly string[], visit: (name: string) => Promise<void>): Promise<void> {
+  for (let index = 0; index < names.length; index += RUN_FILE_BATCH_SIZE) {
+    const batch = await Promise.allSettled(names.slice(index, index + RUN_FILE_BATCH_SIZE).map(visit));
+    for (const result of batch) if (result.status === "rejected") throw result.reason;
+  }
 }
 
 function parseProductRunDocument(

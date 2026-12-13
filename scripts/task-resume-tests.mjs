@@ -17,7 +17,7 @@ const restartOnly = process.argv.includes("--restart-only");
 try {
   const source = ts.createSourceFile("main.ts", await readFile(path.join(root, "src/main.ts"), "utf8"), ts.ScriptTarget.Latest, true);
   const declaration = source.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === "CodexForObsidianPlugin");
-  const names = ["conversationRunService", "piTaskMetadataWriteTails", "piTaskMetadataSyncTail", "getConversationRunService", "consumeAcceptedTaskComposerDraft", "setPiConversationTaskMetadata", "resumeTask", "isTaskResuming", "getTaskResumeError", "activeTaskResumeSafety", "resumeTaskAndOpenDetail", "readTaskInterruption", "recordTaskInterruption", "prepareTaskResume", "deleteAgent", "agentRegistryWriteTail", "agentRegistryListeners", "writeAgentRegistry"];
+  const names = ["conversationRunService", "piTaskMetadataWriteTails", "piTaskMetadataSyncTail", "getConversationRunService", "consumeAcceptedTaskComposerDraft", "setPiConversationTaskMetadata", "resumeTask", "isTaskResuming", "getTaskResumeError", "activeTaskResumeSafety", "resumeTaskAndOpenDetail", "taskInterruptionHistory", "readTaskInterruptionSummary", "readTaskInterruption", "recordTaskInterruption", "prepareTaskResume", "deleteAgent", "agentRegistryWriteTail", "agentRegistryListeners", "writeAgentRegistry"];
   const recoveryImports = 'import {Platform} from "obsidian"; import {knownAgentCapabilityDenial,agentCapabilityErrorText} from "./src/agents/capability-denial"; import {isExpertAgent} from "./src/agents/persona"; import {isUndeletableAgent} from "./src/agents/types"; import {CAUSE,pickErrorCopy,userFacingErrorText} from "./src/core/error-copy";' + 'import {enableTargetToolCalling,toolCallFailureInfo,toolCallRecoveryGuidance,toolCallRecoveryTarget,TOOL_CALL_RESUME_PROMPT} from "./src/agents/tool-call-recovery";';
   const members = names.map(name => {
     const member = declaration.members.find(member => member.name?.getText(source) === name);
@@ -34,13 +34,16 @@ try {
     'import {latestTaskPlanFromBranch} from "./src/types/task-plan";',
     'import {latestTaskRun} from "./src/agents/task-resume";',
     'import {readTaskResumeSafety} from "./src/plugin/task-resume-safety";',
+    'import {assertTaskResumeCapabilities} from "./src/plugin/pi-production-runtime-composition";',
+    'import {DEFAULT_SETTINGS} from "./src/settings/settings";',
     'import {readDurableTaskInterruptionStage} from "./src/harness/pi-native/pi-native-conversation-runtime";',
     stageFunction,
     'class StageHost { constructor(active){this.active=new Map([["task",active]]); this.saved=null; this.productRuns={read:async()=>({productRunId:"current",state:"running",updatedAt:1}),update:async(id,patch)=>{this.saved=patch.interruption;}};} now(){return 100;} checkpointConversationLeaf(){}',
     recordInterruption,
     '}',
     'await runTaskResumeStageTests(async active=>{const host=new StageHost(active);await host.recordTaskInterruption("task","app_closed");return host.saved;});',
-    'class DurableStageHost { constructor(local,root){this.local=local;this.root=root;} async ensurePiLocalData(){return this.local;} getVaultPath(){return this.root;}',
+    'class DurableStageHost { constructor(local,root){this.local=local;this.root=root;this.settings=structuredClone(DEFAULT_SETTINGS);this.app={vault:{getAbstractFileByPath(){return null;}},internalPlugins:{getPluginById(){return null;}}};} async ensurePiLocalData(){return this.local;} getVaultPath(){return this.root;}',
+    declaration.members.find(member=>member.name?.getText(source)==="taskInterruptionHistory").getText(source),
     declaration.members.find(member=>member.name?.getText(source)==="readTaskInterruption").getText(source),
     '}',
     'await runTaskResumeDurableStageTests(process.env.ECHOINK_P4_RUNTIME_TEST_ROOT,async(local,root)=>await new DurableStageHost(local,root).readTaskInterruption("task"));'

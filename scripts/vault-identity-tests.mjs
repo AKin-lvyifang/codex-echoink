@@ -6,6 +6,9 @@ import esbuild from "esbuild";
 import { memoryFs, memoryAdapter } from "../tests/vault-identity/memory-fs.mjs";
 
 const fs = memoryFs(), require = createRequire(import.meta.url);
+let directoryReads;
+const readDirectory = fs.readdir;
+fs.readdir = async (directory, options) => { directoryReads?.push(directory); return readDirectory(directory, options); };
 const build = await esbuild.build({ stdin: { contents: [
   'export * from "./src/plugin/vault-identity";',
   'export * from "./src/storage/vault-identity";',
@@ -254,5 +257,55 @@ await test("legacy path conversion checks file existence without reading session
   const io = api.nodeVaultMigrationIO(vault), read = io.read;
   io.read = file => { if (file.endsWith(".jsonl")) throw new Error("Session bodies must stay lazy"); return read(file); };
   await api.preparePortableVaultData({ io, root: relativeRoot, fallbackVaultId: api.legacyPathVaultId(vault) });
+});
+await test("published identity still rewrites newly synced absolute paths and retains earlier identity evidence", async () => {
+  const vault = "/fixture-vault/synced-absolute";
+  await cloneTree(moved, vault);
+  const historicalId = api.newVaultId();
+  const reportPath = `${root(vault)}/identity-migration-report.json`;
+  await writeJson(reportPath, { ...await readJson(reportPath), retainedHistoricalIds: [historicalId] });
+  const catalogPath = `${root(vault)}/vaults/${token(old.id)}/conversation-catalog.v1.json`;
+  const doc = await readJson(catalogPath);
+  doc.entries[0].sessionFile = old.session;
+  await writeJson(catalogPath, doc);
+  await writeJson(`${root(vault)}/mobile-memory-migration.json`, { schemaVersion: 1 });
+  const io = api.nodeVaultMigrationIO(vault), list = io.list, read = io.read;
+  const unrelated = file => file === ".echoink" || file.startsWith(".echoink/") || file.includes("/bindings");
+  io.list = async file => { assert.equal(unrelated(file), false); return list(file); };
+  io.read = async file => { assert.equal(unrelated(file), false); return read(file); };
+  await api.preparePortableVaultData({ io, root: relativeRoot, fallbackVaultId: api.legacyPathVaultId(vault), legacyMemoryRoot: ".echoink" });
+  assert.equal((await readJson(catalogPath)).entries[0].sessionFile, "session-fixture.jsonl");
+  assert.deepEqual((await readJson(reportPath)).retainedHistoricalIds, [historicalId]);
+  doc.entries[0].sessionFile = old.session;
+  await writeJson(catalogPath, doc);
+  await fs.unlink(`${root(vault)}/vaults/${token(old.id)}/sessions/session-fixture.jsonl`);
+  await assert.rejects(api.preparePortableVaultData({ io, root: relativeRoot, fallbackVaultId: api.legacyPathVaultId(vault) }), /missing from the current vault/u);
+});
+await test("Memory recovery skips an idle tree and restores an actual pending desktop transaction", async () => {
+  const vault = "/fixture-vault/transaction-probe";
+  const { id } = await seed(vault);
+  const repository = new api.PersonalMemoryRepository({ vaultPath: root(vault), vaultId: id, watchExternalChanges: false });
+  try {
+    const dirs = directoryReads = [];
+    try { await repository.recoverStorageTransactions(); }
+    finally { directoryReads = undefined; }
+    assert.deepEqual(dirs, [repository.layout.transactions], "an idle transaction directory does not require walking the Memory records");
+    const transaction = `${repository.layout.transactions}/txn_pending`, fact = `${repository.layout.facts}/mem_desktop.md`;
+    const originalFact = await fs.readFile(fact, "utf8");
+    await writeJson(`${transaction}/plan.json`, { schemaVersion: 1, entries: [
+      { relativePath: path.relative(repository.layout.root, fact), existed: true, backupFile: "before.md" }
+    ] });
+    await fs.writeFile(`${transaction}/before.md`, originalFact);
+    await fs.writeFile(`${transaction}/state`, "applying\n");
+    await fs.writeFile(fact, "interrupted change");
+    await repository.recoverStorageTransactions();
+    assert.equal(await fs.readFile(fact, "utf8"), originalFact);
+    assert.equal(fs.nodes.has(transaction), false);
+    const mobile = `${repository.layout.runtime}/mobile-transactions/phone`;
+    await fs.mkdir(mobile, { recursive: true });
+    await fs.writeFile(`${mobile}/state`, "applying\n");
+    await assert.rejects(repository.recoverStorageTransactions(), /Mobile Memory transaction is pending/u);
+    assert.equal(await fs.readFile(`${mobile}/state`, "utf8"), "applying\n");
+  } finally { await repository.dispose(); }
 });
 console.log(`PASS ${count} vault identity / shared-memory scenarios (production modules, in-memory filesystem; native acceptance is separate)`);

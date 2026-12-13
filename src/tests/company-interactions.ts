@@ -354,7 +354,7 @@ async function sharedSurfaces(document: Document, file: string): Promise<void> {
   Object.assign(workbench, { plugin: typedPlugin, companyService: service, companyInteractions: new CompanyInteractionController(typedPlugin),
     entries: [task, quick].map(dispatch => ({ conversationId: dispatch.id, status: "active", taskStatus: "waiting", updatedAt: 1 })),
     maintenance: new Map(), taskCardBodies: new Map(), linkingTask: null, diaryReviewOpen: false, id: "wb-fixture",
-    field: () => groupHost, disposeControls() {}, render: () => workbench.renderConfirmations([], Date.now()) });
+    field: () => groupHost, disposeControls() {}, render: () => workbench.renderConfirmations([], Date.now(), []) });
   workbench.render();
   const off = f.plugin.getConversationRunService().subscribe({ refresh: workbench.render });
   const offCompany = service.subscribe(workbench.render);

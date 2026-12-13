@@ -39,15 +39,24 @@ export class GenerationService {
     const root = knowledgeOutputLocation(this.plugin.settings.knowledgeBase.folderBindings, "generation").directory;
     return [`${root}/报告`, `${root}/导图`];
   }
+  sourcePathFilter(): (path: string) => boolean {
+    const outputRoots = this.outputRoots();
+    return path => isGenerationSourcePath(path, outputRoots);
+  }
   sourcesFromSession(session: StoredSession): string[] { return generationSourcesFromMessages(session.messages, this.outputRoots()); }
   sourcesFromPath(relativePath: string): string[] {
     const file = this.plugin.app.vault.getAbstractFileByPath(relativePath);
-    if (this.outputRoots().some(root => relativePath === root || relativePath.startsWith(`${root}/`))) return [];
+    const outputRoots = this.outputRoots();
+    if (outputRoots.some(root => relativePath === root || relativePath.startsWith(`${root}/`))) return [];
+    const canInclude = (path: string) => isGenerationSourcePath(path, outputRoots);
     return file instanceof TFolder
-      ? this.plugin.app.vault.getMarkdownFiles().map(note => note.path).filter(value => value.startsWith(`${relativePath}/`) && isGenerationSourcePath(value, this.outputRoots())).sort()
-      : isGenerationSourcePath(relativePath, this.outputRoots()) ? [relativePath] : [];
+      ? this.plugin.app.vault.getMarkdownFiles().map(note => note.path).filter(value => value.startsWith(`${relativePath}/`) && canInclude(value)).sort()
+      : canInclude(relativePath) ? [relativePath] : [];
   }
-  availableNotes(): string[] { return this.plugin.app.vault.getMarkdownFiles().map(file => file.path).filter(value => isGenerationSourcePath(value, this.outputRoots())); }
+  availableNotes(): string[] {
+    const canInclude = this.sourcePathFilter();
+    return this.plugin.app.vault.getMarkdownFiles().map(file => file.path).filter(canInclude);
+  }
   assessSources(paths: readonly string[], signal?: AbortSignal) { return readGenerationSources(this.plugin.getVaultPath(), paths, this.outputRoots(), signal); }
   disabledReason(input: { sessionId?: string; permission: string; mode: string; outputKind?: GenerationOutputKind }): string | null {
     if (input.mode === "plan") return "请切换到 Agent 模式后生成。";

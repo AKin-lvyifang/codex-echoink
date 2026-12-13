@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import {fileURLToPath} from 'node:url';
 import { gzipSync } from 'node:zlib';
 
 export const vault = process.env.ECHOINK_PERF_VAULT ?? path.join(os.homedir(),'EchoInk-TestVaults/测试仓库-运行丝滑度验收');
@@ -19,12 +20,21 @@ export async function connect(options = {}) {
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
   let id = 0;
   const pending = new Map(), listeners = new Map();
+  ws.onclose = () => {
+    for (const { reject } of pending.values()) reject(Error("Measurement connection closed"));
+    pending.clear();
+  };
   ws.onmessage = event => {
     const msg = JSON.parse(event.data);
     if (msg.id) { const p = pending.get(msg.id); pending.delete(msg.id); if (msg.error) p?.reject(Error(JSON.stringify(msg.error))); else p?.resolve(msg.result); }
     else for (const cb of listeners.get(msg.method) ?? []) cb(msg.params);
   };
-  const send = (method, params = {}) => new Promise((resolve, reject) => { const n = ++id; pending.set(n, {resolve,reject}); ws.send(JSON.stringify({id:n,method,params})); });
+  const send = (method, params = {}) => new Promise((resolve, reject) => {
+    if (ws.readyState !== WebSocket.OPEN) return reject(Error("Measurement connection closed"));
+    const n = ++id;
+    pending.set(n, {resolve,reject});
+    ws.send(JSON.stringify({id:n,method,params}));
+  });
   const evaluate = async expression => {
     const result = await send('Runtime.evaluate', {expression, awaitPromise:true, returnByValue:true});
     if (result.exceptionDetails) throw Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
@@ -58,7 +68,7 @@ export async function connect(options = {}) {
 }
 
 // Local diagnostic helper; do not pass credentials or real content through this CLI.
-if (process.argv[1] === new URL(import.meta.url).pathname) {
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const c = await connect();
   try { console.log(JSON.stringify(await c.evaluate(process.argv[2]),null,2)); } finally { c.close(); }
 }

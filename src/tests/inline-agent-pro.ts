@@ -10,6 +10,7 @@ import type { InlineRequest } from "../inline-agent/types";
 import type { CapabilityAccess } from "../membership/types";
 import { createApiProviderConfig, DEFAULT_SETTINGS } from "../settings/settings";
 import { createInlineProposalDispatchGuard } from "../plugin/pi-production-runtime-composition";
+import { estimateTokenValueAsync } from "../harness/usage/token-estimator";
 import { INLINE_PROPOSAL_SYSTEM_PROMPT, inlineProposalContextContent } from "../inline-agent/protocol";
 import type { PiChatSubmitRequest, PiProductRunRecord } from "../harness/pi-native/contracts";
 
@@ -120,9 +121,13 @@ export async function runInlineProGateTests(): Promise<void> {
       const req = { requestId: "guard", context: "全文", candidates: [{ id: "p", kind: "replace" as const, text: "正文", label: "段落" }] };
       const guard = createInlineProposalDispatchGuard({ currentRequest: () => req, effectiveInputBudget: 30000, assertAccess: () => requireInlineGeneration(f.plugin) });
       const context = { systemPrompt: INLINE_PROPOSAL_SYSTEM_PROMPT, messages: [{ role: "user" as const, content: inlineProposalContextContent(req), timestamp: 1 }], tools: [] };
-      f.paid(false); assert.throws(() => guard(context, { runId: "before-dispatch" }), /PRO/);
-      f.paid(true); guard(context, { runId: "restored" });
-      const ordinary = createInlineProposalDispatchGuard({ currentRequest: () => null, effectiveInputBudget: 30000, assertAccess: () => { throw new Error("must not gate ordinary selection chat"); } }); ordinary(context, { runId: "ordinary" });
+      const admit = guard(context, { runId: "before-dispatch" });
+      assert.ok(admit);
+      const tokens = await estimateTokenValueAsync(context);
+      f.paid(false); assert.throws(() => admit(tokens), /PRO/);
+      f.paid(true); guard(context, { runId: "restored" })?.(tokens);
+      const ordinary = createInlineProposalDispatchGuard({ currentRequest: () => null, effectiveInputBudget: 30000, assertAccess: () => { throw new Error("must not gate ordinary selection chat"); } });
+      assert.equal(ordinary(context, { runId: "ordinary" }), undefined);
     } finally { await f.close(); }
   }
   for (const regenerate of [false, true]) {

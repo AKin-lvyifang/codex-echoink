@@ -15,6 +15,7 @@ import {
 import {
   FileProductRunStore
 } from "../harness/pi-native/file-product-run-store";
+import { createPiNativeVaultLayoutPreparation, stablePathToken } from "../harness/pi-native/file-store-utils";
 import {
   FileDomainReceiptStore
 } from "../harness/pi-native/domain-receipt-store";
@@ -36,6 +37,7 @@ import {
   PiNativeConversationRuntimeError,
   createPiConversation,
   readDurablePiConversationProjection,
+  readDurablePiConversationSupportState,
   type CreatePiNativeConversationInput
 } from "../harness/pi-native/pi-native-conversation-runtime";
 import {
@@ -129,7 +131,9 @@ export class PiLocalDataService {
     const productRuns = new FileProductRunStore({
       storageRootPath: piNativeStorageRootPath,
       vaultId: vaultIdentity.vaultId,
-      catalog
+      catalog,
+      metadataCachePath: path.join(deviceScope.stateRootPath, "product-run-index",
+        `${stablePathToken(`${piNativeStorageRootPath}\0${vaultIdentity.vaultId}`)}.v1.json`)
     });
     const approvals = new FileApprovalTicketStore({
       storageRootPath: piNativeStorageRootPath,
@@ -149,11 +153,12 @@ export class PiLocalDataService {
     });
     const sessionApi = createPiSessionManagerApi();
 
-    await catalog.initialize();
-    await productRuns.initialize();
-    await approvals.initialize();
-    await receipts.initialize();
-    await knowledgeUsageStore.initialize();
+    const prepareLayout = createPiNativeVaultLayoutPreparation();
+    await catalog.initialize(prepareLayout);
+    await productRuns.prepare(prepareLayout);
+    await approvals.initialize(prepareLayout);
+    await receipts.initialize(prepareLayout);
+    await knowledgeUsageStore.initialize(prepareLayout);
     let memoryIssue: Error | null = null;
     try {
       if (options.recoverDeveloperChange !== false) await new MemoryDeveloperBackups(personalMemory.layout.root).recoverInterruptedChange();
@@ -242,7 +247,7 @@ export class PiLocalDataService {
   }
 
   async dispose(): Promise<void> {
-    await this.personalMemory.dispose();
+    await Promise.all([this.personalMemory.dispose(), this.productRuns.flushMetadataCache()]);
   }
 
   async listConversations(
@@ -291,12 +296,7 @@ export class PiLocalDataService {
   async readConversationSupportState(
     conversationId: string
   ): Promise<PiConversationSupportState> {
-    const catalog = await this.requireConversation(conversationId);
-    return {
-      catalog,
-      diagnostics: [...await this.catalog.diagnostics(conversationId)],
-      drafts: [...await this.catalog.drafts(conversationId)]
-    };
+    return await readDurablePiConversationSupportState(this.catalog, conversationId);
   }
 
   async discardDraft(

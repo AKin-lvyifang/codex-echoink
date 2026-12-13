@@ -1,4 +1,5 @@
 import type { AgentModuleId } from "../agents/types";
+import type { TaskEntry } from "../agents/task-presentation";
 import type { ParsedTodoRecord } from "./todo-markdown";
 
 export type WorkbenchSignalId = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 13 | 14 | 15;
@@ -41,7 +42,7 @@ export interface WorkbenchSnapshot {
 }
 
 export interface WorkbenchDataPort {
-  load(now?: number): Promise<WorkbenchSnapshot>;
+  load(now?: number, tasks?: Promise<readonly TaskEntry[]>, onTodos?: (todos: WorkbenchSnapshot["todayTodos"]) => void): Promise<WorkbenchSnapshot>;
   subscribe(listener: () => void): () => void;
   recordTaskAccepted(taskId: string, source: WorkbenchTaskSource): Promise<void>;
   recordTaskCompleted(taskId: string): Promise<void>;

@@ -102,6 +102,7 @@ export async function preparePortableVaultData(options: {
   await recoverVaultMigration(io, root);
   await options.recoverTransactions?.();
   const identityFile = join(root, VAULT_IDENTITY_FILE), identityRaw = await io.read(identityFile);
+  const existingIdentity = identityRaw === null ? null : parseVaultIdentity(identityRaw);
   const manifestFile = join(root, MEMORY_MANIFEST_FILE);
   let unreadableManifest = false;
   const manifestRaw = await io.read(manifestFile).catch(error => { if (identityRaw === null) throw error; unreadableManifest = true; return null; });
@@ -116,15 +117,18 @@ export async function preparePortableVaultData(options: {
   }
   const sources = catalogs.filter(item => item.populated).map(item => item.id);
   if (manifest && validVaultId(manifest.vaultId)) sources.push(manifest.vaultId);
-  for (const file of await walk(io, join(root, "bindings"))) {
-    if (!file.endsWith(".json")) continue;
-    const value = JSON.parse((await io.read(file))!) as { vaultId?: unknown };
-    if (!validVaultId(value.vaultId)) throw new Error("Invalid historical conversation binding");
-    sources.push(value.vaultId);
+  // Bindings are discovery evidence before an identity exists. They cannot
+  // change a published identity or participate in portable session conversion.
+  if (!existingIdentity) {
+    for (const file of await walk(io, join(root, "bindings"))) {
+      if (!file.endsWith(".json")) continue;
+      const value = JSON.parse((await io.read(file))!) as { vaultId?: unknown };
+      if (!validVaultId(value.vaultId)) throw new Error("Invalid historical conversation binding");
+      sources.push(value.vaultId);
+    }
   }
   const ids = [...new Set(sources)];
-  let selected = ids.length === 1 ? ids[0] : manifest && validVaultId(manifest.vaultId) ? manifest.vaultId : ids.length === 0 ? options.fallbackVaultId : null;
-  if (identityRaw !== null) selected = parseVaultIdentity(identityRaw).vaultId;
+  const selected = existingIdentity?.vaultId ?? (ids.length === 1 ? ids[0] : manifest && validVaultId(manifest.vaultId) ? manifest.vaultId : ids.length === 0 ? options.fallbackVaultId : null);
   if (!selected || !validVaultId(selected)) throw new Error("Historical vault identities disagree; original directories were preserved");
   const identity: VaultIdentity = { schemaVersion: 1, vaultId: selected };
   const changes = new Map<string, string>();
@@ -145,15 +149,36 @@ export async function preparePortableVaultData(options: {
     if (changed) changes.set(catalog.file, json({ ...catalog.value, entries }));
   }
   const report: VaultMigrationReport = { schemaVersion: 1, vaultId: selected, retainedHistoricalIds: ids.filter(id => id !== selected), importedRecordIds: [], conflictingRecordIds: [], backup: join(parent(root) || root, `vault-identity-backups/${Date.now()}-${crypto.randomUUID()}`) };
+  const reportFile = join(root, "identity-migration-report.json");
   const legacyRoot = options.legacyMemoryRoot;
   const marker = join(root, "mobile-memory-migration.json");
-  const legacyRaw = legacyRoot && legacyRoot !== join(root, ".echoink") ? await io.read(`${legacyRoot}/shared-user/.runtime/manifest.json`) : null;
-  const legacyFiles = legacyRoot && legacyRoot !== join(root, ".echoink") ? await walk(io, legacyRoot) : [];
+  let legacyFiles: string[] = [];
+  if (legacyRoot && legacyRoot !== join(root, ".echoink") && !unreadableManifest && (manifestRaw === null || manifest !== null)
+    && (!existingIdentity || !manifest || manifest.vaultId === selected)) {
+    let markerError: { error: unknown } | undefined;
+    const migrated = await io.read(marker).catch(error => { markerError = { error }; return null; });
+    if (migrated === null) {
+      legacyFiles = await walk(io, legacyRoot);
+      if (markerError && legacyFiles.length) throw markerError.error;
+    }
+  }
+  const legacyRaw = legacyFiles.length ? await io.read(`${legacyRoot}/shared-user/.runtime/manifest.json`) : null;
   const legacy = manifestOrNull(legacyRaw) ?? (legacyRaw === null && legacyFiles.length ? {
     schemaVersion: 1 as const, vaultId: selected, revision: 0, records: [], tombstones: [], updatedAt: Date.now()
   } : null);
-  const merge = !unreadableManifest && legacyFiles.length > 0 && await io.read(marker) === null && (manifestRaw === null || manifest !== null)
-    && (identityRaw === null || manifest === null || manifest.vaultId === selected);
+  const merge = legacyFiles.length > 0;
+  if (existingIdentity && (merge || changes.size)) {
+    const previous = await io.read(reportFile);
+    // Keep IDs discovered on earlier migrations when writing a new report.
+    if (previous !== null) {
+      let historical: unknown;
+      try { historical = (JSON.parse(previous) as VaultMigrationReport | null)?.retainedHistoricalIds; }
+      catch { /* A replacement report still records the current inventory. */ }
+      if (Array.isArray(historical)) report.retainedHistoricalIds = [...new Set([
+        ...historical.filter((id): id is string => validVaultId(id) && id !== selected), ...report.retainedHistoricalIds
+      ])];
+    }
+  }
   if (merge) {
     if (!legacy) throw new Error("Legacy mobile memory manifest is damaged or unsupported");
     if (manifestRaw !== null && !manifest) throw new Error("Desktop memory manifest is damaged or unsupported");
@@ -203,11 +228,11 @@ export async function preparePortableVaultData(options: {
     changes.set(manifestFile, json({ ...manifest, vaultId: selected }));
   }
   if (identityRaw === null || changes.size) {
-    changes.set(join(root, "identity-migration-report.json"), json(report));
+    changes.set(reportFile, json(report));
     changes.set(identityFile, json(identity));
     await commitMigration(io, root, changes, report.backup, merge ? legacyRoot : undefined);
     return { identity, report };
   }
-  const previous = await io.read(join(root, "identity-migration-report.json"));
+  const previous = await io.read(reportFile);
   return { identity, report: previous === null ? null : JSON.parse(previous) as VaultMigrationReport };
 }

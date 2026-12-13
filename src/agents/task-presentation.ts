@@ -83,11 +83,24 @@ export function plainTaskSummary(text: string): string {
 }
 /** Compact text for card hints only; visible summaries and stored answers stay intact. */
 export function taskCardHintSummary(text: string): string {
-  const characters = Array.from(plainTaskSummary(text));
-  return characters.length > 100 ? `${characters.slice(0, 99).join("")}…` : characters.join("");
+  const characters: string[] = [];
+  for (const character of plainTaskSummary(text)) {
+    if (characters.length === 100) return `${characters.slice(0, 99).join("")}…`;
+    characters.push(character);
+  }
+  return characters.join("");
 }
 export function taskSummary(entry: TaskEntry, session?: Pick<StoredSession, "messages">, language: SettingsLanguage = "zh-CN", pending?: Readonly<EchoInkTurnInteraction>): string {
   return plainTaskSummary(taskSummaryContent(entry, session, language, pending));
+}
+/** Only states with a missing durable summary can benefit from reading history. */
+export function taskSummaryNeedsProjection(entry: TaskEntry): boolean {
+  switch (taskState(entry)) {
+    case "waiting": return true;
+    case "interrupted": return !entry.taskStage;
+    case "completed": return !entry.resultSummary;
+    case "running": return false;
+  }
 }
 function taskSummaryContent(entry: TaskEntry, session?: Pick<StoredSession, "messages">, language: SettingsLanguage = "zh-CN", pending?: Readonly<EchoInkTurnInteraction>): string {
   const state = taskState(entry), messages = session?.messages ?? [];
@@ -118,10 +131,15 @@ export function groupAgentTasks(entries: readonly TaskEntry[], agentId: string, 
   const groups: { label: string; tasks: TaskEntry[] }[] = [];
   const active = tasks.filter(entry => taskState(entry) !== "completed").sort((a, b) => taskActivityAt(b) - taskActivityAt(a));
   if (active.length) groups.push({ label: language === "en" ? "In progress" : "进行中", tasks: active });
+  const days = new Map<number, { label: string; tasks: TaskEntry[] }>();
   for (const entry of tasks.filter(entry => taskState(entry) === "completed").sort((a, b) => (b.taskCompletedAt ?? b.updatedAt) - (a.taskCompletedAt ?? a.updatedAt))) {
-    const label = localDateLabel(entry.taskCompletedAt ?? entry.updatedAt, now, language);
-    let group = groups.find(group => group.label === label);
-    if (!group) { group = { label, tasks: [] }; groups.push(group); }
+    const at = entry.taskCompletedAt ?? entry.updatedAt, date = new Date(at);
+    const day = date.setHours(0, 0, 0, 0);
+    let group = days.get(day);
+    if (!group) {
+      group = { label: localDateLabel(at, now, language), tasks: [] };
+      days.set(day, group); groups.push(group);
+    }
     group.tasks.push(entry);
   }
   return groups;

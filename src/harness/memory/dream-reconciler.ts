@@ -1,4 +1,5 @@
-import { countTextTokens } from "../usage/token-estimator";
+import { countPromptTokensAsync, countTextTokensAsync } from "../usage/token-estimator";
+import { parseModelJson } from "../../core/model-json";
 import { lexicalTokens, normalizeMatchText } from "./search-index-core";
 import { memoryLifecycle, type MemoryActivityState } from "./memory-relevance";
 import { memoryAssociationGraph } from "./memory-association";
@@ -23,7 +24,7 @@ export interface DreamReconcilerDeps {
   readonly state: Pick<DreamStateStore, "read" | "update" | "invalidate">;
   readonly inbox: Pick<DreamExperienceInboxStore, "read" | "commitCorrections">;
   readonly llm: () => DreamLlmPort | null;
-  readonly request: (llm: DreamLlmPort, input: Parameters<DreamLlmPort["call"]>[0]) => Promise<string>;
+  readonly request: (llm: DreamLlmPort, input: Parameters<DreamLlmPort["call"]>[0], promptTokens: number) => Promise<string>;
   readonly runId: string;
   readonly now: () => number;
   readonly signal: AbortSignal;
@@ -67,6 +68,7 @@ export class DreamReconciler {
     const work: Work[] = [];
     const quoteById = new Map<string, MemoryOriginalQuote>();
     for (const record of current) {
+      this.deps.signal.throwIfAborted();
       const key = correctionCheckKey("original", record, record.source);
       if (correctionCheckComplete(checks.get(key))) continue;
       // An undo bars this same evidence, even after association metadata advances revision.
@@ -86,6 +88,7 @@ export class DreamReconciler {
     };
     try {
       for (const entry of entries) {
+        this.deps.signal.throwIfAborted();
         this.diagnostic = { ...this.diagnostic, checkedExperiences: this.diagnostic.checkedExperiences + 1 };
         const result = await quotes.experience(entry);
         if (!result.quote) { this.reason(result.reason); experienceStates.push({ fingerprint: entry.fingerprint, candidates: [], completed: !memoryQuoteRetryable(result.reason), reason: result.reason }); continue; }
@@ -94,9 +97,14 @@ export class DreamReconciler {
         let candidates: readonly { id: string; revision: number }[];
         let selection: Pick<DreamCorrectionExperience, "catalogCount" | "sentIds" | "prefilterReason"> = previous ?? {};
         if (previous && !previous.reason) candidates = previous.candidates;
-        else {
+        else if (!current.length) {
+          // The verified experience still goes through reconciliation and
+          // remains available for profile evaluation. There is nothing to select.
+          candidates = [];
+          selection = { catalogCount: 0, sentIds: [] };
+        } else {
           const emptyPrompt = JSON.stringify({ source: quote.source, userQuote: quote.text, directory: [] });
-          if (this.tokens(SELECT_RULES, emptyPrompt) + 2_048 > Math.min(this.deps.tokenBudget, provider().inputTokenBudget ?? 128_000)) {
+          if (await this.tokens(SELECT_RULES, emptyPrompt) + 32 + 2_048 > Math.min(this.deps.tokenBudget, provider().inputTokenBudget ?? 128_000)) {
             this.reason("experience_input_budget"); experienceStates.push({ fingerprint: entry.fingerprint, source: quote.source, candidates: [], completed: true, reason: "experience_input_budget" }); continue;
           }
           const graph = memoryAssociationGraph(snapshot.records), terms = new Set(lexicalTokens(quote.text));
@@ -107,13 +115,14 @@ export class DreamReconciler {
             secondaryMatch: secondary.some(fact => fact.parentId === record.id && fact.status === "current"
               && fact.matchTerms.some(term => normalizeMatchText(quote.text).includes(normalizeMatchText(term)))),
             score: lexicalTokens(`${record.title} ${record.content}`).filter(term => terms.has(term)).length, related: [...(graph.get(record.id) ?? [])] })),
-          { tokenBudget: Math.max(0, Math.min(this.deps.tokenBudget, provider().inputTokenBudget ?? 128_000) - countTextTokens(SELECT_RULES + quote.text) - 2_048),
+          { signal: this.deps.signal,
+            tokenBudget: Math.max(0, Math.min(this.deps.tokenBudget, provider().inputTokenBudget ?? 128_000) - await countTextTokensAsync(SELECT_RULES + quote.text, this.deps.signal) - 2_048),
             renderEntry: item => ({ ...item, activity: undefined, score: undefined, secondaryMatch: undefined }) });
-          if (current.length && !catalog.entries.length) {
+          if (!catalog.entries.length) {
             this.reason("catalog_input_budget"); experienceStates.push({ fingerprint: entry.fingerprint, source: quote.source, candidates: [], completed: true, reason: "catalog_input_budget" }); continue;
           }
-          const raw = current.length ? await this.call(provider(), "select", SELECT_RULES, JSON.stringify({ source: quote.source, userQuote: quote.text, directory: JSON.parse(catalog.text) as unknown }), 2_048) : "[]";
-          const ids: unknown = JSON.parse(raw);
+          const raw = await this.call(provider(), "select", SELECT_RULES, JSON.stringify({ source: quote.source, userQuote: quote.text, directory: JSON.parse(catalog.text) as unknown }), 2_048);
+          const ids = parseModelJson(raw);
           if (!Array.isArray(ids) || ids.some(id => typeof id !== "string" || !catalog.entries.some(e => e.id === id)) || new Set(ids).size !== ids.length) throw new Error("correction_selection_invalid");
           candidates = (ids as string[]).map(id => ({ id, revision: current.find(record => record.id === id)!.revision }));
           selection = { catalogCount: catalog.originalCount, sentIds: catalog.entries.map(entry => entry.id), prefilterReason: catalog.reason };
@@ -146,17 +155,23 @@ export class DreamReconciler {
       for (let offset = 0; offset < selected.length;) {
         const first = selected[offset];
         const batch: Work[] = [];
+        let batchPrompt = "";
+        let batchTokens = 0;
         // Pack complete bodies sharing one user quote. Never truncate the quote or Memory.
         while (offset < selected.length && selected[offset].quote.source === first.quote.source && selected[offset].check.phase === first.check.phase) {
           const trial = [...batch, selected[offset]];
-          if (this.tokens(JUDGE_RULES, this.judgeInput(trial)) + 4_096 > Math.min(this.deps.tokenBudget, provider().inputTokenBudget ?? 128_000)) {
+          const prompt = this.judgeInput(trial);
+          const tokens = await this.tokens(JUDGE_RULES, prompt);
+          if (tokens + 32 + 4_096 > Math.min(this.deps.tokenBudget, provider().inputTokenBudget ?? 128_000)) {
             if (!batch.length) { this.skip(selected[offset++].check, "judgment_input_budget"); }
             break;
           }
+          batchPrompt = prompt;
+          batchTokens = tokens;
           batch.push(selected[offset++]);
         }
         if (!batch.length) continue;
-        const output = parseCorrectionJudgments(await this.call(provider(), first.check.phase, JUDGE_RULES, this.judgeInput(batch), 4_096), batch.map(item => item.record.id), first.quote.source);
+        const output = parseCorrectionJudgments(await this.call(provider(), first.check.phase, JUDGE_RULES, batchPrompt, 4_096, batchTokens), batch.map(item => item.record.id), first.quote.source);
         for (const item of batch) {
           const result = output.find(value => value.id === item.record.id)!;
           this.checkedMemoryIds.add(item.record.id);
@@ -187,6 +202,7 @@ export class DreamReconciler {
         }
       }
       this.patch.experiences = experienceStates;
+      this.deps.signal.throwIfAborted();
       // Persist paid judgments as pending before attempting the atomic publication.
       await this.persist();
       const fresh = await repository.inspect();
@@ -216,13 +232,14 @@ export class DreamReconciler {
       }
       const finalChecks = (this.patch.checks ?? []).map(check => mutations.some(m => m.check.key === check.key) ? { ...check, status: "written" as const } : check);
       const completedChecks = new Map([...ledger.checks, ...finalChecks].map(check => [check.key, check]));
-      const experiences = experienceStates.map(experience => ({ ...experience, completed: experience.completed || experience.candidates.every(candidate => {
+      const experiences = experienceStates.map(experience => ({ ...experience, completed: experience.completed || (!experience.reason && experience.candidates.every(candidate => {
         const record = current.find(r => r.id === candidate.id);
         return !record || correctionCheckComplete(completedChecks.get(correctionCheckKey("change", record, experience.source!, experience.fingerprint)));
-      }) }));
+      })) }));
       const corrected = mutations.filter(m => m.action === "correct").length, obsolete = mutations.length - corrected;
       const patch = { ...this.patch, checks: finalChecks, experiences, diagnostic: { ...this.diagnostic, corrected, obsolete, modelCalls: this.calls } };
       if ((patch.checks?.length ?? 0) || experiences.length) {
+        this.deps.signal.throwIfAborted();
         await inbox.commitCorrections(new Set(experiences.filter(e => e.completed).map(e => e.fingerprint)), this.deps.now(), async next => {
           if (prepared.length && next.entries.some(entry => !initialFingerprints.has(entry.fingerprint)
             && !ledger.experiences.some(e => e.fingerprint === entry.fingerprint && e.completed))) throw new Error("correction_newer_experience_pending");
@@ -241,6 +258,7 @@ export class DreamReconciler {
       // Do not mark any experience complete when publication or Provider work failed.
       this.patch.experiences = experienceStates.map(e => ({ ...e, completed: false }));
       await this.persist();
+      if (this.deps.signal.aborted || (error instanceof Error && error.message === "token_worker_disposed")) throw new Error("dream_cancelled");
       throw new Error(error instanceof Error && /^(?:correction_|dream_|provider_)[a-z_]+$/u.test(error.message) ? error.message : "correction_model_or_response_failed");
     }
   }
@@ -252,13 +270,17 @@ export class DreamReconciler {
   private addCheck(check: DreamCorrectionCheck): void { this.patch.checks = [...(this.patch.checks ?? []), check]; }
   private skip(check: DreamCorrectionCheck, reason: string): void { this.addCheck({ ...check, status: memoryQuoteRetryable(reason) ? "waiting_source" : "skipped", reason }); this.reason(reason); }
   private reason(reason: string): void { this.diagnostic = { ...this.diagnostic, skipped: this.diagnostic.skipped + 1, reasons: { ...this.diagnostic.reasons, [reason]: (this.diagnostic.reasons[reason] ?? 0) + 1 } }; }
-  private tokens(system: string, user: string): number { return countTextTokens(system) + countTextTokens(user) + 32; }
+  private tokens(systemPrompt: string, userPrompt: string): Promise<number> {
+    return countPromptTokensAsync({ systemPrompt, userPrompt }, this.deps.signal);
+  }
   private async persist(): Promise<void> {
     await this.deps.state.update(current => ({ ...current, reconciliation: mergeCorrectionState(current.reconciliation ?? emptyDreamCorrectionState(),
       { ...this.patch, checks: this.patch.checks?.map(check => check.status === "written" ? { ...check, status: "judged" } : check), diagnostic: { ...this.diagnostic, modelCalls: this.calls } }) }));
   }
-  private async call(llm: DreamLlmPort, step: string, systemPrompt: string, userPrompt: string, maxTokens: number): Promise<string> {
-    const inputTokens = this.tokens(systemPrompt, userPrompt);
+  private async call(llm: DreamLlmPort, step: string, systemPrompt: string, userPrompt: string, maxTokens: number, counted?: number): Promise<string> {
+    const promptTokens = counted ?? await this.tokens(systemPrompt, userPrompt);
+    const inputTokens = promptTokens + 32;
+    this.deps.signal.throwIfAborted();
     if (inputTokens + maxTokens > Math.min(this.deps.tokenBudget, llm.inputTokenBudget ?? 128_000)) throw new Error("correction_request_budget");
     const id = `${this.deps.runId}:correction:${this.calls + 1}`;
     let dispatched = false;
@@ -271,8 +293,8 @@ export class DreamReconciler {
           if (attempt > 0) { call = { ...call, status: "failed" }; await save(); }
           this.calls++; call = { ...call, id: `${id}:${attempt}`, status: "started" }; await save();
         },
-        onUsage: usage => { call = { ...call, ...usage }; }, signal: this.deps.signal });
-      call = { ...call, outputTokens: call.tokenSource === "estimated" ? countTextTokens(raw) : call.outputTokens, status: "completed" };
+        onUsage: usage => { call = { ...call, ...usage }; }, signal: this.deps.signal }, promptTokens);
+      call = { ...call, outputTokens: call.tokenSource === "estimated" ? await countTextTokensAsync(raw, this.deps.signal) : call.outputTokens, status: "completed" };
       return raw;
     } catch (error) { call = { ...call, status: "failed" }; throw error; }
     finally { if (dispatched) await save(); }
@@ -280,7 +302,7 @@ export class DreamReconciler {
 }
 
 export function parseCorrectionJudgments(raw: string, ids: readonly string[], source: string): Judgment[] {
-  const value: unknown = JSON.parse(raw);
+  const value = parseModelJson(raw);
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).join() !== "results") throw new Error("correction_response_invalid");
   const results: unknown = (value as { results: unknown }).results;
   if (!Array.isArray(results) || results.length !== ids.length) throw new Error("correction_response_incomplete");

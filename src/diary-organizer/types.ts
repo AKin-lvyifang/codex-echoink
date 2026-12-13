@@ -1,3 +1,5 @@
+import type { DiaryLifeEvidence } from "./life-extraction";
+
 /** The organizer owns no Vault discovery, provider, TodoStore or FinanceService. */
 export type DiaryItemStatus = "pending" | "review" | "written" | "ignored" | "undone";
 export type DiaryFinanceKind = "expense" | "income" | "refund" | "transfer";
@@ -160,6 +162,7 @@ export interface DiaryDocumentState {
   lastAttemptAt?: number;
   lastFailureAt?: number;
   truncated?: boolean;
+  life?: DiaryLifeEvidence;
 }
 export interface DiaryOrganizerState {
   version: 1;

@@ -1,4 +1,4 @@
-import { TFile } from "obsidian";
+import { TFile, TFolder, type TAbstractFile } from "obsidian";
 import { getDecisionClient } from "../membership/decision-client";
 import type CodexForObsidianPlugin from "../main";
 import { DiaryOrganizerEngine } from "../diary-organizer/engine";
@@ -8,11 +8,11 @@ import type { DiaryCandidate, DiaryFinanceCandidate, DiaryOrganizerOptions, Diar
 import type { FinanceRecordSnapshot } from "../lifestyle/finance-operation-types";
 import type { TodoDiaryRecord } from "../home/todo-store";
 import { HomeWorkbenchDataService } from "../home/home-workbench-data";
-import { journalDateFromPath } from "../home/home-workbench-model";
 import { hasProPluginAccess, unavailableCapabilityAccess } from "../membership/access";
 import { atomicWriteJsonFile, readJsonFileIfPresent, serializePiNativeFileWrite } from "../harness/pi-native/file-store-utils";
 import { pluginDataDir } from "./plugin-data-paths";
 import { getDesktopPath } from "../platform/desktop-paths";
+import { subscribeVaultFileChanges } from "../platform/vault-events";
 
 const financeReceipt = (record: FinanceRecordSnapshot): DiaryWrittenRecord => ({
   id: record.entry.id, version: record.version,
@@ -22,13 +22,22 @@ const todoReceipt = ({ record, version }: TodoDiaryRecord): DiaryWrittenRecord =
   id: record.id, version, summary: `${record.done ? "☑" : "☐"} ${record.title}${record.dueDate ? ` · ${record.dueDate}` : ""}`
 });
 
+const HOME_REFRESH_MS = 50;
+const MAX_PENDING_JOURNAL_FILES = 256;
+
 /** Only desktop constructs this adapter. The engine itself stays independent of the host. */
 export class DiaryOrganizerService {
   readonly engine: DiaryOrganizerEngine;
   private scheduler: DiaryOrganizerScheduler | null = null;
   private disposed = false;
-  hasJournals = false;
-  private sourceGenerations = new Map<string, number>();
+  private readonly releaseVaultEvents: () => void;
+  private readonly activeSources = new Map<string, { generation: number; writers: number }>();
+  private journalAvailability: { scope: string; witness: TFile | null } | null = null;
+  private readonly pendingJournalFiles = new Set<TFile>();
+  private rescanJournalAvailability = false;
+  private availabilityBeforeRefresh: boolean | null = null;
+  private homeRefreshPending = false;
+  private homeRefreshTimer: number | null = null;
   private readonly data: HomeWorkbenchDataService;
   readonly ports: DiaryOrganizerPorts;
 
@@ -41,20 +50,11 @@ export class DiaryOrganizerService {
       const source = app.vault.getAbstractFileByPath(path);
       return source instanceof TFile ? app.vault.read(source) : null;
     };
-    const guard = () => {
-      if (this.disposed || !plugin.settings.diaryOrganizerEnabled) throw new Error("日记自动整理已关闭。");
-    };
+    const guard = () => this.assertEnabled();
     this.ports = {
       loadState: () => readJsonFileIfPresent(file, "日记整理进度"),
       saveState: state => serializePiNativeFileWrite(file, async () => { await atomicWriteJsonFile(file, state, "日记整理进度", value => value); }),
-      listDiaries: async () => {
-        const { settings, records } = await this.data.buildJournalRecords();
-        return records.flatMap(record => {
-          const date = journalDateFromPath(record.path, settings.folder, settings.format, settings.formatHistory);
-          const source = app.vault.getAbstractFileByPath(record.path);
-          return date && source instanceof TFile ? [{ path: record.path, date, mtime: source.stat.mtime }] : [];
-        });
-      },
+      listDiaries: async () => Array.from(this.data.journalFiles(), ({ file, date }) => ({ path: file.path, date, mtime: file.stat.mtime })),
       readDiary,
       isEnabled: () => !this.disposed && plugin.settings.diaryOrganizerEnabled,
       hasFinanceAccess: () => plugin.settings.lifestyle.finance.enabled && hasProPluginAccess(plugin.accountService ?? unavailableCapabilityAccess),
@@ -69,18 +69,18 @@ export class DiaryOrganizerService {
       readTodoSnapshot: async () => (await plugin.getTodoStore().snapshotForDiary()).records.map(record => ({
         id: record.id, text: record.title, completed: record.done, completedAt: record.completedAt
       })),
-      writeFinance: async input => financeReceipt(await finance.writeDiaryRecord(input.extractionId, input.diaryPath, this.financeInput(input), await this.sourceGuard(input))),
-      writeTodo: async input => todoReceipt(await plugin.getTodoStore().addFromDiary(input.extractionId, input.diaryPath,
-        { title: input.candidate.text, dueDate: input.candidate.dueDate ?? undefined, categoryName: input.candidate.category }, await this.sourceGuard(input))),
+      writeFinance: input => this.withSourceGuard(input, async check => financeReceipt(await finance.writeDiaryRecord(input.extractionId, input.diaryPath, this.financeInput(input), check))),
+      writeTodo: input => this.withSourceGuard(input, async check => todoReceipt(await plugin.getTodoStore().addFromDiary(input.extractionId, input.diaryPath,
+        { title: input.candidate.text, dueDate: input.candidate.dueDate ?? undefined, categoryName: input.candidate.category }, check))),
       updateFinance: async (id, version, input) => {
-        const after = await finance.updateDiaryRecord(id, version, {
+        const after = await this.withSourceGuard(input, check => finance.updateDiaryRecord(id, version, {
           kind: input.candidate.kind, amountCents: input.candidate.amountCents, date: input.candidate.date,
           merchant: input.candidate.merchant, category: input.candidate.category, description: input.candidate.description ?? ""
-        }, await this.sourceGuard(input));
+        }, check));
         return financeReceipt(after);
       },
-      updateTodo: async (_id, version, input) => todoReceipt(await plugin.getTodoStore().updateFromDiary(input.extractionId, version,
-        { title: input.candidate.text, dueDate: input.candidate.dueDate ?? undefined, categoryName: input.candidate.category }, await this.sourceGuard(input))),
+      updateTodo: (_id, version, input) => this.withSourceGuard(input, async check => todoReceipt(await plugin.getTodoStore().updateFromDiary(input.extractionId, version,
+        { title: input.candidate.text, dueDate: input.candidate.dueDate ?? undefined, categoryName: input.candidate.category }, check))),
       findFinance: async extractionId => { const record = await finance.findDiaryRecord(extractionId); return record ? financeReceipt(record) : null; },
       findTodo: async extractionId => { const record = await plugin.getTodoStore().getByDiaryEntryId(extractionId); return record ? todoReceipt(record) : null; },
       undoFinance: async (id, version) => {
@@ -102,41 +102,152 @@ export class DiaryOrganizerService {
         const result = await plugin.getTodoStore().undoFromDiary(record.diaryEntryId, version, false, guard);
         return { deleted: result.removed };
       },
-      now, onChange: () => plugin.notifyHomeSurfacesChanged(),
+      now, onChange: () => this.requestHomeRefresh(),
       log: (message, error) => console.warn(`EchoInk journal organizer: ${message}`, error instanceof Error ? error.message : "")
     };
     this.engine = new DiaryOrganizerEngine(this.ports, options);
-    const changed = (path: string) => this.sourceGenerations.set(path, (this.sourceGenerations.get(path) ?? 0) + 1);
-    plugin.registerEvent(app.vault.on("modify", file => changed(file.path)));
-    plugin.registerEvent(app.vault.on("create", () => { void this.refreshJournalAvailability(); }));
-    plugin.registerEvent(app.vault.on("delete", file => changed(file.path)));
-    plugin.registerEvent(app.vault.on("rename", (file, oldPath) => {
-      changed(oldPath); changed(file.path);
-      if (file instanceof TFile) void this.engine.renameDiary(oldPath, file.path).catch(error => console.warn("Journal rename could not be saved", error));
-    }));
+    this.releaseVaultEvents = subscribeVaultFileChanges(app.vault, event => {
+      if (this.disposed) return;
+      const { file, path, kind, isFile } = event;
+      if (kind === "rename") this.invalidateSource(file, event.oldPath);
+      this.invalidateSource(file, path);
+      if (kind !== "modify") this.journalAvailabilityChanged(file, kind === "delete");
+      if (kind !== "rename" || !isFile || (!this.engine.mayHaveHistory && !this.engine.enabled)) return;
+      void this.engine.renameDiary(event.oldPath, path).catch(error => {
+        if (!this.disposed) console.warn("Journal rename could not be saved", error);
+      });
+    });
   }
 
   get running(): boolean { return this.engine.running; }
+
+  get hasJournals(): boolean {
+    if (this.disposed) return false;
+    try {
+      const settings = this.data.getJournalSettings();
+      const scope = JSON.stringify([settings.available, settings.folder, settings.format, settings.formatHistory]);
+      const previous = this.journalAvailability;
+      let witness: TFile | null = null;
+      if (previous?.scope !== scope) {
+        witness = this.data.journalFiles(settings).next().value?.file ?? null;
+      } else if (previous.witness && this.currentJournalFile(previous.witness, settings)) {
+        witness = previous.witness;
+      } else if (previous.witness || this.rescanJournalAvailability) {
+        witness = this.data.journalFiles(settings).next().value?.file ?? null;
+      } else {
+        for (const file of this.pendingJournalFiles) {
+          if (this.currentJournalFile(file, settings)) { witness = file; break; }
+        }
+      }
+      this.journalAvailability = { scope, witness };
+      const available = witness !== null;
+      if (this.availabilityBeforeRefresh !== null && this.availabilityBeforeRefresh !== available) this.homeRefreshPending = true;
+      return available;
+    } catch {
+      // The journal settings surface explains an invalid directory.
+      this.journalAvailability = { scope: "", witness: null };
+      if (this.availabilityBeforeRefresh === true) this.homeRefreshPending = true;
+      return false;
+    } finally {
+      this.pendingJournalFiles.clear();
+      this.rescanJournalAvailability = false;
+    }
+  }
+
   async initialize(): Promise<void> {
     await this.engine.initialize();
+    if (this.disposed || this.scheduler) return;
     if (this.plugin.settings.diaryOrganizerEnabled) await this.engine.enable();
-    await this.refreshJournalAvailability();
+    if (this.disposed || this.scheduler) return;
+    this.requestHomeRefresh();
     this.scheduler = new DiaryOrganizerScheduler(this.engine, { onError: error => console.warn("Journal organizer check failed", error instanceof Error ? error.message : "") });
     this.scheduler.start();
   }
   async setEnabled(enabled: boolean): Promise<void> {
+    if (this.disposed) return;
     const previous = this.plugin.settings.diaryOrganizerEnabled;
     this.plugin.settings.diaryOrganizerEnabled = enabled;
     try { await this.plugin.saveSettings(); }
     catch (error) { this.plugin.settings.diaryOrganizerEnabled = previous; throw error; }
+    if (this.disposed) return;
     if (enabled) await this.engine.enable();
-    this.plugin.notifyHomeSurfacesChanged();
+    this.requestHomeRefresh();
   }
-  dispose(): void { this.disposed = true; this.scheduler?.stop(); this.engine.dispose(); }
+  dispose(): void {
+    this.disposed = true;
+    this.releaseVaultEvents();
+    this.scheduler?.stop();
+    this.engine.dispose();
+    if (this.homeRefreshTimer !== null) window.clearTimeout(this.homeRefreshTimer);
+    this.homeRefreshTimer = null;
+    this.pendingJournalFiles.clear();
+    this.journalAvailability = null;
+    this.activeSources.clear();
+  }
 
-  private async refreshJournalAvailability(): Promise<void> {
-    try { this.hasJournals = (await this.data.buildJournalRecords()).records.length > 0; this.plugin.notifyHomeSurfacesChanged(); }
-    catch { /* The existing journal settings surface explains an invalid directory. */ }
+  private currentJournalFile(file: TFile, settings: ReturnType<HomeWorkbenchDataService["getJournalSettings"]>): boolean {
+    return file.extension === "md" && this.plugin.app.vault.getAbstractFileByPath(file.path) === file
+      && Boolean(this.data.journalDateForFile(file, settings));
+  }
+
+  private journalAvailabilityChanged(file: TAbstractFile, removed = false): void {
+    const { diaryOrganizerEnabled, diaryOrganizerPromptDismissed } = this.plugin.settings;
+    if (this.disposed || !this.journalAvailability) return;
+    if (diaryOrganizerEnabled || diaryOrganizerPromptDismissed) {
+      this.journalAvailability = null;
+      this.pendingJournalFiles.clear();
+      return;
+    }
+    if (file instanceof TFolder) this.rescanJournalAvailability = true;
+    else if (!removed && file instanceof TFile && file.extension === "md") {
+      if (this.pendingJournalFiles.size >= MAX_PENDING_JOURNAL_FILES) this.rescanJournalAvailability = true;
+      if (!this.rescanJournalAvailability) this.pendingJournalFiles.add(file);
+    } else if (file !== this.journalAvailability.witness) return;
+    this.availabilityBeforeRefresh ??= this.journalAvailability.witness !== null;
+    this.scheduleHomeRefresh();
+  }
+
+  private requestHomeRefresh(): void {
+    if (this.disposed) return;
+    this.homeRefreshPending = true;
+    this.scheduleHomeRefresh();
+  }
+
+  private scheduleHomeRefresh(): void {
+    if (this.homeRefreshTimer !== null) return;
+    this.homeRefreshTimer = window.setTimeout(() => {
+      this.homeRefreshTimer = null;
+      const before = this.availabilityBeforeRefresh;
+      const notify = this.homeRefreshPending;
+      this.availabilityBeforeRefresh = null;
+      this.homeRefreshPending = false;
+      if (this.disposed) return;
+      const { diaryOrganizerEnabled, diaryOrganizerPromptDismissed } = this.plugin.settings;
+      let availabilityChanged = false;
+      if (before !== null) {
+        if (diaryOrganizerEnabled || diaryOrganizerPromptDismissed) {
+          this.journalAvailability = null;
+          this.pendingJournalFiles.clear();
+          this.rescanJournalAvailability = false;
+        } else availabilityChanged = this.hasJournals !== before;
+      }
+      if (notify || availabilityChanged) this.plugin.notifyHomeSurfacesChanged();
+    }, HOME_REFRESH_MS);
+  }
+
+  private assertEnabled(): void {
+    if (this.disposed || !this.plugin.settings.diaryOrganizerEnabled) throw new Error("日记自动整理已关闭。");
+  }
+
+  private invalidateSource(file: TAbstractFile, path: string): void {
+    if (!this.activeSources.size) return;
+    const exact = this.activeSources.get(path);
+    if (exact) exact.generation++;
+    if (file instanceof TFolder) {
+      for (const [sourcePath, source] of this.activeSources) {
+        if (sourcePath.startsWith(`${path}/`)) source.generation++;
+      }
+    }
   }
 
   private financeInput(input: DiaryWriteInput<DiaryFinanceCandidate>) {
@@ -145,13 +256,29 @@ export class DiaryOrganizerService {
       merchant: item.merchant, category: item.category, description: item.description ?? "", note: item.quote,
       account: "", status: "completed" as const, reviewedDistinct: input.reviewedDistinct };
   }
-  private async sourceGuard(input: DiaryWriteInput<DiaryCandidate>): Promise<() => void> {
-    const generation = this.sourceGenerations.get(input.diaryPath) ?? 0;
-    const source = await this.ports.readDiary(input.diaryPath);
-    if (source === null || diaryFingerprint(source) !== input.sourceFingerprint) throw new Error("日记已改变，等待重新整理。");
-    return () => {
-      if (this.disposed || !this.plugin.settings.diaryOrganizerEnabled) throw new Error("日记自动整理已关闭。");
-      if ((this.sourceGenerations.get(input.diaryPath) ?? 0) !== generation) throw new Error("日记已改变，等待重新整理。");
+  private async withSourceGuard<T>(input: DiaryWriteInput<DiaryCandidate>, write: (check: () => void) => Promise<T>): Promise<T> {
+    this.assertEnabled();
+    const path = input.diaryPath;
+    const vault = this.plugin.app.vault;
+    const file = vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) throw new Error("日记已改变，等待重新整理。");
+    // Keep mutation versions only from the source read through the target write.
+    const active = this.activeSources.get(path) ?? { generation: 0, writers: 0 };
+    const generation = active.generation;
+    active.writers++;
+    this.activeSources.set(path, active);
+    const check = () => {
+      this.assertEnabled();
+      if (active.generation !== generation || vault.getAbstractFileByPath(path) !== file) throw new Error("日记已改变，等待重新整理。");
     };
+    try {
+      const source = await this.ports.readDiary(path);
+      if (source === null || diaryFingerprint(source) !== input.sourceFingerprint) throw new Error("日记已改变，等待重新整理。");
+      check();
+      return await write(check);
+    } finally {
+      active.writers--;
+      if (active.writers === 0) this.activeSources.delete(path);
+    }
   }
 }

@@ -25,7 +25,7 @@ import { freezePdfTaskRequest } from "../pdf-reading/task-context";
 import type { WorkbenchSignal } from "../home/workbench-types";
 import { WorkbenchSetupRequired } from "../home/workbench-action-feedback";
 import { GENERAL_ASSISTANT_ID, type AgentDefinition } from "../agents/types";
-import { isUserTask, maintenanceActivityForTask, taskEntryWithMaintenance, taskState, taskSummary, type TaskEntry } from "../agents/task-presentation";
+import { isUserTask, maintenanceActivityForTask, taskEntryWithMaintenance, taskState, taskSummary, taskSummaryNeedsProjection, type TaskEntry } from "../agents/task-presentation";
 import { maintenanceActivityText, maintenanceTaskTitle, type MaintenanceActivity } from "../knowledge-base/maintenance-activity";
 import type { MaintenanceUpgradeSurface } from "../knowledge-base/maintenance-upgrade-contract";
 import { maintenanceFailureText } from "../knowledge-base/maintenance-user-copy";
@@ -33,7 +33,8 @@ import { type TaskDraft, type TaskPage } from "../agents/task-workspace";
 import { applyConversationTaskMetadata } from "../agents/task-metadata";
 import { consumeAcceptedTaskDraft, TaskNavigationState } from "./codex-view/task-navigation-state";
 import { renderAgentRoster } from "./codex-view/agent-roster";
-import { renderAgentTaskList } from "./codex-view/task-list";
+import { disposeAgentTaskListWindow, renderAgentTaskList, restoreAgentTaskListPosition } from "./codex-view/task-list";
+import { TaskPreviews, type TaskPreviewRequest } from "./codex-view/task-previews";
 import { animateTaskDetailEntry, renderTaskDetailHeader } from "./codex-view/task-detail";
 import { AgentEditorController } from "./codex-view/agent-editor";
 import { renderTaskInterruption } from "./codex-view/task-interruption";
@@ -42,7 +43,7 @@ import type { InlineRequest } from "../inline-agent/types";
 import type { TaskInterruptionInfo } from "../agents/task-resume";
 import { createOriginButton, disposeOriginControls } from "../settings/origin-controls";
 
-import { copyPiImageAttachmentsForProjection, piComposerImageAttachmentsForEntry, rememberPiConversationProjection } from "./codex-view/pi-conversation-support";
+import { copyPiImageAttachmentsForProjection, piComposerImageAttachmentsForEntry } from "./codex-view/pi-conversation-support";
 import { validateTaskTurnBeforeCreation } from "./codex-view/turn-runner";
 import type { ConversationRunState } from "../plugin/conversation-run-service";
 export type { ConversationRunState } from "../plugin/conversation-run-service";
@@ -191,6 +192,7 @@ import {
   ensureSession as ensureSessionAction,
   derivePiConversationFromMessage as derivePiConversationFromMessageAction,
   refreshPiConversationShells as refreshPiConversationShellsAction,
+  releaseInactiveConversationBodies,
   renderTabsView,
   renameSession as renameSessionAction,
   sessionById as sessionByIdAction,
@@ -270,7 +272,8 @@ export class CodexView extends ItemView {
   private taskInterruptionEl?: HTMLElement;
   private smartJudgmentNotice?: SmartJudgmentNotice;
   private smartJudgmentUnsubscribe?: () => void;
-  private readonly taskInterruptions = new Map<string, { key: string; info?: TaskInterruptionInfo | null; error?: string }>();
+  private taskInterruption?: { id: string; key: string; token: number; info?: TaskInterruptionInfo | null; error?: string };
+  private taskInterruptionPresentation?: { element: HTMLElement; key: string };
   private readonly taskResumeErrors = new Map<string, string>();
   private taskEditor?: AgentEditorController;
   private taskEditorOnboarding = false;
@@ -286,7 +289,8 @@ export class CodexView extends ItemView {
   private taskMidnightTimer: number | null = null;
   private readonly taskDraftOrigins = new Map<string, string>();
   private readonly taskSubmitting = new Set<string>();
-  private readonly taskPreviews = new Map<string, { at: number; text: string }>();
+  private taskPreviewController?: TaskPreviews;
+  private get taskPreviews(): TaskPreviews { return this.taskPreviewController ??= new TaskPreviews(); }
 
   private currentTaskEntry(): TaskEntry | undefined {
     const page = this.taskNavigation.page;
@@ -305,7 +309,8 @@ export class CodexView extends ItemView {
       this.inlineTaskDispose?.(); this.inlineTaskObservedHost = host;
       this.inlineTaskDispose = host?.subscribe(() => this.refreshInlineTasks());
     }
-    this.renderTaskPages(); this.renderToolbar();
+    this.renderTaskPages();
+    if (this.taskNav?.page.kind !== "detail" || this.taskDetailLoaded) this.renderToolbar();
   }
   private observeTaskMaintenance(): void {
     this.taskMaintenanceDispose?.(); this.taskMaintenanceDispose = undefined;
@@ -352,7 +357,7 @@ export class CodexView extends ItemView {
     this.smartJudgmentUnsubscribe = this.plugin.decisionClient?.subscribe(() => this.renderSmartJudgmentNotice());
     this.inputEl.addEventListener("compositionstart", () => { this.inlineComposerComposing = true; });
     this.inputEl.addEventListener("compositionend", () => { this.inlineComposerComposing = false; });
-    this.restoreTaskComposerDraft();
+    this.restoreTaskComposerDraft(this.taskNavigation.page.kind === "list");
     this.renderTaskPages();
   }
   private saveTaskComposerDraft(): void {
@@ -374,7 +379,7 @@ export class CodexView extends ItemView {
       noteMentions: draft.noteMentions ?? [], drawingRequested: this.drawingRequested, selectedSkill: this.selectedSkill });
     this.plugin.getConversationRunService().scheduleSave();
   }
-  private restoreTaskComposerDraft(): void {
+  private restoreTaskComposerDraft(renderToolbar = true): void {
     const draft = this.taskNavigation.draft();
     this.composerDraftOwner = this.taskNavigation.draftKey;
     this.inputEl.value = draft.text;
@@ -383,7 +388,7 @@ export class CodexView extends ItemView {
     clearComposerNoteMentions(this.inputEl);
     for (const mention of draft.noteMentions ?? []) addComposerNoteMentionSelection(this.inputEl, mention);
     const page = this.taskNavigation.page;
-    const recovery = page.kind === "detail" ? this.plugin.taskToolCallRecovery?.(page.taskId, this.taskInterruptions.get(page.taskId)?.info) : undefined;
+    const recovery = page.kind === "detail" ? this.plugin.taskToolCallRecovery?.(page.taskId, this.taskInterruption?.id === page.taskId ? this.taskInterruption.info : undefined) : undefined;
     // A page without its own choice starts on its Agent's model; switching models later stays with this page.
     const agentModel = !draft.selectedModelExplicit && !recovery?.target && this.plugin.settings.agentRegistry?.agents.some(agent => agent.model) ? resolveAgentModelSelection(this.plugin.settings, page.kind === "list" ? page.agentId : this.sessionById(page.taskId)?.agentId) : null;
     this.selectedModelExplicit = draft.selectedModelExplicit === true;
@@ -393,7 +398,9 @@ export class CodexView extends ItemView {
     this.selectedPermission = draft.selectedPermission ?? this.plugin.settings.defaultPermission;
     this.selectedMode = draft.selectedMode ?? "agent";
     this.repairXiaoechoComposerSelection();
-    this.renderAttachments(); this.renderToolbar(); this.updateInputPlaceholder();
+    this.renderAttachments();
+    if (renderToolbar) this.renderToolbar();
+    this.updateInputPlaceholder();
   }
   private rememberTaskListPosition(taskId?: string): void {
     const page = this.taskNavigation.page;
@@ -406,21 +413,40 @@ export class CodexView extends ItemView {
     if (!this.plugin.settings.agentRegistry.agents.some(agent => agent.id === agentId)) { this.showTaskError(this.taskText("该 Agent 已删除。", "This Agent no longer exists.")); return false; }
     this.saveTaskComposerDraft(); this.rememberTaskListPosition();
     this.taskEditor?.dispose(); this.taskEditor = undefined;
+    if (this.taskNavigation.page.kind === "detail") {
+      this.resetVirtualWindow();
+      this.virtualListEl?.empty();
+      this.turnNavigator?.dispose();
+      this.turnNavigator = null;
+    }
     this.taskNavigation.navigate({ kind: "list", agentId }); this.taskDetailLoaded = false; this.taskLoadError = "";
+    this.resetTaskInterruption();
     const accepted = prefill === undefined || this.taskNavigation.prefill(agentId, prefill, prefillSource, englishDiarySourcePath);
     this.restoreTaskComposerDraft(); this.renderTaskPages();
     if (accepted && prefill !== undefined) {
       this.inputEl.focus(); this.inputEl.setSelectionRange(this.inputEl.value.length, this.inputEl.value.length); this.onInputChanged();
     }
-    const position = this.taskNavigation.listPositions.get(agentId);
-    const list = this.taskListEl?.querySelector<HTMLElement>(".echoink-task-list-items");
-    if (list && position) {
-      list.scrollTop = position.scrollTop;
-      if (position.taskId) Array.from(list.querySelectorAll<HTMLButtonElement>("[data-task-id]")).find(button => button.dataset.taskId === position.taskId)?.focus({ preventScroll: true });
-    }
+    this.restoreTaskListPosition(agentId);
     if (!accepted) new Notice(this.taskText("已保留未发送内容，处理后可再交给它。", "Your unsent draft was kept. Finish it before adding another task."));
     this.plugin.getConversationRunService().scheduleSave();
     return accepted;
+  }
+  private restoreTaskListPosition(agentId: string): void {
+    const position = this.taskNavigation.listPositions.get(agentId);
+    if (this.taskListEl && position) restoreAgentTaskListPosition(this.taskListEl, position.scrollTop, position.taskId);
+  }
+  private selectTaskBody(taskId: string): void {
+    this.plugin.settings.activeSessionId = taskId;
+    const service = this.plugin.getConversationRunService();
+    const displayed = new Set<string>();
+    for (const leaf of this.plugin.app.workspace?.getLeavesOfType?.(VIEW_TYPE_CODEX) ?? []) {
+      const view = leaf.view;
+      if (view instanceof CodexView && view !== this && view.taskNavigation?.page.kind === "detail") {
+        displayed.add(view.taskNavigation.page.taskId);
+      }
+    }
+    releaseInactiveConversationBodies(this.sessionHost(), session => session.bodyAuthority !== "pi_session_only"
+      || displayed.has(session.id) || this.taskSubmitting.has(session.id) || service.usesConversationBody(session.id));
   }
   async openTaskDetail(taskId: string, fromAcceptedSubmission = false): Promise<void> {
     if (!this.taskUiMounted || this.viewLifecycleAbortController.signal.aborted) return;
@@ -434,15 +460,17 @@ export class CodexView extends ItemView {
     this.saveTaskComposerDraft(); this.rememberTaskListPosition(taskId);
     this.taskEditor?.dispose(); this.taskEditor = undefined;
     const token = this.taskNavigation.navigate({ kind: "detail", taskId });
+    this.resetTaskInterruption();
     this.taskDetailLoaded = false; this.taskLoadError = "";
-    this.restoreTaskComposerDraft(); if (!preparedProjection) this.renderTaskPages();
+    this.taskPreviewController?.pause();
+    this.restoreTaskComposerDraft(false); if (!preparedProjection) this.renderTaskPages();
     const inline = inlineTaskHost(this.plugin)?.service.latestForTask(taskId);
     try {
       if (inline) {
         const { catalog } = await this.plugin.readPiConversationSupportState(taskId);
         if (token !== this.taskNavigation.token || this.viewLifecycleAbortController.signal.aborted) return;
         if (catalog.status !== "active") { await this.leaveUnavailableTask(taskId, catalog.agentId); return; }
-        this.plugin.settings.activeSessionId = taskId; this.taskDetailLoaded = true;
+        this.selectTaskBody(taskId); this.taskDetailLoaded = true;
         this.renderTaskPages(); this.renderToolbar(); animateTaskDetailEntry(this.taskDetailEl!, token);
         this.plugin.getConversationRunService().scheduleSave(); return;
       }
@@ -451,22 +479,9 @@ export class CodexView extends ItemView {
       if (projection.catalog.status !== "active" || !isUserTask(projection.catalog)) { await this.leaveUnavailableTask(taskId, projection.catalog.agentId); return; }
       let session = this.sessionById(taskId);
       if (!session) { session = createPiConversationShell(this.sessionHost(), projection.catalog); this.plugin.settings.sessions.push(session); }
-      rememberPiConversationProjection(this.plugin, projection);
       applyPiConversationProjectionToShell(this.sessionHost(), session, projection);
       this.taskEntries = [...this.taskEntries.filter(entry => entry.conversationId !== taskId), projection.catalog];
-      if (projection.catalog.taskStatus === "interrupted") {
-        const key = `${projection.catalog.taskInterruptedAt ?? 0}:${projection.catalog.taskStage ?? ""}`;
-        try {
-          const info = await this.plugin.readTaskInterruption(taskId);
-          if (token !== this.taskNavigation.token || this.viewLifecycleAbortController.signal.aborted) return;
-          this.taskInterruptions.set(taskId, { key, info });
-          this.restoreTaskComposerDraft();
-        } catch (error) {
-          if (token !== this.taskNavigation.token || this.viewLifecycleAbortController.signal.aborted) return;
-          this.taskInterruptions.set(taskId, { key, error: failureText(error, ["未能读取中断记录。", "The interruption details could not be read."], NEXT.continueTask, this.failureLanguage()) });
-        }
-      }
-      this.plugin.settings.activeSessionId = taskId;
+      this.selectTaskBody(taskId);
       this.resetVirtualWindow(); this.virtualListEl.empty();
       this.renderTaskPlanDock(session); this.renderInteractionDock(session);
       this.taskDetailLoaded = true;
@@ -474,8 +489,12 @@ export class CodexView extends ItemView {
       this.renderMessages({ forceBottom: true }); this.renderToolbar();
       animateTaskDetailEntry(this.taskDetailEl!, token);
       const unread = projection.catalog.unreadAnswerAt;
-      if (unread !== undefined) await this.plugin.setPiConversationTaskMetadata(taskId, { unreadAnswerAt: undefined, lastReadAt: Date.now() }, { markReadThrough: unread });
-      await this.reloadTaskCatalog();
+      if (unread !== undefined) {
+        const entry = await this.plugin.setPiConversationTaskMetadata(taskId, { unreadAnswerAt: undefined, lastReadAt: Date.now() }, { markReadThrough: unread });
+        if (token !== this.taskNavigation.token || this.viewLifecycleAbortController.signal.aborted) return;
+        this.taskEntries = this.taskEntries.map(previous => previous.conversationId === taskId ? entry : previous);
+        applyConversationTaskMetadata(session, entry);
+      }
       this.plugin.getConversationRunService().scheduleSave();
     } catch (error) {
       if (token !== this.taskNavigation.token || this.viewLifecycleAbortController.signal.aborted) return;
@@ -508,14 +527,17 @@ export class CodexView extends ItemView {
     this.renderToolbar();
   }
   async refreshAgentTasksAfterMutation(): Promise<void> { if (this.taskUiMounted) await this.reloadTaskCatalog(); }
-  private async reloadTaskCatalog(): Promise<void> {
+  private async reloadTaskCatalog(source?: Promise<readonly TaskEntry[]>): Promise<void> {
     if (this.taskCatalogFlight) { this.taskRefreshAgain = true; return await this.taskCatalogFlight; }
-    this.taskCatalogFlight = (async () => {
+    const signal = this.viewLifecycleAbortController.signal;
+    const flight = (async () => {
       do {
         this.taskRefreshAgain = false;
         try {
-          const entries = await this.plugin.listAgentTaskEntries(true);
-          if (this.viewLifecycleAbortController.signal.aborted) return;
+          const initial = source;
+          source = undefined;
+          const entries = await this.plugin.listAgentTaskEntries(true, initial);
+          if (signal.aborted) return;
           this.taskEntries = entries;
           const page = this.taskNavigation.page;
           if (page.kind === "detail") {
@@ -524,24 +546,18 @@ export class CodexView extends ItemView {
             // Only a catalog tombstone is proof that the currently open task expired.
             if (current && current.status !== "active") await this.leaveUnavailableTask(page.taskId, current.agentId);
           }
+          const resident = new Map(this.plugin.settings.sessions.map(session => [session.id, session]));
           for (const entry of entries) {
             if (entry.status !== "active") continue;
-            if (inlineTaskHost(this.plugin)?.service.latestForTask(entry.conversationId)) continue;
-            const at = Math.max(entry.updatedAt, entry.taskCompletedAt ?? 0, entry.taskStartedAt ?? 0, entry.taskInterruptedAt ?? 0);
-            const resident = this.sessionById(entry.conversationId);
-            if (resident) applyConversationTaskMetadata(resident, entry);
-            if (!resident?.messages.length && this.taskPreviews.get(entry.conversationId)?.at !== at && entry.taskStatus !== "running") {
-              try {
-                const projection = await this.plugin.readPiConversationProjection(entry.conversationId);
-                this.taskPreviews.set(entry.conversationId, { at, text: taskSummary(entry, projection, this.plugin.settings.settingsLanguage) });
-              } catch { /* A broken body cannot hide the remaining Catalog tasks. */ }
-            }
+            const session = resident.get(entry.conversationId);
+            if (session && !inlineTaskHost(this.plugin)?.service.latestForTask(entry.conversationId)) applyConversationTaskMetadata(session, entry);
           }
           this.renderTaskPages();
-        } catch (error) { this.showTaskError(failureText(error, ["未能读取任务列表。", "The task list could not be loaded."], NEXT.retryOrReload, this.failureLanguage())); }
-      } while (this.taskRefreshAgain && !this.viewLifecycleAbortController.signal.aborted);
-    })().finally(() => { this.taskCatalogFlight = undefined; });
-    await this.taskCatalogFlight;
+        } catch (error) { if (!signal.aborted) this.showTaskError(failureText(error, ["未能读取任务列表。", "The task list could not be loaded."], NEXT.retryOrReload, this.failureLanguage())); }
+      } while (this.taskRefreshAgain && !signal.aborted);
+    })().finally(() => { if (this.taskCatalogFlight === flight) this.taskCatalogFlight = undefined; });
+    this.taskCatalogFlight = flight;
+    await flight;
   }
   private scheduleTaskCatalogRefresh(): void {
     if (this.taskRefreshTimer !== null) return;
@@ -565,6 +581,23 @@ export class CodexView extends ItemView {
     this.smartJudgmentNotice?.render(!!entry && !!this.taskDetailLoaded && !this.taskEditor && !this.taskDerivationInProgress && !this.currentInlineTask()
       && !this.isDispatchedTask(entry.conversationId), entry?.conversationId ?? "");
   }
+  private resetTaskInterruption(): void {
+    this.taskInterruption = undefined;
+    const previous = this.taskInterruptionPresentation;
+    if (!previous) return;
+    this.taskInterruptionPresentation = undefined;
+    disposeOriginControls(previous.element);
+    previous.element.replaceChildren();
+  }
+  private renderTaskInterruptionContent(element: HTMLElement, id: string, input: Parameters<typeof renderTaskInterruption>[1]): void {
+    const key = JSON.stringify([id, input]);
+    if (this.taskInterruptionPresentation?.element === element && this.taskInterruptionPresentation.key === key) return;
+    this.taskInterruptionPresentation = { element, key };
+    const focused = element.ownerDocument.activeElement as HTMLElement | null;
+    const action = focused && element.contains(focused) ? focused.dataset.action : undefined;
+    renderTaskInterruption(element, input);
+    if (action) Array.from(element.querySelectorAll<HTMLButtonElement>("[data-action]")).find(button => button.dataset.action === action)?.focus({ preventScroll: true });
+  }
   private renderTaskInterruptionCard(): void {
     this.renderSmartJudgmentNotice();
     const element = this.taskInterruptionEl, entry = this.currentTaskEntry();
@@ -573,39 +606,54 @@ export class CodexView extends ItemView {
     const activities = this.taskMaintenanceActivities ?? [], activity = entry ? maintenanceActivityForTask(entry, activities) : undefined;
     const interrupted = !!entry && taskState(taskEntryWithMaintenance(entry, activities)) === "interrupted";
     element.hidden = !interrupted || !this.taskDetailLoaded || !!this.taskEditor || this.taskDerivationInProgress;
-    if (entry && !interrupted) { this.taskResumeErrors.delete(entry.conversationId); this.taskInterruptions.delete(entry.conversationId); }
+    if (entry && !interrupted) { this.taskResumeErrors.delete(entry.conversationId); this.taskInterruption = undefined; }
     if (element.hidden || !entry) return;
     const id = entry.conversationId;
     if (activity) {
       const pending = this.taskSubmitting.has(`resume:${id}`) || this.plugin.isTaskResuming(id);
       const reason = this.taskResumeErrors.get(id) ?? this.plugin.getTaskResumeError(id) ?? activity.failures[0]?.message ?? "停止";
-      renderTaskInterruption(element, { pending, language: this.plugin.settings.settingsLanguage,
+      this.renderTaskInterruptionContent(element, id, { pending, language: this.plugin.settings.settingsLanguage,
         userCopy: activity.taskKind === "upgrade" ? reason : maintenanceFailureText(reason, activity.currentPath, this.plugin.settings.settingsLanguage === "en"),
         buttonLabel: this.taskText("继续", "Continue"), onReport: () => this.openTaskRunReport(id), onResume: () => { void this.resumeInterruptedTask(id, false); } });
       return;
     }
-    const policy = JSON.stringify([this.currentTaskAgent(), this.plugin.settings.knowledgeBase.folderBindings,
-      this.plugin.settings.defaultPermission, this.plugin.settings.settingsLanguage, this.plugin.settings.resources.catalog.map(resource => [resource.id, resource.enabled])]);
-    const key = `${entry.taskInterruptedAt ?? 0}:${entry.taskStage ?? ""}:${policy}`;
-    let record = this.taskInterruptions.get(id);
-    if (!record || record.key !== key) {
-      record = { key }; this.taskInterruptions.set(id, record);
+    const settings = this.plugin.settings, reply = settings.taskWorkspace?.replyDrafts[id];
+    const key = JSON.stringify([entry.piSessionId, entry.taskInterruptedAt, entry.taskStage, this.currentTaskAgent(), settings.knowledgeBase.folderBindings,
+      reply?.selectedPermission ?? settings.defaultPermission, reply?.selectedMode, settings.memory?.useLongTermMemory,
+      settings.settingsLanguage, settings.resources.catalog.map(resource => [resource.id, resource.enabled])]);
+    const token = this.taskNavigation.token;
+    let record = this.taskInterruption;
+    // Keep success and failure alike for this visit. Files and tool state
+    // can change while away, and earlier requests cannot own the next visit.
+    if (!record || record.id !== id || record.key !== key || record.token !== token) {
+      this.taskInterruption = record = { id, key, token };
       const current = record;
+      const signal = this.viewLifecycleAbortController.signal;
+      const stillCurrent = () => !signal.aborted && this.taskNavigation.token === token && !this.taskEditor && this.taskDetailLoaded
+        && this.currentTaskEntry()?.conversationId === id && this.taskInterruption === current;
+      const provider = this.selectedProviderSettingsId, model = this.selectedModel;
       // Opening a task only reads local records. It never starts recovery or a model.
       void this.plugin.readTaskInterruption(id).then(info => {
+        if (!stillCurrent()) return;
         current.info = info;
         const draft = this.plugin.settings.taskWorkspace?.replyDrafts[id];
-        // Loading an old task must not turn the current global default into an explicit choice.
-        if (!this.viewLifecycleAbortController.signal.aborted && this.currentTaskEntry()?.conversationId === id
-          && !draft?.selectedProviderSettingsId && !draft?.selectedModel
-          && this.selectedProviderSettingsId === this.plugin.settings.activeApiProviderId && this.selectedModel === this.plugin.settings.defaultModel) {
+        if (!draft?.selectedProviderSettingsId && !draft?.selectedModel && !this.selectedModelExplicit
+          && this.selectedProviderSettingsId === provider && this.selectedModel === model) {
           const target = this.plugin.taskToolCallRecovery?.(id, info)?.target;
-          if (target) { this.selectedProviderSettingsId = target.providerSettingsId; this.selectedModel = target.modelId; this.repairXiaoechoComposerSelection(); this.renderToolbar(); }
+          if (target && (target.providerSettingsId !== provider || target.modelId !== model)) {
+            this.selectedProviderSettingsId = target.providerSettingsId; this.selectedModel = target.modelId;
+            this.repairXiaoechoComposerSelection(); this.renderToolbar();
+          }
         }
       }).catch(error => {
-        current.error = failureText(error, ["未能读取中断记录。", "The interruption details could not be read."], NEXT.continueTask, this.failureLanguage());
+        if (stillCurrent()) {
+          current.error = failureText(error, ["未能读取中断记录。", "The interruption details could not be read."], NEXT.continueTask, this.failureLanguage());
+        }
       }).finally(() => {
-        if (this.viewLifecycleAbortController.signal.aborted || this.currentTaskEntry()?.conversationId !== id || this.taskInterruptions.get(id) !== current) return;
+        if (!stillCurrent()) {
+          if (this.taskInterruption === current) this.taskInterruption = undefined;
+          return;
+        }
         const follow = this.isMessagesNearBottom();
         this.renderTaskInterruptionCard();
         if (follow) this.messagesEl.scrollTop = this.messagesEl.scrollHeight;
@@ -613,7 +661,7 @@ export class CodexView extends ItemView {
     }
     const pending = this.taskSubmitting.has(`resume:${id}`) || this.plugin.isTaskResuming(id);
     const recovery = this.plugin.taskToolCallRecovery?.(id, record.info);
-    renderTaskInterruption(element, { info: record.info,
+    this.renderTaskInterruptionContent(element, id, { info: record.info,
       explanationAlreadyVisible: record.info?.reason === "tool_loop_limit" && this.plugin.settings.sessions.find(session => session.id === id)?.messages.some(message => message.text === TOOL_ROUND_STOP_MESSAGE),
       error: pending ? undefined : this.taskResumeErrors.get(id) ?? this.plugin.getTaskResumeError(id) ?? record.error,
       ...(recovery ? { explanation: recovery.message, buttonLabel: recovery.enable ? this.taskText("开启工具调用并继续", "Enable tools and continue") : this.taskText("继续", "Continue") } : {}),
@@ -660,6 +708,10 @@ export class CodexView extends ItemView {
         else void this.openAgentTaskList(id);
       }, onCreate: () => this.openAgentEditor(), onHire: () => { void this.plugin.openExpertHall(); } }, this.plugin.settings.settingsLanguage);
     this.taskEditorEl.hidden = !this.taskEditor; this.taskListEl.hidden = !!this.taskEditor || page.kind !== "list";
+    if (this.taskListEl.hidden) {
+      this.taskPreviewController?.pause();
+      disposeAgentTaskListWindow(this.taskListEl);
+    }
     this.taskDetailEl.hidden = !!this.taskEditor || page.kind !== "detail";
     const interrupted = page.kind === "detail" && !!entry && taskState(entry) === "interrupted";
     this.inputEl.parentElement!.hidden = this.taskDerivationInProgress || !!this.taskEditor || page.kind === "detail" && !this.taskDetailLoaded;
@@ -688,13 +740,23 @@ export class CodexView extends ItemView {
       retry.onclick = () => { this.taskLoadError = ""; if (page.kind === "detail") void this.openTaskDetail(page.taskId); else void this.reloadTaskCatalog(); };
     }
     if (this.taskEditor) return;
-    if (page.kind === "list") renderAgentTaskList(this.taskListEl, agent, displayEntries, this.plugin.settings.sessions.filter(session => !inlineHost?.service.latestForTask(session.id)), {
-      onTask: id => void this.openTaskDetail(id), onEdit: () => this.openAgentEditor(agent.id),
-      onTaskMenu: (event, taskId) => { void openTaskMenu(this.plugin, event, taskId, () => this.refreshAgentTasks()); },
-      summary: entry => this.companyCardSummary(entry) ?? this.taskSummaryText(entry),
-      status: entry => { const request = inlineHost?.service.latestForTask(entry.conversationId); return request ? inlineTaskStatus(request, this.plugin.settings.settingsLanguage) : undefined; },
-      ...(agent.id === GENERAL_ASSISTANT_ID && this.plugin.companyService ? { section: (entry: TaskEntry) => entry.companyRole === "router" && entry.projectId ? "project" as const : "chat" as const } : {})
-    }, Date.now(), this.plugin.settings.settingsLanguage);
+    if (page.kind === "list") {
+      const previews = new Map<string, TaskPreviewRequest>();
+      const scope = this.taskNavigation.token;
+      renderAgentTaskList(this.taskListEl, agent, displayEntries, this.plugin.settings.sessions.filter(session => !inlineHost?.service.latestForTask(session.id)), {
+        onTask: id => void this.openTaskDetail(id), onEdit: () => this.openAgentEditor(agent.id),
+        onTaskMenu: (event, taskId) => { void openTaskMenu(this.plugin, event, taskId, () => this.refreshAgentTasks()); },
+        summary: entry => this.companyCardSummary(entry) ?? this.taskSummaryText(entry, previews),
+        status: entry => { const request = inlineHost?.service.latestForTask(entry.conversationId); return request ? inlineTaskStatus(request, this.plugin.settings.settingsLanguage) : undefined; },
+        onRowsChanged: list => {
+          if (this.viewLifecycleAbortController.signal.aborted || this.taskNavigation.token !== scope || this.taskListEl?.hidden) return;
+          const mounted = new Set(Array.from(list.querySelectorAll<HTMLElement>("[data-task-id]"), row => row.dataset.taskId));
+          for (const id of previews.keys()) if (!mounted.has(id)) previews.delete(id);
+          this.taskPreviews.observe(list, scope, previews);
+        },
+        ...(agent.id === GENERAL_ASSISTANT_ID && this.plugin.companyService ? { section: (entry: TaskEntry) => entry.companyRole === "router" && entry.projectId ? "project" as const : "chat" as const } : {})
+      }, Date.now(), this.plugin.settings.settingsLanguage);
+    }
     else if (entry) renderTaskDetailHeader(this.taskDetailHeaderEl!, agent, entry, () => void this.openAgentTaskList(entry.agentId ?? GENERAL_ASSISTANT_ID), this.plugin.settings.settingsLanguage, this.taskMaintenanceActivities ?? [], () => this.stopTurn().catch(error => { new Notice(failureText(error, ["任务未能停止。", "The task could not be stopped."], NEXT.retryOrReload, this.failureLanguage())); }),
       inline ? { subtitle: `${agent.name} · ${inlineNoteName(inline.path)}`, status: inlineTaskStatus(inline, this.plugin.settings.settingsLanguage), state: inlineTaskState(inline) }
         : companyRouterWaiting(this.plugin, entry.conversationId) ? { subtitle: agent.name, status: this.taskText("等你回应", "Waiting for you"), state: "waiting" } : undefined, {
@@ -723,15 +785,24 @@ export class CodexView extends ItemView {
     const names = company.doc.dispatches.filter(d => d.projectId === project.id && d.status === "running").map(d => this.plugin.settings.agentRegistry.agents.find(a => a.id === d.agentId)?.name ?? d.agentId);
     return `${head} · ${names.length ? names.join("、") + " 在做" : "排队中"}`;
   }
-  private taskSummaryText(entry: TaskEntry): string | undefined {
+  private taskSummaryText(entry: TaskEntry, previews?: Map<string, TaskPreviewRequest>): string {
     const inline = inlineTaskHost(this.plugin)?.service.latestForTask(entry.conversationId);
     if (inline) return inlineTaskSummary(inline);
     const activity = maintenanceActivityForTask(entry, this.taskMaintenanceActivities ?? []);
     if (activity) return maintenanceActivityText(activity, this.plugin.settings.settingsLanguage === "en");
     const pending = this.plugin.getConversationRunService().pendingInteractions.get(entry.conversationId);
     const session = this.sessionById(entry.conversationId);
-    if (pending || session?.messages.length) return taskSummary(entry, session ?? undefined, this.plugin.settings.settingsLanguage, pending);
-    return this.taskPreviews.get(entry.conversationId)?.text ?? taskSummary(entry, undefined, this.plugin.settings.settingsLanguage);
+    const language = this.plugin.settings.settingsLanguage;
+    if (pending || session?.messages.length) return taskSummary(entry, session ?? undefined, language, pending);
+    if (taskSummaryNeedsProjection(entry)) {
+      const id = entry.conversationId;
+      const key = JSON.stringify([language, entry.piSessionId, entry.updatedAt, entry.taskMetadataUpdatedAt, entry.taskStatus,
+        entry.taskStartedAt, entry.taskCompletedAt, entry.taskInterruptedAt, entry.taskStage, entry.pendingResponse?.runId]);
+      const summary = this.taskPreviews.get(id, key);
+      if (summary !== undefined) return summary;
+      previews?.set(id, { key, read: async () => taskSummary(entry, await this.plugin.readPiConversationProjection(id), language) });
+    }
+    return taskSummary(entry, undefined, language);
   }
   private taskText(zh: string, en: string): string { return conversationUiText(this.plugin.settings.settingsLanguage, zh, en); }
   /** Failure copy must still render when settings are not loaded yet (or in host stubs). */
@@ -1153,7 +1224,11 @@ export class CodexView extends ItemView {
   private followComposerSubmission(id: string): void {
     if (!this.messagesEl || this.taskUiMounted && (this.taskNavigation.page.kind !== "detail" || !this.taskDetailLoaded)) return;
     this.messageListRenderer.followComposerSubmission(id);
-    this.messageScrollFollow.followLatest(this.messagesEl, options => this.renderMessages(options));
+    this.messageScrollFollow.followLatest(this.messagesEl, options => {
+      // The animation already moves scrollTop. Only a virtual window change
+      // needs new nodes between its initial and final layout.
+      if (!options.viewportOnly || this.messageListRenderer.needsVirtualRowsRender()) this.renderMessages(options);
+    });
   }
   private removeComposerTransfer(id: string): void {
     this.messageListRenderer.clearComposerReadingAnchor(id);
@@ -1568,6 +1643,7 @@ export class CodexView extends ItemView {
   }
 
   async onOpen(): Promise<void> {
+    this.taskPreviewController?.pause();
     this.pressFeedbackDispose?.(); this.pressFeedbackDispose = bindPressFeedback(this.contentEl);
     this.viewLifecycleAbortController?.abort();
     this.viewLifecycleGeneration = (
@@ -1577,6 +1653,8 @@ export class CodexView extends ItemView {
     ) + 1;
     this.viewLifecycleAbortController = new AbortController();
     const signal = this.viewLifecycleAbortController.signal;
+    const desktopTasks = !Platform.isMobile && !!this.plugin.settings.agentRegistry;
+    let catalogSource: Promise<readonly TaskEntry[]> | undefined;
     this.xiaoechoCatalogDispose?.();
     if (!Platform.isMobile) {
       this.xiaoechoCatalogDispose = subscribeXiaoechoCatalogChanges(() => {
@@ -1588,15 +1666,18 @@ export class CodexView extends ItemView {
     }
     try {
       try {
-        await refreshPiConversationShellsAction(this.sessionHost(), { createIfEmpty: Platform.isMobile || !this.plugin.settings.agentRegistry });
+        catalogSource = desktopTasks ? this.plugin.listPiConversations() : undefined;
+        const catalogEntries = await catalogSource;
+        if (signal.aborted) return;
+        await refreshPiConversationShellsAction(this.sessionHost(), { createIfEmpty: !desktopTasks, catalogEntries });
       } catch (error) {
+        catalogSource = undefined;
         console.error("Pi Conversation Catalog refresh failed", error);
         new Notice(
           failureText(error, ["未能读取会话列表。", "The conversation list could not be loaded."], NEXT.retryOrReload, this.failureLanguage())
         );
       }
       if (signal.aborted) return;
-      const desktopTasks = !Platform.isMobile && !!this.plugin.settings.agentRegistry;
       const initialConversation = desktopTasks ? null : await ensureInitialConversationAction(this.sessionHost());
       if (signal.aborted) return;
       this.render();
@@ -1628,14 +1709,17 @@ export class CodexView extends ItemView {
       }
       this.settleTaskUiReady(desktopTasks);
       if (desktopTasks) {
-        await this.reloadTaskCatalog();
-        if (signal.aborted) return;
-        if (mountToken === this.taskNavigation.token) {
-          const page = this.taskNavigation.page;
-          if (page.kind === "detail") await this.openTaskDetail(page.taskId);
-          else await this.openAgentTaskList(page.agentId);
+        const catalog = this.reloadTaskCatalog(catalogSource);
+        const page = this.taskNavigation.page;
+        if (page.kind === "detail") {
+          // Give an explicit navigation already waiting for mount priority.
+          const win = this.rootEl.ownerDocument.defaultView ?? window;
+          await new Promise<void>(resolve => win.setTimeout(resolve, 0));
+          if (!signal.aborted && mountToken === this.taskNavigation.token) await this.openTaskDetail(page.taskId);
         }
+        await catalog;
         if (signal.aborted) return;
+        if (mountToken === this.taskNavigation.token && page.kind === "list") this.restoreTaskListPosition(page.agentId);
         this.scheduleTaskMidnightRefresh();
         return;
       }
@@ -1659,6 +1743,10 @@ export class CodexView extends ItemView {
   private disposePoints?: () => void;
 
   async onClose(): Promise<void> {
+    this.taskPreviewController?.dispose(); this.taskPreviewController = undefined;
+    this.taskInterruptionPresentation = undefined;
+    this.taskInterruption = undefined;
+    this.taskCatalogFlight = undefined;
     this.disposePoints?.(); this.disposePoints = undefined;
     this.pressFeedbackDispose?.(); this.pressFeedbackDispose = undefined;
     this.xiaoechoCatalogDispose?.(); this.xiaoechoCatalogDispose = undefined;
@@ -1668,9 +1756,11 @@ export class CodexView extends ItemView {
     this.smartJudgmentNotice?.dispose(); this.smartJudgmentNotice = undefined;
     this.settleTaskUiReady(false);
     if (this.taskUiMounted) { this.saveTaskComposerDraft(); this.rememberTaskListPosition(); }
+    if (this.taskListEl) disposeAgentTaskListWindow(this.taskListEl);
     this.taskEditor?.dispose(); this.taskEditor = undefined;
     if (this.taskRefreshTimer !== null) window.clearTimeout(this.taskRefreshTimer);
     if (this.taskMidnightTimer !== null) window.clearTimeout(this.taskMidnightTimer);
+    this.taskRefreshTimer = null; this.taskMidnightTimer = null;
     if (this.rootEl) disposeOriginControls(this.rootEl);
     this.runSubscriptionDispose?.(); this.runSubscriptionDispose = undefined;
     this.taskMaintenanceDispose?.(); this.taskMaintenanceDispose = undefined; this.taskMaintenanceActivities = [];
@@ -1884,10 +1974,6 @@ export class CodexView extends ItemView {
     this.focusInput();
   }
 
-  isConversationInUse(id: string): boolean {
-    return this.plugin.settings.activeSessionId === id
-      || this.runningSessionIds.has(id) || this.turnQueue.hasQueuedItems(id);
-  }
   refreshAfterAutomaticArchive(): void { this.renderTabs(); }
 
   async refreshPiConversationCatalog(): Promise<void> {
@@ -2075,7 +2161,7 @@ export class CodexView extends ItemView {
     renderViewShell(this.shellHost());
     this.disposePoints = () => disposeComposerPoints(this.inputEl);
     this.turnNavigator?.dispose();
-    this.turnNavigator = new TurnNavigator(this.messageHost(), this.turnNavigatorEl);
+    this.turnNavigator = this.taskUiMounted ? null : new TurnNavigator(this.messageHost(), this.turnNavigatorEl);
     if (!Platform.isMobile && this.plugin.settings.agentRegistry) this.mountTaskNavigation();
   }
 
@@ -2101,15 +2187,18 @@ export class CodexView extends ItemView {
     this.knowledgeSystemCard.render(this.messagesEl, service?.forConversation(this.plugin.settings.activeSessionId));
     this.scheduleMeasureVirtualRows();
   }
-  private renderMessages(options: { forceBottom?: boolean; fromScroll?: boolean; preserveScroll?: boolean } = {}): void {
+  private renderMessages(options: MessageRenderScheduleOptions = {}): void {
     if (this.taskUiMounted && (this.taskDerivationInProgress || this.taskNavigation.page.kind !== "detail" || !this.taskDetailLoaded || this.taskEditor)) return;
     if (this.taskUiMounted && this.currentInlineTask()) { this.renderTaskPages(); return; }
-    if (this.taskUiMounted) this.renderTaskInterruptionCard();
+    if (this.taskUiMounted && !options.viewportOnly) this.renderTaskInterruptionCard();
     renderMessagesAction(this.messageHost(), options);
-    this.renderKnowledgeSystemCard();
-    this.renderCompanyCard();
-    this.turnNavigator?.handleRender();
-    this.renderComposerTransfers();
+    if (!options.viewportOnly) {
+      this.renderKnowledgeSystemCard();
+      this.renderCompanyCard();
+    }
+    this.turnNavigator ??= new TurnNavigator(this.messageHost(), this.turnNavigatorEl);
+    if (options.viewportOnly) this.turnNavigator.handleScroll();
+    else this.turnNavigator.handleRender();
   }
   private renderCompanyCard(): void {
     if (!this.messagesEl || this.taskUiMounted && (this.taskNavigation.page.kind !== "detail" || !this.taskDetailLoaded || this.taskEditor)) { this.companyCard?.dispose(); return; }
@@ -2121,7 +2210,7 @@ export class CodexView extends ItemView {
     renderExpertConversationDecorations(root, agent, session.id, session.messages, path => this.plugin.openWorkspacePreview(path), rows);
   }
   private renderTaskPlanDock(session: StoredSession): void {
-    if (this.taskUiMounted && this.currentInlineTask()) { this.taskPlanDockEl.hidden = true; return; }
+    if (this.taskUiMounted && (this.taskDerivationInProgress || this.currentInlineTask())) { this.taskPlanDockEl.hidden = true; return; }
     this.taskPlanDock.render(this.taskPlanDockEl, {
       sessionId: session.id,
       language: this.plugin.settings.settingsLanguage,
@@ -2133,12 +2222,12 @@ export class CodexView extends ItemView {
     });
   }
   private renderInteractionDock(session: StoredSession): void {
+    if (this.taskUiMounted && (this.taskDerivationInProgress || this.currentInlineTask())) { this.interactionDockEl.hidden = true; return; }
     if (this.isDispatchedTask(session.id)) {
       this.interactionDock.render(this.interactionDockEl, { sessionId: session.id, onStale() {}, onScheduleMeasure() {} });
       this.interactionDockEl.hidden = true; return;
     }
     this.interactionDockEl.hidden = false;
-    if (this.taskUiMounted && this.currentInlineTask()) { this.interactionDockEl.hidden = true; return; }
     const pending = this.pendingInteractionsBySession.get(session.id);
     const questionBinding = pending?.kind === "question"
       && pending.status === "pending"
@@ -2327,7 +2416,7 @@ export class CodexView extends ItemView {
         annotations: derivation.anchorRole === "user" ? targetDraft.annotations : [] }, { kind: "detail", taskId });
       this.taskEntries = [...this.taskEntries.filter(entry => entry.conversationId !== taskId), entry];
       const navigationToken = this.taskNavigation.navigate({ kind: "detail", taskId });
-      this.plugin.settings.activeSessionId = taskId; this.closeComposerMenus();
+      this.selectTaskBody(taskId); this.closeComposerMenus();
       this.taskDetailLoaded = true; this.taskLoadError = ""; this.restoreTaskComposerDraft();
       this.resetVirtualWindow(); this.virtualListEl.empty(); this.renderTaskPlanDock(derived); this.renderInteractionDock(derived);
       this.renderTaskPages();

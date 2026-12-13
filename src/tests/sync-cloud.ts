@@ -199,6 +199,40 @@ export async function runSyncCloudTests(): Promise<void> {
   const settle = (cloud: FakeCloud) => cloud.settle();
 
   {
+    const { engine } = device(new FakeCloud(), "case-events", "Case events");
+    await engine.start();
+    try {
+      const { casePaths } = engine as unknown as { casePaths: Map<string, string> };
+      for (let i = 0; i < 7_000; i++) casePaths.set(`notes/${i}.md`, `notes/${i}.md`);
+      let visited = 0;
+      const iterate = casePaths[Symbol.iterator].bind(casePaths);
+      casePaths[Symbol.iterator] = function* () {
+        for (const entry of iterate()) { visited++; yield entry; }
+      } as typeof casePaths[typeof Symbol.iterator];
+      casePaths.set("notes/a.md", "notes/A.md");
+      engine.noteVaultChange("notes/a.md", "delete", undefined, true);
+      assert.equal(casePaths.get("notes/a.md"), "notes/A.md", "removing a colliding spelling leaves the mapped spelling");
+      engine.noteVaultChange("notes/a.md", "rename", "notes/A.md", true);
+      assert.equal(casePaths.get("notes/a.md"), "notes/a.md", "a case-only rename records the new spelling");
+      engine.noteVaultChange("notes/a.md", "delete", undefined, true);
+      assert.equal(casePaths.has("notes/a.md"), false);
+      for (let i = 0; i < 100; i++) engine.noteVaultChange(`notes/renamed-${i}.md`, "rename", `notes/${i}.md`, true);
+      assert.equal(visited, 0, "7,000 indexed paths are never traversed for typed file moves");
+      assert.equal(casePaths.has("notes/99.md"), false);
+      assert.equal(casePaths.get("notes/renamed-99.md"), "notes/renamed-99.md");
+      casePaths.set("old.dir/child.md", "old.dir/child.md");
+      engine.noteVaultChange("New.Dir", "rename", "old.dir", false);
+      assert.equal(casePaths.has("old.dir/child.md"), false);
+      assert.equal(casePaths.get("new.dir"), "New.Dir");
+      casePaths.set("unknown.dir/child.md", "unknown.dir/child.md");
+      engine.noteVaultChange("unknown.dir", "delete");
+      assert.equal(casePaths.has("unknown.dir/child.md"), false);
+      assert.ok(visited > 0, "directory and unknown identity retain prefix behavior");
+      ok("Vault events: exact file casing, case-only rename, and directory/unknown-prefix deletion");
+    } finally { engine.stop(); }
+  }
+
+  {
     assert.equal(PBKDF2_ITERATIONS, 600_000);
     const blob = await encryptEntry(key, "笔记/a.md", new TextEncoder().encode("你好"));
     const open = await decryptEntry(key, blob);

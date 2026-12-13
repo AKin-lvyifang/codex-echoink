@@ -33,3 +33,15 @@ export function visibleWorkbenchNavigation(plugin: CodexForObsidianPlugin): Work
 export function isWorkbenchPanelId(value: unknown): value is WorkbenchPanelId {
   return value === WORKBENCH_OVERVIEW.id || WORKBENCH_NAVIGATION.some(item => item.id === value);
 }
+
+/** Keep the overview, reserve room for More and keep the user's module order. */
+export function fitWorkbenchModules(widths: readonly number[], gap: number, available: number, more: number): number {
+  if (!widths.length) return 0;
+  const total = widths.reduce((sum, width) => sum + width, 0) + (widths.length - 1) * gap;
+  if (total <= available + .5) return widths.length;
+  let used = widths[0] + gap + more, visible = 1;
+  while (visible + 1 < widths.length && used + widths[visible] + gap <= available + .5) {
+    used += widths[visible++] + gap;
+  }
+  return visible;
+}

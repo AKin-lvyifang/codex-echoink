@@ -1,12 +1,16 @@
-import type { PiConversationCatalogEntry } from "../harness/pi-native/contracts";
+import type { AutoArchiveCandidate, FileConversationCatalog } from "../harness/pi-native/file-conversation-catalog";
+import type { FileProductRunStore } from "../harness/pi-native/file-product-run-store";
+
+const ARCHIVE_BATCH_SIZE = 32;
 
 export interface AutoArchivePort {
   days(): number;
-  list(): Promise<readonly Readonly<PiConversationCatalogEntry>[]>;
-  /** Latest real run activity plus catalog edits/restores; reads never touch it. */
-  activity(id: string): Promise<{ updatedAt: number; hasDrafts: boolean }>;
+  catalog: Pick<FileConversationCatalog, "listAutoArchiveCandidates" | "archiveInactive">;
+  runs: Pick<FileProductRunStore, "recentlyActiveConversations" | "archiveActivityReader">;
   isProtected(id: string): boolean;
-  archive(id: string): Promise<void>;
+  sync(): Promise<void>;
+  prepare(id: string, current: () => boolean): Promise<void>;
+  archived(ids: readonly string[]): Promise<void>;
   changed(): Promise<void>;
   onError(): void;
 }
@@ -38,21 +42,57 @@ export class ConversationAutoArchive {
     const live = () => !this.disposed && generation === this.generation && this.port.days() === days;
     const work = async () => {
       let changed = false;
+      let incomplete = false;
+      const available = (id: string) => live() && !this.port.isProtected(id);
       try {
-        for (const entry of await this.port.list()) {
-          if (!live()) break;
-          if (entry.status !== "active" || this.port.isProtected(entry.conversationId)) continue;
-          if (this.now() - entry.updatedAt <= days * 86_400_000) continue;
-          const activity = await this.port.activity(entry.conversationId);
-          if (!live()) break;
-          if (activity.hasDrafts || this.port.isProtected(entry.conversationId)) continue;
-          const updatedAt = Math.max(entry.updatedAt, activity.updatedAt);
-          if (!Number.isFinite(updatedAt) || this.now() - updatedAt <= days * 86_400_000) continue;
-          await this.port.archive(entry.conversationId);
+        const cutoff = this.now() - days * 86_400_000;
+        const listed = await this.port.catalog.listAutoArchiveCandidates(cutoff);
+        if (!live()) return;
+        const candidates = listed.filter(entry => available(entry.conversationId));
+        if (!candidates.length) return;
+        // Only use hints to exclude recent work. A missing or legacy index
+        // falls back to checking actual run files for these conversations.
+        const recent = await this.port.runs.recentlyActiveConversations(
+          new Set(candidates.map(entry => entry.conversationId)), cutoff, live
+        ).catch(() => undefined);
+        if (!live()) return;
+        const pending = candidates.filter(entry => !recent?.has(entry.conversationId));
+        if (!pending.length) return;
+        // Only the initial set can be archived. Synchronize its metadata
+        // once, then read each group's newest drafts, identity and status.
+        await this.port.sync();
+        const readActivity = this.port.runs.archiveActivityReader();
+        for (let offset = 0; offset < pending.length && live(); offset += ARCHIVE_BATCH_SIZE) {
+          const group = pending.slice(offset, offset + ARCHIVE_BATCH_SIZE).filter(entry => available(entry.conversationId));
+          if (!group.length) continue;
+          const activity = await readActivity(group.map(entry => entry.conversationId), live);
+          if (!live()) return;
+          const current = await this.port.catalog.listAutoArchiveCandidates(cutoff, group);
+          const prepared: AutoArchiveCandidate[] = [];
+          for (const entry of current) {
+            const id = entry.conversationId;
+            const idle = () => available(id) && activity.latest(id) < cutoff;
+            if (!idle()) continue;
+            try {
+              await this.port.prepare(id, idle);
+              if (idle()) prepared.push(entry);
+            } catch { incomplete = true; }
+          }
+          if (!prepared.length || !live()) continue;
+          // Preparation can yield to new work. Check activity once more,
+          // then check drafts, status and live writers in the write lane.
+          const finalActivity = await readActivity(prepared.map(entry => entry.conversationId), live);
+          if (!live()) return;
+          const archived = await this.port.catalog.archiveInactive(prepared, cutoff, id => available(id) && finalActivity.latest(id) < cutoff);
+          if (!archived.length) continue;
           changed = true;
+          await this.port.archived(archived);
         }
-      } catch { this.port.onError(); }
-      finally { if (changed) await this.port.changed(); }
+      } catch { incomplete = true; }
+      finally {
+        if (incomplete) this.port.onError();
+        if (changed) await this.port.changed();
+      }
     };
     this.flight = work().catch(() => this.port.onError()).finally(() => {
       this.flight = undefined;

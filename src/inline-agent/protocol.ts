@@ -1,3 +1,5 @@
+import { parseModelJson } from "../core/model-json";
+
 /** Model-facing candidates contain no editor offsets or write authority. */
 export interface InlineModelCandidate {
   readonly id: string;
@@ -53,11 +55,11 @@ export function freezeInlineModelRequest(request: Readonly<InlineModelRequest>):
     ...(questionAnswers !== undefined ? { questionAnswers: Object.freeze([...questionAnswers]) } : {}) });
 }
 
-/** Accept exactly one complete JSON value; no extraction, truncation repair, or model retry. */
+/** Ignore presentation around a single complete proposal. Candidate IDs and the original text still have to match. */
 export function parseInlineModelOutput(raw: string, request: Readonly<InlineModelRequest>, stopReason = "stop"): InlineModelOutput {
   if (stopReason !== "stop") throw new InlineModelProtocolError("incomplete_output", "模型未完整结束正文提案，请重试。");
   let value: unknown;
-  try { value = JSON.parse(raw); } catch { throw invalidOutput(); }
+  try { value = parseModelJson(raw); } catch { throw invalidOutput(); }
   if (!isRecord(value)) throw invalidOutput();
   if (value.kind === "proposal") {
     if (Object.prototype.hasOwnProperty.call(value, "startCandidateId") || Object.prototype.hasOwnProperty.call(value, "endCandidateId")) {

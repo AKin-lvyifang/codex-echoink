@@ -3,10 +3,12 @@ import { patchMaintenanceSourceFrontmatter } from "../knowledge-base/maintenance
 import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import path from "node:path";
+import { TFolder } from "obsidian";
 import { diskApp } from "./workbench-maintenance-chain";
 import { DEFAULT_SETTINGS } from "../settings/settings";
 import { emptyKnowledgeFolderBindings, preferExistingBilingualKnowledgeDefaults, registerKnowledgeFolderBindings, registerKnowledgePrivateRoot, KNOWLEDGE_ROOT_NAMES, classifyKnowledgePath } from "../knowledge-base/root-paths";
-import { isKnowledgeMaintenanceSourcePath, rawDigestFingerprint, writeRawDigestRegistry } from "../knowledge-base/raw-digest";
+import { isKnowledgeMaintenanceSourcePath, rawDigestFingerprint, rawDigestFingerprints, writeRawDigestRegistry } from "../knowledge-base/raw-digest";
+import { isInboxSourcePending, resolveMaintenanceSourceState, summarizeMaintenanceSource, type MaintenanceSourceLegacyEvidence } from "../knowledge-base/maintenance-source-state";
 import { privateMaintenanceSourceScope, readPrivateMaintenanceRecords, FilePhase3MaintenanceStateStore } from "../plugin/pi-knowledge-maintenance-production";
 import { createKnowledgeMaintenanceResultEnvelope } from "../knowledge-base/knowledge-maintenance-result";
 import { buildKnowledgeBaseDashboardSnapshot } from "../knowledge-base/dashboard";
@@ -51,6 +53,7 @@ export async function runWorkbenchMaintenanceSourceTests(root: string): Promise<
     assert.equal(classifyKnowledgePath(result, `${directory}/inbox.md`), "inbox");
   }
   for (const file of ["raw/index.md", "raw/data.base.md", "raw/a.assets/excerpt.md", "raw/.hidden.md", "raw/.assets/excerpt.md", "raw/report.pdf", "raw/image.png", "raw/text.txt"]) assert.equal(isKnowledgeMaintenanceSourcePath(file), false, file);
+  assertSourceSummaryParity();
   const write = async (relative: string, body = "# 合成资料\n可以正式维护的Markdown内容。\n") => { await fs.mkdir(path.dirname(path.join(vault, relative)), { recursive: true }); await fs.writeFile(path.join(vault, relative), body); };
   for (let i = 0; i < 23; i++) await write(`raw/articles/来源${String(i).padStart(2, "0")}.md`);
   await write(`${KNOWLEDGE_ROOT_NAMES.raw}/中文新增.md`);
@@ -66,8 +69,19 @@ export async function runWorkbenchMaintenanceSourceTests(root: string): Promise<
   const settings = structuredClone(DEFAULT_SETTINGS); settings.knowledgeBase.folderBindings = corrected;
   try {
     const read = async () => {
-      const plugin = { settings, app: diskApp(vault), getVaultPath: () => vault, getKnowledgeSurfaceService: () => ({ getMaintenanceRecords: () => readPrivateMaintenanceRecords(privateRoot) }) };
-      const service = Object.assign(Object.create(WorkbenchDataService.prototype), { plugin, sourceContent: new Map() });
+      const app = diskApp(vault);
+      // Supply the actual Vault folder tree alongside the disk fixture's flat file index.
+      for (const file of app.vault.getFiles()) {
+        let entry = file;
+        for (let relative = path.posix.dirname(file.path); relative !== "."; relative = path.posix.dirname(relative)) {
+          const folder = app.vault.getAbstractFileByPath(relative);
+          assert(folder instanceof TFolder);
+          if (!folder.children.includes(entry)) folder.children.push(entry);
+          entry = folder;
+        }
+      }
+      const plugin = { settings, app, getVaultPath: () => vault, getKnowledgeSurfaceService: () => ({ getMaintenanceRecords: () => readPrivateMaintenanceRecords(privateRoot) }) };
+      const service = Object.assign(Object.create(WorkbenchDataService.prototype), { plugin, sourceSummaries: new Map(), sourceReads: new Map() });
       const issues: string[] = [];
       const workbench = await service.readPendingRaw(issues);
       assert.deepEqual(issues, []);
@@ -136,4 +150,42 @@ export async function runWorkbenchMaintenanceSourceTests(root: string): Promise<
     await fs.writeFile(path.join(root, "maintenance-sources.json"), JSON.stringify(report, null, 2));
     console.log("Workbench maintenance sources: PASS (configured defaults, custom preservation, legacy new source, dashboard equality, <=20 batches, Raw+Inbox scheme A)");
   } finally { unbind(); }
+}
+
+function assertSourceSummaryParity(): void {
+  const relative = "inbox/parity.md";
+  for (const markdown of [
+    "# 正文\r\n第二行\r\n",
+    "---\n提炼状态: 已提炼\n---\n# 正文\n",
+    "---\n提炼状态: 未提炼\n---\n# 正文\n",
+    "---\n提炼状态: 提炼失败\n---\n# 正文\n",
+    "---\n提炼状态: 待校准\n---\n# 正文\n",
+    "---\n提炼状态: 待重新提炼\n---\n# 正文\n",
+    "---\n提炼状态: [坏格式\n---\n# 正文\n",
+    "---\n已处理: true\n---\n# 正文\n",
+    '---\n"已处理": processed\n---\n# 正文\n',
+    `---\n提炼状态: ${"x".repeat(40_000)}\n---\n# 正文\n`
+  ]) {
+    const fingerprints = rawDigestFingerprints(relative, Buffer.from(markdown));
+    const summary = summarizeMaintenanceSource(markdown, fingerprints);
+    assert(JSON.stringify(summary).length < 512, "a long or unknown YAML value is not retained");
+    const registry = { rawPath: relative, fingerprint: "old", size: 1, mtime: 1, digestedAt: 1, runId: "old", reportPath: "", evidencePaths: [], confidence: "verified" } as const;
+    const evidence: MaintenanceSourceLegacyEvidence[] = [
+      {}, { registry: { ...registry, evidencePaths: [] } }, { previous: { fingerprint: fingerprints[0] } },
+      { maintenance: { status: "failed", fingerprint: "old" } },
+      { maintenance: { status: "processed", fingerprint: "old" } },
+      { maintenance: { status: "processed", fingerprint: "old", readOnly: true } },
+      ...fingerprints.filter((fingerprint): fingerprint is string => typeof fingerprint === "string").map(fingerprint => ({
+        maintenance: { status: "processed" as const, fingerprint, readOnly: true as const }
+      }))
+    ];
+    for (const input of evidence) {
+      assert.deepEqual(resolveMaintenanceSourceState(summary, input), resolveMaintenanceSourceState(markdown, input), "summary and original resolve to the same state and reason");
+      const inbox = {
+        maintenance: new Map(input.maintenance ? [[relative, { ...input.maintenance, path: relative, evidencePaths: [] }]] : []),
+        registry: input.registry ? { [relative]: input.registry } : {}
+      };
+      assert.equal(isInboxSourcePending(relative, summary, inbox), isInboxSourcePending(relative, markdown, inbox));
+    }
+  }
 }

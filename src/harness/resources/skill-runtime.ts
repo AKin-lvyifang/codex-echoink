@@ -1,5 +1,6 @@
 import { CAUSE } from "../../core/error-copy";
-import { normalizeTaskText, isSimpleTask, builtinTrigger } from "./skill-routing";
+import { parseModelJson } from "../../core/model-json";
+import { normalizeTaskText, isSimpleTask, builtinTrigger, needsSkillMatching, hasBuiltinSkillTrigger, type AutomaticSkillDecision } from "./skill-routing";
 import { SkillContentResolver, type ResolvedSkillContent } from "./skill-content";
 import { getDesktopCrypto } from "../../platform/desktop-crypto";
 import { getDesktopFsPromises } from "../../platform/desktop-filesystem";
@@ -77,6 +78,8 @@ export interface BuiltinSkillRuntimeSnapshot {
   readonly remoteCatalog?: { name: string; nameEn: string; summary: string; summaryEn: string };
   readonly error?: string;
 }
+
+export type SkillCatalogUse = "display" | "execution";
 
 export interface SkillRuntimeState {
   readonly schema: typeof SKILL_RUNTIME_STATE_SCHEMA;
@@ -170,7 +173,7 @@ export async function installBuiltinSkillFiles(input: Readonly<{
     const target = path.join(root, definition.id);
     const entry = path.join(target, "SKILL.md");
     if (recorded?.records[definition.id]) {
-      if (await exists(entry)) input.existing?.push(entry);
+      if (input.existing && await exists(entry)) input.existing.push(entry);
       continue;
     }
     if (await exists(entry)) {
@@ -253,7 +256,6 @@ export class SkillRuntimeCoordinator {
       const entries = await readdir(skillRoot(this.vaultPath), {
         withFileTypes: true
       });
-      const present = new Set<string>();
       for (const entry of entries) {
         if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
         let loaded: LoadedVaultSkill;
@@ -268,7 +270,6 @@ export class SkillRuntimeCoordinator {
         }
         const id = loaded.frontmatter.id || entry.name;
         if (id !== entry.name || !SAFE_SKILL_ID.test(id)) continue;
-        present.add(id);
         const previous = state.records[id];
         if (isRemoteOnlySkill(id)) {
           const definition = requiredBuiltinSkillDefinition(id as BuiltinSkillId);
@@ -341,13 +342,6 @@ export class SkillRuntimeCoordinator {
           triggerPhrases: Object.freeze([])
         });
       }
-      for (const [id, record] of Object.entries(state.records)) {
-        if (!present.has(id)
-          && record.status !== "archived"
-          && record.status !== "cleaned") {
-          state.records[id] = record;
-        }
-      }
       await this.writeState(state);
       this.initialized = true;
       return freezeState(state);
@@ -365,8 +359,10 @@ export class SkillRuntimeCoordinator {
     return freezeState(this.state!);
   }
 
-  async inspectBuiltinSkills(): Promise<readonly BuiltinSkillRuntimeSnapshot[]> {
-    await this.options.content?.publicCatalog();
+  async inspectBuiltinSkills(use: SkillCatalogUse = "display"): Promise<readonly BuiltinSkillRuntimeSnapshot[]> {
+    // Translated descriptions and comparison links are presentation data.
+    // Selecting an actual remote skill resolves its own current version.
+    if (use === "display") await this.options.content?.publicCatalog();
     return await this.withStateMutation(async (state) => {
       const snapshots: BuiltinSkillRuntimeSnapshot[] = [];
       let changed = false;
@@ -537,7 +533,7 @@ export class SkillRuntimeCoordinator {
   }>> {
     const definition = requiredBuiltinSkillDefinition(skillId);
     if (isRemoteOnlySkill(skillId)) {
-      const raw = await readTextFileOrNull(builtinSkillEntryPath(this.vaultPath, skillId));
+      const raw = this.options.content ? null : await readTextFileOrNull(builtinSkillEntryPath(this.vaultPath, skillId));
       const userCopy = this.options.content ? await this.options.content.isUserCopy(skillId) : raw !== null && raw !== renderBuiltinSkill(definition);
       if (!userCopy) {
         const metadata = this.options.content?.catalogEntry(skillId);
@@ -618,17 +614,40 @@ export class SkillRuntimeCoordinator {
     return record.status === "active" || record.status === "downranked";
   }
 
+  /** Read only the routing metadata before entering the full resource scan.
+   * Never cache a negative match across edits by another device. */
+  private async recordedSkills(): Promise<readonly SkillRuntimeRecord[]> {
+    await this.mutationLane;
+    // This is an optional hint for unrelated turns, never the source for
+    // resolving a requested Skill or for writing/replacing its state.
+    const state = await readRecordedSkillRuntimeState(this.vaultPath).catch(() => null);
+    return state ? Object.values(state.records) : [];
+  }
+
+  async maintainRecordedSkills(): Promise<void> {
+    const records = await this.recordedSkills();
+    if (records.some(record => record.origin === "auto")) await this.advanceLifecycle();
+  }
+
+  async maySelectForTask(input: { text: string; decision?: AutomaticSkillDecision }): Promise<boolean> {
+    const text = normalizeTaskText(input.text);
+    if (!needsSkillMatching(text, input.decision)) return false;
+    if (input.decision || hasBuiltinSkillTrigger(text)) return true;
+    const records = await this.recordedSkills();
+    return records.some(record => record.triggerPhrases.length && generatedTrigger(record.triggerPhrases, text).matched);
+  }
+
   async selectForTask(input: Readonly<{
     text: string;
     preferredSkillIds?: readonly string[];
     excludedSkillIds?: readonly string[];
     isSkillAllowed?: (id: string) => boolean | Promise<boolean>;
     /** 智能判断给出的技能（null = 不用技能）与是否先查最新信息；选中的技能仍要过资格检查，不合格时走原来的规则。 */
-    decision?: Readonly<{ skillId: string | null; fresh?: boolean }>;
+    decision?: AutomaticSkillDecision;
   }>): Promise<SelectedRuntimeSkill | null> {
+    const text = normalizeTaskText(input.text);
+    if (!needsSkillMatching(text, input.decision)) return null;
     return await this.withStateMutation(async (state) => {
-      const text = normalizeTaskText(input.text);
-      if (isSimpleTask(text)) return null;
     const preferred = new Map(
       (input.preferredSkillIds ?? []).map((id, index) => [id, index])
     );
@@ -658,12 +677,11 @@ export class SkillRuntimeCoordinator {
         }
       }
     }
-    if (!decided) for (const record of Object.values(state.records)) {
-      if (!await this.decisionEligible(record, input)) continue;
+    if (!decided && !isSimpleTask(text)) for (const record of Object.values(state.records)) {
       const trigger = record.origin === "builtin" || record.origin === "user" && isBuiltinSkillId(record.id)
         ? builtinTrigger(record.id as BuiltinSkillId, text)
         : generatedTrigger(record.triggerPhrases, text);
-      if (!trigger.matched) continue;
+      if (!trigger.matched || !await this.decisionEligible(record, input)) continue;
       candidates.push({
         id: record.id,
         score: trigger.score - (record.status === "downranked" ? 20 : 0),
@@ -1465,7 +1483,7 @@ function parseSkillReview(
 ): SkillCandidate | null {
   let value: unknown;
   try {
-    value = JSON.parse(text.trim());
+    value = parseModelJson(text);
   } catch {
     return null;
   }

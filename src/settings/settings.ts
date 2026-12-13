@@ -1,4 +1,5 @@
 import { defaultWorkbenchNavigation, normalizeWorkbenchNavigation, type WorkbenchNavigationSettings } from "./workbench-navigation-settings";
+import { normalizeLifeSettings, type LifeSettings } from "../home/life/settings";
 import { emptyWorkbenchDismissals, normalizeWorkbenchDismissals, type WorkbenchDismissals } from "../home/workbench-dismissals";
 import { CAUSE, pickErrorCopy } from "../core/error-copy";
 import { normalizeEchoInkMcpServerSettings, type EchoInkMcpServerSettings } from "../mcp-server/settings";
@@ -564,6 +565,7 @@ export interface CodexForObsidianSettings {
   workbenchDismissals: WorkbenchDismissals;
   workbenchOnboardingDismissed?: boolean;
   workbenchNavigation: WorkbenchNavigationSettings;
+  workbenchLife: LifeSettings;
   generationTemplates: GenerationTemplate[];
   pdfReading: import("../pdf-reading/types").PdfReadingSettings;
   selectionAsk: import("../selection-ask/settings").SelectionAskSettings;
@@ -641,6 +643,7 @@ export const DEFAULT_SETTINGS: CodexForObsidianSettings = {
   workbenchCheckin: { signedDates: [], agentDates: [] },
   workbenchOnboardingDismissed: false,
   workbenchNavigation: defaultWorkbenchNavigation(),
+  workbenchLife: normalizeLifeSettings(),
   workbenchDismissals: emptyWorkbenchDismissals(),
   generationTemplates: defaultGenerationTemplates(),
   pdfReading: { enabled: false, mineruToken: "", engine: "local", translationLanguage: "中文" },
@@ -832,6 +835,7 @@ export function normalizeSettingsData(input: unknown): { settings: CodexForObsid
     workbenchDismissals: normalizeWorkbenchDismissals(data.workbenchDismissals),
     workbenchOnboardingDismissed: data.workbenchOnboardingDismissed === true,
     workbenchNavigation: normalizeWorkbenchNavigation(data.workbenchNavigation),
+    workbenchLife: normalizeLifeSettings(data.workbenchLife),
     weatherCity: normalizeWeatherCity(data.weatherCity),
     news: normalizeNewsSettings(data.news),
     // Plan is a conversation/draft choice, never a default for future tasks.

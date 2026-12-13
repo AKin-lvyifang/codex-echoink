@@ -22,7 +22,9 @@ const fsp = getDesktopFsPromises();
 export class EchoInkMcpController {
   readonly server: EchoInkMcpServer;
   private readonly body: VaultBodySearch;
-  private readonly releaseEvents: () => void;
+  private releaseEvents?: () => void;
+  private readonly releaseServer: () => void;
+  private readonly index: KnowledgeAgentIndex;
   private readonly vaultKey: string;
   private readonly tools: EchoInkMcpReadTools;
   private disposed = false;
@@ -43,10 +45,8 @@ export class EchoInkMcpController {
         return normalizeVaultRelativePath(path.relative(canonicalRoot, canonicalFile).replaceAll("\\", "/"));
       }
     });
-    const index = new KnowledgeAgentIndex({ vaultPath: vaultRoot, storageRootPath: storage, bodySearch: this.body,
+    const index = this.index = new KnowledgeAgentIndex({ vaultPath: vaultRoot, storageRootPath: storage, bodySearch: this.body,
       linkResolver: (link, source) => plugin.app.metadataCache.getFirstLinkpathDest(link, source)?.path });
-    // `tools` is assigned below, before any Vault event can fire.
-    this.releaseEvents = bindVaultBodySearchEvents(plugin.app, { invalidate: relative => { tools.invalidateContext(); return index.invalidate(relative); } });
     const concept = createConceptExplorerPort(plugin.app, index, this.body);
     const tools = this.tools = new EchoInkMcpReadTools({ knowledge: { ...concept, search: input => index.search(input), scopeKey: () => this.body.scopeKey(), allowsPath: value => this.body.allowsPath(value) },
       memory: async () => { const local = await plugin.getKnowledgeUpgradeLocalData(); return { repository: local.personalMemory, vaultId: local.vaultIdentity.vaultId }; },
@@ -55,6 +55,7 @@ export class EchoInkMcpController {
       context: { decisions: () => getDecisionClient(),
         noteCandidates: task => collectChatKnowledgeCandidates({ vaultPath: vaultRoot, agentIndex: index, question: task, timeBudgetMs: 8_000 }) } });
     this.server = new EchoInkMcpServer({ tools, access: () => this.access(), token: () => plugin.settings.mcpServer.token, version: plugin.manifest.version });
+    this.releaseServer = this.server.subscribe(() => this.syncKnowledgeEvents());
     this.releaseAccount = (plugin.accountService ?? unavailableCapabilityAccess).subscribe(() => {
       if (!this.access().pro) this.server.revoke();
       void this.sync();
@@ -62,9 +63,22 @@ export class EchoInkMcpController {
   }
   private access() { const settings = this.plugin.settings.mcpServer; return { enabled: !this.disposed && settings.enabled, knowledge: settings.knowledge, memory: settings.memory,
     pro: hasProPluginAccess(this.plugin.accountService ?? unavailableCapabilityAccess) }; }
+  private syncKnowledgeEvents(): void {
+    const { enabled, pro, knowledge } = this.access();
+    if (enabled && pro && knowledge && this.server.read().status === "running") {
+      this.releaseEvents ??= bindVaultBodySearchEvents(this.plugin.app, this.index, { onInvalidated: () => this.tools.invalidateContext() });
+    } else if (this.releaseEvents) {
+      this.releaseEvents();
+      this.releaseEvents = undefined;
+      this.tools.invalidateContext();
+      // Changes while stopped are intentionally unobserved. Restart from fresh sources.
+      this.index.invalidate();
+    }
+  }
   sync(): Promise<void> {
     const signature = JSON.stringify([this.plugin.settings.mcpServer, this.access().pro]);
     if (signature !== this.signature) { this.signature = signature; this.server.revoke(); }
+    this.syncKnowledgeEvents();
     this.tail = this.tail.catch(() => undefined).then(async () => {
       if (!this.access().enabled || !this.access().pro) { this.tools.invalidateContext(); await this.server.stop(); return; }
       const settings = this.plugin.settings.mcpServer;
@@ -83,7 +97,7 @@ export class EchoInkMcpController {
   async update(patch: Partial<Pick<EchoInkMcpServerSettings, "enabled" | "knowledge" | "memory">>): Promise<void> {
     if ((patch.enabled === true || patch.knowledge === true || patch.memory === true) && !this.access().pro) throw new Error("Active EchoInk PRO membership required.");
     const previous = { ...this.plugin.settings.mcpServer };
-    Object.assign(this.plugin.settings.mcpServer, patch); this.server.revoke();
+    Object.assign(this.plugin.settings.mcpServer, patch); this.server.revoke(); this.syncKnowledgeEvents();
     try { await this.plugin.persistPiNativeSettings(); await this.sync(); }
     catch (error) { this.plugin.settings.mcpServer = previous; await this.sync(); throw error; }
   }
@@ -94,5 +108,9 @@ export class EchoInkMcpController {
     try { await this.plugin.persistPiNativeSettings(); await this.sync(); }
     catch (error) { this.plugin.settings.mcpServer.token = previous; await this.sync(); throw error; }
   }
-  dispose(): void { this.disposed = true; this.tools.invalidateContext(); this.releaseAccount(); this.releaseEvents(); this.server.revoke(); void this.server.stop(); this.body.dispose(); }
+  dispose(): void {
+    this.disposed = true;
+    this.releaseAccount(); this.releaseServer(); this.syncKnowledgeEvents();
+    this.tools.invalidateContext(); this.server.revoke(); void this.server.stop(); this.body.dispose();
+  }
 }

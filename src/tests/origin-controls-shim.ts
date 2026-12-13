@@ -10,6 +10,7 @@ export function createKnowledgeFolderPicker(parent: any, options: any) {
 }
 export function createOriginInput(parent: any, options: Options = {}) { return parent.createEl("input", options); }
 export function createOriginButton(parent: any, options: Options = {}) { return parent.createEl("button", options); }
+export const createStaticOriginButton = createOriginButton;
 export function createOriginPagination(parent: any, _page: number, pages: number, onChange: (page: number) => void) {
   const nav = parent.createEl("nav");
   for (let page = 1; page <= pages; page++) {

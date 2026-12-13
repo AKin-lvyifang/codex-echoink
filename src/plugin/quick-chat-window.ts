@@ -9,6 +9,8 @@ import {
   getQuickGlobalShortcut,
   isNativeWindowUsable,
   resolveNativeWindowForDom,
+  subscribeQuickRemoteEvent,
+  type QuickElectronRemote,
   type QuickNativeCloseEvent,
   type QuickNativeWindowBounds,
   type QuickNativeWindowHandle
@@ -54,6 +56,8 @@ export class QuickChatWindowController {
   private registeredAccelerator = "";
   private lastRegistration: QuickChatRegistrationResult = { ok: false, reason: "disabled" };
   private escapeCleanup: (() => void) | null = null;
+  private adoptedWindowCleanup: (() => void) | null = null;
+  private ownerWindowCleanup: (() => void) | null = null;
   private toggling: Promise<void> | null = null;
   private disposing = false;
   private appQuitting = false;
@@ -64,18 +68,7 @@ export class QuickChatWindowController {
     plugin.registerEvent(plugin.app.workspace.on("window-close", (closedWindow) => {
       if (closedWindow === this.workspaceWindow) this.clearAdoptedState();
     }));
-    // Observe app quit so window-level close during shutdown never triggers
-    // an automatic return-to-sidebar migration.
-    try {
-      const remoteApp = getElectronRemote()?.app;
-      for (const quitEvent of ["before-quit", "will-quit"]) {
-        remoteApp?.on?.(quitEvent, () => {
-          this.appQuitting = true;
-        });
-      }
-    } catch {
-      // Remote bridge missing: quit protection degrades to the dispose flag.
-    }
+    plugin.register(() => this.dispose());
   }
 
   get currentAccelerator(): string {
@@ -99,13 +92,14 @@ export class QuickChatWindowController {
   applySettings(): QuickChatRegistrationResult {
     const result = this.computeRegistration();
     this.lastRegistration = result;
+    this.syncOwnerWindowUnload();
     return result;
   }
 
   private computeRegistration(): QuickChatRegistrationResult {
     this.unregisterAccelerator();
     const config = this.plugin.settings.quickChat;
-    if (!config.enabled) return { ok: false, reason: "disabled" };
+    if (this.disposing || !config.enabled) return { ok: false, reason: "disabled" };
     const normalized = normalizeAccelerator(config.hotkey);
     if (!normalized) return { ok: false, reason: "invalid" };
     const shortcut = getQuickGlobalShortcut();
@@ -126,6 +120,7 @@ export class QuickChatWindowController {
   }
 
   async toggle(): Promise<void> {
+    if (this.disposing) return;
     if (this.toggling) return this.toggling;
     const task = (async () => {
       const native = this.nativeWindow;
@@ -151,6 +146,7 @@ export class QuickChatWindowController {
   }
 
   async show(): Promise<void> {
+    if (this.disposing) return;
     if (!Platform.isDesktopApp || !getElectronRemote()) {
       this.notice(
         "当前环境不支持全局 AI 小窗，已打开侧栏。",
@@ -162,6 +158,7 @@ export class QuickChatWindowController {
     try {
       await this.ensurePopout();
     } catch (error) {
+      if (this.disposing) return;
       console.error("EchoInk quick window failed to open", error);
       this.notice(
         "未能打开 AI 小窗，已回到侧边栏。请稍后重试。",
@@ -170,6 +167,7 @@ export class QuickChatWindowController {
       await this.plugin.activateView().catch(() => undefined);
       return;
     }
+    if (this.disposing) return;
     const native = this.nativeWindow;
     if (!native || !isNativeWindowUsable(native)) {
       this.notice(
@@ -218,6 +216,7 @@ export class QuickChatWindowController {
    * hands runs, queue, draft and composer state over to the successor.
    */
   async returnToSidebar(): Promise<void> {
+    if (this.disposing) return;
     const leaf = this.leaf;
     const oldView = leaf?.view instanceof CodexView ? leaf.view : null;
     if (!leaf || !oldView) {
@@ -269,6 +268,7 @@ export class QuickChatWindowController {
       }
       if (!targetLeaf) throw new Error("无法创建右侧栏标签");
       await targetLeaf.setViewState({ type: VIEW_TYPE_CODEX, active: true });
+      if (this.disposing) return;
       const newView = targetLeaf.view instanceof CodexView ? targetLeaf.view : null;
       if (newView && newView !== oldView) {
         newView.importMigrationState(snapshot);
@@ -284,6 +284,7 @@ export class QuickChatWindowController {
       workspace.setActiveLeaf(targetLeaf, { focus: true });
       newView?.focusInput();
     } catch (error) {
+      if (this.disposing) return;
       console.error("EchoInk quick window return-to-sidebar failed", error);
       this.notice(
         "未能回到侧边栏。请从左侧功能区重新打开 EchoInk。",
@@ -298,6 +299,7 @@ export class QuickChatWindowController {
   }
 
   dispose(): void {
+    if (this.disposing) return;
     this.disposing = true;
     this.unregisterAccelerator();
     this.clearAdoptedState();
@@ -330,12 +332,14 @@ export class QuickChatWindowController {
       }
       oldView.exitMigrationMode();
       const movedLeaf = await this.waitForCodexLeafInWindow(popoutWindow) ?? existing;
+      if (this.disposing) return;
       this.adopt(popoutWindow, movedLeaf);
       this.handoverIfRebuilt(oldView, snapshot);
       return;
     }
     const newLeaf = workspace.openPopoutLeaf(this.buildWindowInitData());
     await newLeaf.setViewState({ type: VIEW_TYPE_CODEX, active: true });
+    if (this.disposing) return;
     const container = typeof newLeaf.getContainer === "function"
       ? newLeaf.getContainer()
       : null;
@@ -359,12 +363,13 @@ export class QuickChatWindowController {
     popoutWindow: WorkspaceWindow
   ): Promise<WorkspaceLeaf | null> {
     const deadline = Date.now() + 4_000;
-    for (;;) {
+    while (!this.disposing) {
       const leaf = this.findCodexLeafInWindow(popoutWindow);
       if (leaf) return leaf;
       if (Date.now() >= deadline) return null;
       await new Promise((resolve) => window.setTimeout(resolve, 50));
     }
+    return null;
   }
 
   private findCodexLeafInWindow(
@@ -391,13 +396,44 @@ export class QuickChatWindowController {
       } catch (error) {
         console.warn("EchoInk quick window native decoration failed", error);
       }
-      try {
-        native.on?.("close", (event) => this.handleNativeClose(event));
-      } catch (error) {
-        console.warn("EchoInk quick window close hook failed", error);
-      }
+      this.watchAdoptedWindow(native, this.domWindow);
     }
     this.installEscapeHandler(doc);
+    this.syncOwnerWindowUnload();
+  }
+
+  private watchAdoptedWindow(native: QuickNativeWindowHandle, popout: Window | null): void {
+    const onQuit = () => { this.appQuitting = true; };
+    const onClose = (event: QuickNativeCloseEvent) => this.handleNativeClose(event);
+    const onUnload = () => this.clearAdoptedState();
+    let remoteApp: QuickElectronRemote["app"];
+    try { remoteApp = getElectronRemote()?.app; }
+    catch { /* Remote quit events are unavailable. */ }
+    this.appQuitting = false;
+    // Only an adopted popout handles native close and needs the quit guard.
+    const releaseBeforeQuit = subscribeQuickRemoteEvent(remoteApp, "before-quit", onQuit);
+    const releaseWillQuit = subscribeQuickRemoteEvent(remoteApp, "will-quit", onQuit);
+    const releaseClose = subscribeQuickRemoteEvent(native, "close", onClose);
+    popout?.addEventListener("unload", onUnload, { once: true });
+    this.adoptedWindowCleanup = () => {
+      releaseClose?.();
+      releaseBeforeQuit?.();
+      releaseWillQuit?.();
+      popout?.removeEventListener("unload", onUnload);
+    };
+  }
+
+  private syncOwnerWindowUnload(): void {
+    if (!this.registeredAccelerator && !this.domWindow) {
+      this.ownerWindowCleanup?.();
+      this.ownerWindowCleanup = null;
+      return;
+    }
+    if (this.ownerWindowCleanup) return;
+    const owner = window;
+    const onUnload = () => this.dispose();
+    owner.addEventListener("unload", onUnload, { once: true });
+    this.ownerWindowCleanup = () => owner.removeEventListener("unload", onUnload);
   }
 
   private rememberBounds(): void {
@@ -537,12 +573,16 @@ export class QuickChatWindowController {
   }
 
   private clearAdoptedState(): void {
+    this.adoptedWindowCleanup?.();
+    this.adoptedWindowCleanup = null;
     this.escapeCleanup?.();
     this.escapeCleanup = null;
+    this.domWindow?.document.body?.classList.remove(QUICK_POPOUT_BODY_CLASS);
     this.workspaceWindow = null;
     this.leaf = null;
     this.domWindow = null;
     this.nativeWindow = null;
+    this.syncOwnerWindowUnload();
   }
 
   private isAdoptedAlive(): boolean {

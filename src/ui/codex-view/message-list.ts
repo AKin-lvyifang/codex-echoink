@@ -1,4 +1,4 @@
-import { composerReadingSpace } from "../conversation-scroll";
+import { composerReadingSpace, type MessageRenderScheduleOptions } from "../conversation-scroll";
 import { errorText, failureText, NEXT, actionFailureText } from "../../core/error-copy";
 import { projectCompanyReports, type CompanyReportProjection, type CompanyReportSource } from "../../company/report-presentation";
 import { renderCompanyReportSource } from "../company-report-source";
@@ -49,6 +49,7 @@ import {
 } from "./ui-i18n";
 import { buildActionTimeline, isActionTimelineItem, type ActionGroupKind, type ActionItemViewModel } from "./action-timeline";
 import {
+  buildAgentTurn,
   buildAgentTurnProjection,
   buildPreparationProcessNodes,
   formatAgentTurnSummary,
@@ -151,11 +152,7 @@ export function shouldShowThinkingLive(turn: Pick<AgentTurnView, "status" | "pro
     && !turn.processNodes.some(node => node.nodeId !== THINKING_NODE_ID && node.status === "running");
 }
 
-export interface MessageListRenderOptions {
-  forceBottom?: boolean;
-  fromScroll?: boolean;
-  preserveScroll?: boolean;
-}
+export type MessageListRenderOptions = MessageRenderScheduleOptions;
 
 export interface MessageListRenderedRow {
   readonly element: HTMLElement;
@@ -450,6 +447,7 @@ interface TextSelectionBookmark {
 
 export class CodexMessageListRenderer {
   private reportProjection: CompanyReportProjection = projectCompanyReports([]);
+  private renderedReportProjection = this.reportProjection;
   private readonly openCompanyReports = new Map<string, boolean>();
   private readonly answerMarkdown = new AnswerMarkdownRenderer();
   private virtualSessionId = "";
@@ -457,6 +455,8 @@ export class CodexMessageListRenderer {
   private revealedMessageId: string | null = null;
   private revealedMessageAt = 0;
   private currentRows: MessageRenderRow[] = [];
+  private projectedMessages: ChatMessage[] | null = null;
+  private settledMessages?: readonly ChatMessage[];
   private failedAttachmentResourceUris = new Set<string>();
   private viewportResizeObserver: ResizeObserver | null = null;
   private visibleRowsResizeObserver: ResizeObserver | null = null;
@@ -513,13 +513,18 @@ export class CodexMessageListRenderer {
     const selection = input.virtualListEl.ownerDocument.getSelection?.();
     const anchor = selection?.anchorNode, focus = selection?.focusNode;
     const offsets = selection ? [selection.anchorOffset, selection.focusOffset] : [];
-    const retainedSelection = anchor && focus && input.virtualListEl.contains(anchor) && input.virtualListEl.contains(focus);
+    const retainedSelection = selection && !selection.isCollapsed && anchor && focus
+      && anchor !== input.virtualListEl && focus !== input.virtualListEl
+      && input.virtualListEl.contains(anchor) && input.virtualListEl.contains(focus);
     this.renderRows(input);
     // Moving a retained Markdown slot clears Selection while its text nodes
     // survive. Reattach those exact endpoints after the virtual row move.
     if (retainedSelection && anchor.isConnected && focus.isConnected
-      && input.virtualListEl.contains(anchor) && input.virtualListEl.contains(focus)) {
-      selection?.setBaseAndExtent(anchor, offsets[0], focus, offsets[1]);
+      && (selection?.anchorNode !== anchor || selection.focusNode !== focus || selection.anchorOffset !== offsets[0] || selection.focusOffset !== offsets[1])
+      && input.virtualListEl.contains(anchor) && input.virtualListEl.contains(focus)
+      && offsets[0] <= (anchor.nodeValue?.length ?? anchor.childNodes.length)
+      && offsets[1] <= (focus.nodeValue?.length ?? focus.childNodes.length)) {
+      selection.setBaseAndExtent(anchor, offsets[0], focus, offsets[1]);
     }
   }
 
@@ -527,7 +532,11 @@ export class CodexMessageListRenderer {
     if (this.pendingReadingAnchor && this.env?.sessionId === input.sessionId
       && this.env.messagesEl.scrollTop === this.pendingReadingAnchor.scrollTop) this.restoreReadingAnchor(this.pendingReadingAnchor);
     this.pendingReadingAnchor = null;
-    const env: MessageListEnvironment = { ...input, options: input.options ?? {} };
+    const previous = this.env;
+    // A scroll hint applies to this pass only, never to a later disclosure or
+    // content render that spreads the previous environment.
+    const { viewportOnly, ...options } = input.options ?? {};
+    const env: MessageListEnvironment = { ...input, options };
     this.env = env;
     const { messagesEl, virtualListEl, messages } = env;
     this.observeMessageViewport(messagesEl);
@@ -563,20 +572,42 @@ export class CodexMessageListRenderer {
     }
     this.disconnectVisibleRowsObserver();
     this.answerMarkdown.beginRender();
-    disposeOriginControls(virtualListEl);
-    virtualListEl.empty();
     if (messages.length === 0) {
+      disposeOriginControls(virtualListEl);
+      virtualListEl.empty();
+      this.visibleRowInputs.clear();
       this.memoryReceiptSourceViews.clear();
       // Agent task pages own the empty state; an empty transcript adds no greeting.
       virtualListEl.setCssStyles({ height: "100%" });
       this.currentRows = [];
+      this.settledMessages = undefined;
+      this.projectedMessages = messages;
+      this.reportProjection = projectCompanyReports([]);
+      this.renderedReportProjection = this.reportProjection;
       this.decorateVisibleRows();
       this.answerMarkdown.endRender();
       return;
     }
 
-    const rows = this.buildVirtualRows(messages);
+    const sameView = viewportOnly && previous?.virtualListEl === virtualListEl && previous.sessionId === env.sessionId
+      && previous.settingsLanguage === env.settingsLanguage && previous.sourcePath === env.sourcePath
+      && previous.conversationTitle === env.conversationTitle && previous.companyRole === env.companyRole
+      && previous.piConversationDeriveDisabled === env.piConversationDeriveDisabled && previous.planActionsDisabled === env.planActionsDisabled
+      && previous.hideApprovalCards === env.hideApprovalCards && previous.tokenUsage === env.tokenUsage
+      && previous.agentIdentity?.displayName === env.agentIdentity?.displayName && previous.agentIdentity?.avatarUrl === env.agentIdentity?.avatarUrl
+      && previous.agentIdentity?.personalityTemplateId === env.agentIdentity?.personalityTemplateId;
+    // Scrolling through a settled conversation does not change its turn
+    // grouping. Compare references, not the contents of thousands of messages.
+    const settled = !env.isTurnRunning?.();
+    const sameRows = sameView && settled && this.renderedReportProjection === this.reportProjection
+      && this.settledMessages?.length === messages.length
+      && this.settledMessages.every((message, index) => message === messages[index]);
+    const rows = sameRows ? this.currentRows : this.buildVirtualRows(messages);
+    if (!sameRows) this.settledMessages = settled ? messages.slice() : undefined;
+    const reuse = sameView && (sameRows || sameCompanyReportProjection(this.renderedReportProjection, this.reportProjection));
     this.currentRows = rows;
+    this.projectedMessages = messages;
+    this.renderedReportProjection = this.reportProjection;
     const rowIds = rows.map((row) => row.id);
     this.pruneVirtualHeights(rowIds);
     const viewportHeight = Math.max(1, messagesEl.clientHeight);
@@ -588,18 +619,50 @@ export class CodexMessageListRenderer {
     });
     virtualListEl.setCssStyles({ height: `${messageListVirtualHeight(virtual.totalHeight, this.hasMessageTail(messagesEl) ? 0 : viewportHeight)}px` });
 
-    this.visibleRowInputs.clear();
+    const retained = new Map<number, HTMLElement>();
+    if (reuse) {
+      // Keep overlapping rows connected, including their text selection, open
+      // reasoning, Markdown components and keyboard focus. Live approvals may
+      // change bindings without changing the serialized message.
+      for (const child of Array.from(virtualListEl.children) as HTMLElement[]) {
+        const index = Number(child.dataset.index);
+        const row = rows[index];
+        if (row && index >= virtual.startIndex && index < virtual.endIndex && row.id === child.dataset.rowId
+          && !(row.kind === "assistantTurn" && row.turn.processNodes.some(node => node.status === "waiting"))
+          && this.visibleRowInputs.get(row.id) === JSON.stringify(row)) {
+          retained.set(index, child);
+        } else {
+          this.visibleRowInputs.delete(child.dataset.rowId ?? "");
+          disposeOriginControls(child);
+          child.remove();
+        }
+      }
+    } else {
+      this.visibleRowInputs.clear();
+      disposeOriginControls(virtualListEl);
+      virtualListEl.empty();
+    }
     const visibleReceiptViews = new Set<string>();
+    let next = virtualListEl.firstElementChild;
     for (const virtualRow of virtual.rows) {
       const row = rows[virtualRow.index];
       if (!row) continue;
-      const rowEl = virtualListEl.createDiv({ cls: `codex-virtual-row codex-virtual-row-${row.kind}` });
-      rowEl.dataset.rowId = virtualRow.id;
-      rowEl.dataset.index = String(virtualRow.index);
-      rowEl.setCssStyles({ transform: `translateY(${virtualRow.top}px)` });
-      this.renderVirtualRow(rowEl, row);
+      const existing = retained.get(virtualRow.index);
+      const transform = `translateY(${virtualRow.top}px)`;
+      if (existing) {
+        if (existing.style.transform !== transform) existing.setCssStyles({ transform });
+        next = existing.nextElementSibling;
+      } else {
+        const rowEl = ownedEl(virtualListEl.ownerDocument, "div");
+        rowEl.className = `codex-virtual-row codex-virtual-row-${row.kind}`;
+        rowEl.dataset.rowId = virtualRow.id;
+        rowEl.dataset.index = String(virtualRow.index);
+        rowEl.setCssStyles({ transform });
+        virtualListEl.insertBefore(rowEl, next);
+        this.renderVirtualRow(rowEl, row);
+        this.visibleRowInputs.set(row.id, JSON.stringify(row));
+      }
       if (row.kind === "assistantTurn") visibleReceiptViews.add(this.memoryReceiptViewKey(row.turn));
-      this.visibleRowInputs.set(row.id, JSON.stringify(row));
     }
 
     this.decorateVisibleRows();
@@ -900,11 +963,20 @@ export class CodexMessageListRenderer {
 
   /** Runtime summary events can omit a single changed message. Patch their
    * visible running turn too, without replacing the entire virtual window. */
-  tryUpdateVisibleMessages(messages: ChatMessage[]): boolean {
+  tryUpdateVisibleMessages(messages: ChatMessage[], updatedMessage?: ChatMessage): boolean {
     const env = this.env;
     if (!env) return false;
     env.messages = messages;
+    this.settledMessages = undefined;
+    // Coalesced toolbar and status refreshes can omit the changed-message hint.
+    const candidate = updatedMessage ?? messages.at(-1);
+    if (candidate && this.renderedReportProjection === this.reportProjection
+      && (this.tryAppendVisibleAnswer(messages, candidate) || this.tryAppendVisibleReasoning(messages))) return true;
     const rows = this.buildVirtualRows(messages);
+    // Source cards are attached to headers or standalone rows. Their inputs
+    // aren't part of the generic row comparison or answer-content patch.
+    if (!sameCompanyReportProjection(this.renderedReportProjection, this.reportProjection)) return false;
+    this.renderedReportProjection = this.reportProjection;
     if (rows.length !== this.currentRows.length || rows.some((row, i) => row.id !== this.currentRows[i]?.id)) return false;
     const updates: { element: HTMLElement; row: Extract<MessageRenderRow, { kind: "assistantTurn" }>; input: string }[] = [];
     for (const child of Array.from(env.virtualListEl.children)) {
@@ -928,6 +1000,76 @@ export class CodexMessageListRenderer {
       this.visibleRowInputs.set(row.id, input);
     }
     this.currentRows = rows;
+    this.projectedMessages = messages;
+    return true;
+  }
+
+  /** A continuing, visible Pi answer cannot change row identity if only its text changed. */
+  private tryAppendVisibleAnswer(messages: ChatMessage[], message: ChatMessage): boolean {
+    const previous = this.projectedMessages;
+    const row = this.currentRows.at(-1), before = previous?.at(-1);
+    if (!previous || previous === messages || previous.length !== messages.length
+      || row?.kind !== "assistantTurn" || row.turn.status !== "running" || row.turn.finalAnswer !== before || row.turn.messages.at(-1) !== before
+      || !before || before === message || messages.at(-1) !== message || !isAgentAnswerMessage(message)
+      || message.status !== "running" || message.rawRef || message.citations || !before.text.trim() || !displayTextForMessage(before).trim()
+      || message.text.length <= before.text.length || !message.text.startsWith(before.text)
+      || !sameProjectionValue(before, message, "text")) return false;
+
+    return this.patchRunningRow(messages, previous, row, messages.length - 1);
+  }
+
+  /** Public reasoning can stream into the penultimate message while the empty
+   * answer already occupies the tail. Its card, group and report owner stay put. */
+  private tryAppendVisibleReasoning(messages: ChatMessage[]): boolean {
+    const previous = this.projectedMessages, row = this.currentRows.at(-1);
+    if (!previous || previous === messages || previous.length !== messages.length
+      || row?.kind !== "assistantTurn" || row.turn.status !== "running"
+      || !row.turn.providerReasoningSegments.length) return false;
+    for (const index of row.turn.messageIndices) {
+      const before = previous[index], next = messages[index];
+      if (before?.itemType !== "reasoning" || !before.assistantTurn || !next?.assistantTurn || before === next) continue;
+      const { providerReasoningSegments: a, ...left } = before.assistantTurn;
+      const { providerReasoningSegments: b, ...right } = next.assistantTurn;
+      if (!a?.length || !b || a.length !== b.length || left.status !== "running"
+        || !sameProjectionValue(left, right, "updatedAt") || !sameProjectionValue(before, next, "assistantTurn")) continue;
+      let changed = false;
+      for (let i = 0; i < a.length; i++) {
+        if (sameProjectionValue(a[i], b[i])) continue;
+        const { text: prior, ...from } = a[i], { text: text, ...to } = b[i];
+        if (from.status !== "running" || !prior.trim() || text.length <= prior.length || !text.startsWith(prior)
+          || !sameProjectionValue(from, to, "updatedAt")) return false;
+        changed = true;
+      }
+      if (changed) return this.patchRunningRow(messages, previous, row, index);
+    }
+    return false;
+  }
+
+  private patchRunningRow(messages: ChatMessage[], previous: readonly ChatMessage[],
+    row: Extract<MessageRenderRow, { kind: "assistantTurn" }>, changedIndex: number): boolean {
+    const env = this.requireEnv(), message = messages[changedIndex];
+    // A report or programmatic user message can change the receiving row.
+    // Only one already-visible body may grow; also compare off-screen history.
+    for (let index = 0; index < messages.length; index++) {
+      if (index === changedIndex) continue;
+      if (previous[index] === messages[index] || !sameProjectionValue(previous[index], messages[index])) return false;
+    }
+    let renderedRow: HTMLElement | undefined;
+    for (const child of Array.from(env.virtualListEl.children)) {
+      const element = child as HTMLElement;
+      const item = this.currentRows[Number(element.dataset.index)];
+      if (!item || item.id !== element.dataset.rowId || (item.kind === "assistantTurn" && item.turn.processNodes.some(node => node.status === "waiting"))) return false;
+      if (item === row) renderedRow = element;
+      // Catch a shared nested record that was changed in place before the
+      // detached snapshot was installed, e.g. a visible approval transition.
+      if (JSON.stringify(item) !== this.visibleRowInputs.get(item.id)) return false;
+    }
+    const turn = buildAgentTurn(messages, [...row.turn.messageIndices], row.turn.key, env.settingsLanguage);
+    if (turn.status !== "running" || turn.finalAnswer?.id !== row.turn.finalAnswer?.id) return false;
+    if (renderedRow && !this.tryUpdateAssistantTurnMessage(renderedRow, message, turn)) return false;
+    row.turn = turn;
+    if (renderedRow) this.visibleRowInputs.set(row.id, JSON.stringify(row));
+    this.projectedMessages = messages;
     return true;
   }
 
@@ -944,8 +1086,9 @@ export class CodexMessageListRenderer {
 
   tryUpdateMessage(message: ChatMessage, messages?: ChatMessage[]): boolean {
     const env = this.env;
-    if (!env || message.rawRef || message.citations || message.itemType === "knowledgeBase") return false;
+    if (!env || this.renderedReportProjection !== this.reportProjection || message.rawRef || message.citations || message.itemType === "knowledgeBase") return false;
     if (messages) env.messages = messages;
+    this.settledMessages = undefined;
     if (this.reportProjection.standalone.size && isAgentAnswerMessage(message) && message.text.trim()
       && this.companyReportProjection(env.messages).replies.has(message.id)) return false;
     const processMessage = isAgentProcessItemType(message.itemType);
@@ -1065,6 +1208,22 @@ export class CodexMessageListRenderer {
   }
 
   resetVirtualWindow(): void {
+    this.pendingReadingAnchor = null;
+    this.pendingReasoningScrolls.clear();
+    if (this.thinkingCopyTimer !== undefined) {
+      window.clearInterval(this.thinkingCopyTimer);
+      this.thinkingCopyTimer = undefined;
+    }
+    if (this.env) disposeOriginControls(this.env.virtualListEl);
+    this.answerMarkdown.clear();
+    this.disconnectVisibleRowsObserver();
+    this.disconnectViewportObserver();
+    this.env = null;
+    this.reportProjection = projectCompanyReports([]);
+    this.renderedReportProjection = this.reportProjection;
+    this.currentRows = [];
+    this.settledMessages = undefined;
+    this.projectedMessages = null;
     this.expandedReasoningReaders.clear();
     this.visibleRowInputs.clear();
     this.providerReasoningViews.clear();
@@ -1082,26 +1241,12 @@ export class CodexMessageListRenderer {
   }
 
   dispose(): void {
-    this.pendingReadingAnchor = null;
-    this.pendingReasoningScrolls.clear();
-    this.expandedReasoningReaders.clear();
-    this.visibleRowInputs.clear();
-    this.providerReasoningViews.clear();
-    this.memoryReceiptSourceViews.clear();
+    this.resetVirtualWindow();
     this.openCompanyReports.clear();
-    if (this.thinkingCopyTimer !== undefined) window.clearInterval(this.thinkingCopyTimer);
-    this.clearComposerReadingAnchor();
-    if (this.env) disposeOriginControls(this.env.virtualListEl);
-    this.answerMarkdown.clear();
     this.openGenerationRequests.clear();
     this.preparationStagesByTurn.clear();
     this.preparationDocumentsByTurn.clear();
     this.openMemoryReceipts.clear();
-    this.cancelAllDisclosureAutoFolds();
-    this.disconnectVisibleRowsObserver();
-    this.disconnectViewportObserver();
-    this.env = null;
-    this.resetVirtualWindow();
   }
 
   private requireEnv(): MessageListEnvironment {
@@ -1112,11 +1257,11 @@ export class CodexMessageListRenderer {
   private decorateVisibleRows(): void {
     const env = this.requireEnv();
     if (!env.onAfterRenderRows) return;
-    const rowsById = new Map(this.currentRows.map(row => [row.id, row]));
     const visible: MessageListRenderedRow[] = [];
     for (const child of Array.from(env.virtualListEl.children)) {
       const element = child as HTMLElement;
-      const row = rowsById.get(element.dataset.rowId ?? "");
+      const indexed = this.currentRows[Number(element.dataset.index)];
+      const row = indexed?.id === element.dataset.rowId ? indexed : this.currentRows.find(row => row.id === element.dataset.rowId);
       if (!row) continue;
       const messages = row.kind === "assistantTurn" ? row.turn.messages
         : row.kind === "turnProcess" ? [...row.turn.processMessages, row.turn.finalAnswer]
@@ -1680,7 +1825,7 @@ export class CodexMessageListRenderer {
         Math.max(env.virtualListEl.scrollHeight, env.messagesEl.scrollHeight),
         MESSAGE_LIST_BOTTOM_PIN_EPSILON_PX
       );
-      if (this.needsVirtualRowsRender()) this.render({ ...env, options: { forceBottom: stillPinnedBottom, preserveScroll: !stillPinnedBottom } });
+      if (this.needsVirtualRowsRender()) this.render({ ...env, options: { forceBottom: stillPinnedBottom, preserveScroll: !stillPinnedBottom, viewportOnly: true } });
     });
   }
 
@@ -4936,6 +5081,30 @@ export function userVisibleProviderReasoningText(
 }
 
 export const isProcessItemType = isAgentProcessItemType;
+
+/** Pi messages are plain snapshot data; unknown object kinds fall back to rebuilding. */
+function sameProjectionValue(left: unknown, right: unknown, except?: string): boolean {
+  if (Object.is(left, right)) return true;
+  if (left === null || right === null || typeof left !== "object" || typeof right !== "object") return false;
+  const a = left as Record<string, unknown>, b = right as Record<string, unknown>;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  } else if (Object.getPrototypeOf(a) !== Object.prototype || Object.getPrototypeOf(b) !== Object.prototype) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && (key === except || sameProjectionValue(a[key], b[key])));
+}
+
+function sameCompanyReportProjection(current: CompanyReportProjection, next: CompanyReportProjection): boolean {
+  if (current.hidden.size !== next.hidden.size) return false;
+  for (const id of current.hidden) if (!next.hidden.has(id)) return false;
+  for (const key of ["replies", "standalone"] as const) {
+    if (current[key].size !== next[key].size) return false;
+    for (const [id, sources] of current[key]) {
+      if (!sameProjectionValue(sources, next[key].get(id))) return false;
+    }
+  }
+  return true;
+}
 
 export function messageProvenanceMetaItems(message: ChatMessage): string[] {
   const items: string[] = [];

@@ -792,13 +792,25 @@ export class BodySearchMemoryIndex implements BodySearchMemoryPort {
     } finally { this.activeSearches.delete(active); }
   }
 
+  /** An exact Vault file path already normalized by the host adapter. */
+  invalidateFile(path: string): void {
+    this.remove(path);
+    for (const active of this.activeSearches) {
+      if (active.paths.has(path)) active.invalidated = true;
+    }
+  }
+
   invalidate(path?: string): void {
     if (path === undefined) { this.clear(); return; }
     const prefix = path.replace(/\\/gu, "/").replace(/\/+$/u, "");
-    const matches = (key: string) => !prefix || key === prefix || key.startsWith(`${prefix}/`);
+    const descendants = `${prefix}/`;
+    const matches = (key: string) => !prefix || key === prefix || key.startsWith(descendants);
     for (const key of this.records.keys()) if (matches(key)) this.remove(key);
     for (const active of this.activeSearches) {
-      if ([...active.paths].some(matches)) active.invalidated = true;
+      if (active.invalidated) continue;
+      for (const key of active.paths) {
+        if (matches(key)) { active.invalidated = true; break; }
+      }
     }
   }
 

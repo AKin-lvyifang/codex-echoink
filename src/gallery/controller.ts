@@ -1,12 +1,12 @@
 import { errorText } from "../core/error-copy";
-import { ownedDiv } from "../ui/owned-dom";
+import { ownedDiv, workspaceDocuments } from "../ui/owned-dom";
 import { Menu, Notice, Platform, editorInfoField, editorLivePreviewField, type Editor, type MarkdownFileInfo, type Plugin } from "obsidian";
 import { StateEffect, StateField, Transaction } from "@codemirror/state";
 import { EditorView, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import { isolateHistory } from "@codemirror/commands";
-import { clearGalleryMarkup, observeGalleryMarkup, validateGalleryMarkup } from "./markup";
-import { readCompanionTheme } from "../ui/appearance-theme";
-import { changeGalleryLayout, galleryAt, groupImages, imagesInSelection, insertGallery, splitGallery, standaloneImages, type GalleryEdit, type ImageSpan } from "./model";
+import { observeGalleryMarkup, validateGalleryMarkup } from "./markup";
+import { observeCompanionTheme } from "../ui/appearance-theme";
+import { changeGalleryLayout, galleryAt, groupImages, imagesInSelection, insertGallery, parseImageLine, splitGallery, standaloneImages, type GalleryEdit, type ImageSpan } from "./model";
 
 const touchOnly = Platform.isMobileApp || Platform.isMobile;
 
@@ -15,7 +15,7 @@ export const toggleGalleryImage = StateEffect.define<ImageSpan>();
 export const gallerySelection = StateField.define<readonly ImageSpan[]>({
   create: () => [],
   update(selected, tr) {
-    if (tr.docChanged) selected = selected.flatMap(image => {
+    if (tr.docChanged && selected.length) selected = selected.flatMap(image => {
       const from = tr.changes.mapPos(image.from, 1), to = tr.changes.mapPos(image.to, -1);
       return to > from && tr.state.doc.sliceString(from, to) === image.raw ? [{ ...image, from, to }] : [];
     });
@@ -60,7 +60,8 @@ class GalleryEditor {
     this.context = event => this.contextMenu(event);
     this.move = event => {
       if ((event.target as Element)?.closest?.(".echoink-gallery-layer")) return;
-      const image = this.imageAt(event.target as Element);
+      const embed = (event.target as Element)?.closest?.(".image-embed");
+      const image = embed && (this.imageDocument === view.state.doc || this.live()) ? this.imageAt(embed) : undefined;
       const next = image?.from ?? null;
       if (this.hover !== next) { this.hover = next; this.paint(); }
     };
@@ -76,36 +77,48 @@ class GalleryEditor {
   }
   info(): MarkdownFileInfo | undefined { return this.view.state.field(editorInfoField, false); }
   selected(): readonly ImageSpan[] { return this.view.state.field(gallerySelection); }
-  enabled(): boolean { return readCompanionTheme(this.view.dom.ownerDocument).gallery; }
+  enabled(): boolean { return this.controller.isGalleryEnabled(this.view.dom.ownerDocument); }
   live(): boolean { return !touchOnly && this.info()?.file?.extension === "md" && !!this.view.dom.closest(".markdown-source-view") && this.enabled() && this.view.state.field(editorLivePreviewField, false) === true; }
   clear(): void {
-    this.hover = null; this.overlay?.replaceChildren();
+    this.hover = null;
+    if (this.overlay?.firstChild) this.overlay.replaceChildren();
     if (this.selected().length) this.view.dispatch({ effects: clearGallerySelection.of() });
   }
   update(update: ViewUpdate): void {
-    const path = this.info()?.file?.path;
-    if (path !== this.path || !this.live()) {
-      this.path = path; this.hover = null; this.overlay?.replaceChildren();
-      if (this.selected().length) queueMicrotask(() => { if (!this.disposed) this.clear(); });
+    const path = this.info()?.file?.path, selected = this.selected();
+    if (this.imageDocument && (update.docChanged || path !== this.path)) {
+      this.imageDocument = null;
+      this.images = [];
+    }
+    if (path !== this.path || ((this.hover !== null || selected.length || this.overlay?.firstChild) && !this.live())) {
+      this.path = path; this.hover = null;
+      if (this.overlay?.firstChild) this.overlay.replaceChildren();
+      if (selected.length) queueMicrotask(() => { if (!this.disposed && this.selected() === selected) this.clear(); });
+      return;
     }
     if (update.docChanged) this.hover = null;
-    this.paint();
+    if (update.docChanged || update.geometryChanged || update.viewportChanged || selected !== update.startState.field(gallerySelection, false)) this.paint();
   }
   docViewUpdate(): void {
-    if (this.enabled()) validateGalleryMarkup(this.view.contentDOM, true);
+    const root = this.view.contentDOM, gallery = '.callout[data-callout="gallery"]';
+    if (this.enabled() && (root.closest(gallery) || root.querySelector(gallery))) validateGalleryMarkup(root, true);
     this.paint();
   }
   refresh(): void {
+    if (this.hover === null && !this.selected().length && !this.overlay?.firstChild) return;
     if (!this.live() || this.view.dom.closest(".markdown-source-view")?.getClientRects().length === 0) this.clear();
     else this.paint();
   }
-  private imageAt(target: Element | null): ImageSpan | undefined {
-    const embed = target?.closest?.(".image-embed");
-    if (!embed || !this.view.contentDOM.contains(embed) || embed.closest('.callout[data-callout="gallery"],.markdown-embed')) return;
+  private imageAt(embed: Element): ImageSpan | undefined {
+    if (!this.view.contentDOM.contains(embed) || embed.closest('.callout[data-callout="gallery"],.markdown-embed')) return;
     try {
       const position = this.view.posAtDOM(embed), doc = this.view.state.doc;
       const line = doc.lineAt(Math.min(position, doc.length));
-      if (this.imageDocument !== doc) { this.imageDocument = doc; this.images = standaloneImages(doc.toString()); }
+      if (this.imageDocument !== doc) {
+        if (!parseImageLine(line.text)) return;
+        this.images = standaloneImages(doc.toString());
+        this.imageDocument = doc;
+      }
       const candidates = this.images.filter(image => image.from >= line.from && image.to <= line.to);
       const parent = embed.closest(".cm-line") ?? embed.parentElement;
       const siblings = Array.from(parent?.querySelectorAll(".image-embed") ?? []);
@@ -128,17 +141,22 @@ class GalleryEditor {
       } catch { /* Native menu remains available when a widget has no source position. */ }
       return;
     }
-    const image = this.imageAt(target); if (!image) return;
+    const embed = target.closest?.(".image-embed"), image = embed && this.imageAt(embed); if (!image) return;
     if (!this.selected().length) this.toggle(image);
     if (!this.selected().some(item => item.from === image.from)) return;
     this.controller.selectionMenu(Menu.forEvent(event), this);
   }
   paint(): void {
     if (!this.overlay || this.disposed) return;
-    if (!this.live()) { this.overlay.replaceChildren(); return; }
+    if ((this.hover === null && !this.selected().length) || !this.live()) {
+      if (this.overlay.firstChild) this.overlay.replaceChildren();
+      return;
+    }
     this.view.requestMeasure({ key: this,
       read: () => {
-        const host = this.view.dom.getBoundingClientRect(), viewport = this.view.scrollDOM.getBoundingClientRect(), chosen = this.selected();
+        const chosen = this.selected();
+        if ((this.hover === null && !chosen.length) || !this.live()) return [];
+        const host = this.view.dom.getBoundingClientRect(), viewport = this.view.scrollDOM.getBoundingClientRect();
         const boxes: ImageBox[] = [];
         for (const element of Array.from(this.view.contentDOM.querySelectorAll<HTMLElement>(".image-embed"))) {
           const image = this.imageAt(element); if (!image) continue;
@@ -151,7 +169,7 @@ class GalleryEditor {
         return boxes;
       },
       write: boxes => {
-        if (this.disposed || !this.live()) return;
+        if (this.disposed || (this.hover === null && !this.selected().length) || !this.live()) return;
         const overlay = this.overlay!; overlay.replaceChildren();
         for (const box of boxes) {
           const mark = ownedDiv(overlay.ownerDocument); mark.className = "echoink-gallery-image-control";
@@ -184,16 +202,36 @@ class GalleryEditor {
 export class GalleryController {
   readonly editors = new Set<GalleryEditor>();
   private readonly menus = new WeakSet<Menu>();
-  private readonly documents = new Map<Document, () => void>();
+  private readonly documents = new Map<Document, { theme: ReturnType<typeof observeCompanionTheme>; release(): void }>();
   constructor(private readonly plugin: GalleryHost) {}
   observeDocument(doc: Document): void {
-    if (!doc.defaultView?.closed && doc.body && !this.documents.has(doc)) this.documents.set(doc, observeGalleryMarkup(doc.body, () => readCompanionTheme(doc).gallery));
+    if (doc.defaultView?.closed || !doc.body || this.documents.has(doc)) return;
+    const win = doc.defaultView;
+    let stopMarkup: (() => void) | undefined;
+    const apply = ({ gallery }: { gallery: boolean }) => {
+      if (gallery && !stopMarkup) stopMarkup = observeGalleryMarkup(doc.body, () => theme.current().gallery);
+      else if (!gallery && stopMarkup) { stopMarkup(); stopMarkup = undefined; }
+      for (const editor of this.editors) if (editor.view.dom.ownerDocument === doc) editor.refresh();
+    };
+    const theme = observeCompanionTheme(doc, apply);
+    const release = () => {
+      stopMarkup?.(); theme.release();
+      win?.removeEventListener("pagehide", release);
+      this.documents.delete(doc);
+    };
+    this.documents.set(doc, { theme, release });
+    win?.addEventListener("pagehide", release, { once: true });
+    const current = theme.current();
+    if (current.gallery) stopMarkup = observeGalleryMarkup(doc.body, () => theme.current().gallery);
+  }
+  isGalleryEnabled(doc: Document): boolean {
+    this.observeDocument(doc);
+    return this.documents.get(doc)?.theme.current().gallery ?? false;
   }
   private syncDocuments(): void {
-    const active = new Set<Document>([this.plugin.app.workspace.containerEl.ownerDocument]);
-    this.plugin.app.workspace.iterateAllLeaves?.(leaf => active.add(leaf.view.containerEl.ownerDocument));
+    const active = workspaceDocuments(this.plugin.app.workspace);
     for (const editor of this.editors) active.add(editor.view.dom.ownerDocument);
-    for (const [doc, dispose] of this.documents) if (!active.has(doc) || doc.defaultView?.closed) { dispose(); this.documents.delete(doc); }
+    for (const [doc, binding] of this.documents) if (!active.has(doc) || doc.defaultView?.closed) binding.release();
     for (const doc of active) this.observeDocument(doc);
   }
   register(): void {
@@ -202,24 +240,26 @@ export class GalleryController {
     for (const [id, name, action] of [["insert-gallery", "插入图片组", "insert"], ["group-selected-images", "把选中的图片排成图片组", "group"], ["split-gallery", "拆开图片组", "split"]] as const) {
       this.plugin.addCommand({ id, name, editorCallback: (editor, info) => this.command(editor, info, action) });
     }
-    this.plugin.registerMarkdownPostProcessor(element => { if (readCompanionTheme(element.ownerDocument).gallery) validateGalleryMarkup(element); });
+    this.plugin.registerMarkdownPostProcessor(element => { if (this.isGalleryEnabled(element.ownerDocument)) validateGalleryMarkup(element); });
     this.plugin.registerEvent(this.plugin.app.workspace.on("css-change", () => {
-      for (const editor of this.editors) editor.refresh();
       this.syncDocuments();
-      for (const doc of this.documents.keys()) { if (readCompanionTheme(doc).gallery) validateGalleryMarkup(doc.body); else clearGalleryMarkup(doc.body); }
+      for (const binding of this.documents.values()) {
+        binding.theme.read();
+        binding.theme.schedule();
+      }
     }));
     this.plugin.registerEvent(this.plugin.app.workspace.on("layout-change", () => { this.syncDocuments(); for (const editor of this.editors) editor.refresh(); }));
     this.plugin.registerEvent(this.plugin.app.workspace.on("editor-menu", (menu, editor) => {
       const current = this.find(editor); if (!current?.enabled() || !editor.getSelection()) return;
       this.selectionMenu(menu, current, true);
     }));
-    this.plugin.register(() => { for (const dispose of this.documents.values()) dispose(); this.documents.clear(); for (const editor of [...this.editors]) editor.destroy(); });
+    this.plugin.register(() => { for (const binding of this.documents.values()) binding.release(); for (const editor of [...this.editors]) editor.destroy(); });
   }
   private find(editor: Editor): GalleryEditor | undefined { return [...this.editors].find(item => item.info()?.editor === editor); }
   private command(editor: Editor, _info: MarkdownFileInfo, action: Action): void {
     const current = this.find(editor);
     const doc = current?.view.dom.ownerDocument ?? this.plugin.app.workspace.containerEl.ownerDocument;
-    if (!readCompanionTheme(doc).gallery) { new Notice(GALLERY_THEME_REQUIRED); return; }
+    if (!this.isGalleryEnabled(doc)) { new Notice(GALLERY_THEME_REQUIRED); return; }
     if (!current) { new Notice("请先打开笔记编辑器"); return; }
     this.run(current, action);
   }
@@ -236,10 +276,10 @@ export class GalleryController {
     } catch (error) { new Notice(errorText(error, ["图片拼排未能完成。请重新选择图片后重试。", "The images could not be arranged. Select them again and try again."], this.plugin.settings.settingsLanguage)); }
   }
   selectionMenu(menu: Menu, current: GalleryEditor, textSelection = false): void {
-    const snapshot = current.view.state.doc.toString();
     if (this.menus.has(menu)) return; this.menus.add(menu);
+    const snapshot = current.view.state.doc.toString();
     const range = current.view.state.selection.main;
-    const count = textSelection ? imagesInSelection(current.view.state.doc.toString(), range.from, range.to).length : current.selected().length;
+    const count = textSelection ? imagesInSelection(snapshot, range.from, range.to).length : current.selected().length;
     if (!count) return;
     const add = (title: string, action: Action, disabled = false) => menu.addItem(item => item.setSection("echoink-gallery").setTitle(title).setIcon("images").setDisabled(disabled).onClick(() => { if (current.view.state.doc.toString() !== snapshot) { new Notice("图片内容已变化。请重新选择图片。"); return; } this.run(current, action, undefined, textSelection); }));
     if (count < 2) add("排成图片组 · 再选 1 张", "group", true);
@@ -248,11 +288,11 @@ export class GalleryController {
     else add("一组最多 3 张", "group", true);
   }
   groupMenu(menu: Menu, current: GalleryEditor, position: number): void {
+    if (this.menus.has(menu)) return; this.menus.add(menu);
     const snapshot = current.view.state.doc.toString();
     const run = (action: Action) => { if (current.view.state.doc.toString() !== snapshot) { new Notice("图片内容已变化。请重新选择图片。"); return; } this.run(current, action, position); };
-    if (this.menus.has(menu)) return; this.menus.add(menu);
     menu.addItem(item => item.setSection("echoink-gallery").setTitle("拆开图片组").setIcon("ungroup").onClick(() => run("split")));
-    const group = galleryAt(current.view.state.doc.toString(), position);
+    const group = galleryAt(snapshot, position);
     if (group?.valid && group.images.length === 3) menu.addItem(item => item.setSection("echoink-gallery").setTitle(group.row ? "改为一大两小" : "改为一排三张").setIcon("images").onClick(() => run(group.row ? "mosaic" : "row")));
   }
 }

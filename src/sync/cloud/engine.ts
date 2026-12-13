@@ -51,6 +51,7 @@ const BATCH_FILES = 64, BATCH_BYTES = 1_200_000;
 /** Stored hash of a synced folder marker (folders have no content). */
 const FOLDER_HASH = "folder";
 const parentOf = (path: string) => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+const casePathKey = (path: string) => path.normalize("NFC").toLowerCase();
 interface Prepared { path: string; entry: Entry; rev: number; hash: string; bytes: Uint8Array | null; blob: Uint8Array | null; generation: number; editedAt: number; meta?: string; folder?: boolean }
 export interface CloudSyncStatus {
   readonly phase: "idle" | "syncing" | "offline" | "rate-limited" | "error" | "read-only" | "stopped";
@@ -175,11 +176,17 @@ export class CloudSyncEngine {
     this.live?.close(); this.live = null; this.set({ phase: "stopped", retryAt: null, live: false, activePath: null, activeDirection: null });
   }
   scopeChanged(): void { if (!this.started) return; this.scanRequested = true; this.wake(); }
-  noteVaultChange(path: string, kind: "create" | "modify" | "delete" | "rename", oldPath?: string): void {
+  noteVaultChange(path: string, kind: "create" | "modify" | "delete" | "rename", oldPath?: string, isFile = false): void {
     if (!this.started) return;
     if (kind === "delete" || kind === "rename") {
       const removed = kind === "rename" ? oldPath : path;
-      if (removed) for (const [key, actual] of this.casePaths) if (actual === removed || actual.startsWith(`${removed}/`)) this.casePaths.delete(key);
+      if (removed && isFile) {
+        const key = casePathKey(removed);
+        if (this.casePaths.get(key) === removed) this.casePaths.delete(key);
+      } else if (removed) {
+        const prefix = `${removed}/`;
+        for (const [key, actual] of this.casePaths) if (actual === removed || actual.startsWith(prefix)) this.casePaths.delete(key);
+      }
     }
     if (kind !== "delete") {
       let current = ""; for (const part of path.split("/")) { current = current ? `${current}/${part}` : part; this.indexPath(current); }
@@ -245,7 +252,7 @@ export class CloudSyncEngine {
     this.activeEpoch();
     this.state = emptyState(epoch); this.dirty.clear(); this.tokenPaths.clear(); this.scanRequested = true; this.replayRequested = false; this.publishBlocked(); await this.saveState();
   }
-  private indexPath(path: string): void { this.casePaths.set(path.normalize("NFC").toLowerCase(), path); }
+  private indexPath(path: string): void { this.casePaths.set(casePathKey(path), path); }
   private async scanLocal(): Promise<void> {
     this.casePaths.clear(); const present = new Set<string>(), folders = new Set<string>();
     const walk = async (folder: string): Promise<void> => {
@@ -480,7 +487,7 @@ export class CloudSyncEngine {
   private casePath(path: string): string {
     if (!this.options.caseInsensitivePaths) return path;
     let resolved = "";
-    for (const part of path.split("/")) { const candidate = resolved ? `${resolved}/${part}` : part; resolved = this.casePaths.get(candidate.normalize("NFC").toLowerCase()) ?? candidate; }
+    for (const part of path.split("/")) { const candidate = resolved ? `${resolved}/${part}` : part; resolved = this.casePaths.get(casePathKey(candidate)) ?? candidate; }
     return resolved;
   }
   private async apply(change: CloudChange, replaying = false): Promise<void> {

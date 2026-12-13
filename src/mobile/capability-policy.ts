@@ -233,7 +233,7 @@ export function createScopedMobileBodySearch(app: App, bindings: () => Knowledge
   const scoped: KnowledgeBodySearchPort = {
     allowsPath: path => { current(); return policy.canReadPath(path) && body.allowsPath(path); },
     scopeKey: () => { current(); return JSON.stringify([signature, body.scopeKey()]); },
-    invalidate: path => body.invalidate(path),
+    invalidate: (path, entry) => body.invalidate(path, entry),
     dispose: () => { if (!disposed) { disposed = true; body.dispose(); } },
     async search(request) {
       const before = current(); policy.assertTool("task_update");

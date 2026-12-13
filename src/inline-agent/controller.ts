@@ -1,7 +1,7 @@
 import { userFacingErrorText } from "../core/error-copy";
 import { ownedEl, ownedDiv } from "../ui/owned-dom";
 import { getDesktopPath } from "../platform/desktop-paths";
-import { Annotation, StateEffect, StateField, Transaction, type EditorState } from "@codemirror/state";
+import { Annotation, StateEffect, StateField, Transaction, type EditorState, type Text } from "@codemirror/state";
 import { isolateHistory } from "@codemirror/commands";
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet } from "@codemirror/view";
 import * as Obsidian from "obsidian";
@@ -25,6 +25,24 @@ const path = getDesktopPath();
 export const inlineSystemEdit = Annotation.define<string>();
 const redraw = StateEffect.define<null>();
 const statePath = (state: EditorState): string | undefined => state.field(Obsidian.editorInfoField, false)?.file?.path;
+const livePreview = (state: EditorState): boolean => state.field(Obsidian.editorLivePreviewField, false) === true && state.facet(EditorView.editable);
+interface RequestEditorState { path: string | undefined; live: boolean; hasMarkers: boolean; decorations: DecorationSet }
+
+function containsMarker(doc: Text, from?: number, to?: number): boolean {
+  const pattern = markerPattern(), lines = doc.iterLines(from, to);
+  while (!lines.next().done) if (pattern.test(lines.value)) return true;
+  return false;
+}
+
+function changedLinesContainMarker(tr: Transaction): boolean {
+  const doc = tr.newDoc;
+  let found = false;
+  tr.changes.iterChangedRanges((_from, _to, from, to) => {
+    // A deletion can join the halves of a marker, so check the complete boundary lines.
+    if (!found) found = containsMarker(doc, doc.lineAt(from).number, doc.lineAt(to).number + 1);
+  });
+  return found;
+}
 
 /** Consume a control/target's own line break only when that line has no other prose. */
 export function inlineDisplayRange(state: EditorState, span: TextSpan): TextSpan {
@@ -47,21 +65,17 @@ export class InlineAgentController {
   private editors = new Set<EditorView>();
   private redrawQueued = false;
   private disposed = false;
-  private readonly field: StateField<DecorationSet>;
+  private readonly field: StateField<RequestEditorState>;
   private constructor(readonly plugin: CodexForObsidianPlugin, vaultId: string, file: string) {
     this.service = new InlineRequestService(vaultId, new FileInlineRepository(file, vaultId), {
       assertCanGenerate: () => requireInlineGeneration(plugin),
       editor: notePath => this.editor(notePath), changed: () => { this.refresh(); for (const listener of this.listeners) listener(); }, report: error => this.report(error)
     });
     this.runtime = new InlineAgentRuntimeController(plugin, this.service, { editor: notePath => this.editor(notePath), openTask: id => this.openTask(id) });
-    this.field = StateField.define<DecorationSet>({
-      create: state => { const filePath = statePath(state); if (filePath) this.service.reconcile(filePath, state.doc.toString()); return this.decorations(state); },
-      update: (_value, tr) => {
-        const filePath = statePath(tr.state);
-        if (filePath && tr.docChanged) this.service.observe(filePath, tr.changes, tr.startState.doc.toString(), tr.state.doc.toString(), tr.annotation(inlineSystemEdit));
-        return this.decorations(tr.state);
-      },
-      provide: field => EditorView.decorations.from(field)
+    this.field = StateField.define<RequestEditorState>({
+      create: state => this.editorState(state),
+      update: (value, tr) => this.editorState(tr.state, value, tr),
+      provide: field => EditorView.decorations.from(field, value => value.decorations)
     });
   }
   static async create(plugin: CodexForObsidianPlugin): Promise<InlineAgentController> {
@@ -126,17 +140,39 @@ export class InlineAgentController {
     if (!task || task.status === "deleted" || task.agentId !== input.agentId) throw new Error("来源任务或管家已变化。");
     return await this.service.stageProposal(input);
   }
-  private decorations(state: EditorState): DecorationSet {
+  private editorState(state: EditorState, previous?: RequestEditorState, tr?: Transaction): RequestEditorState {
+    const filePath = statePath(state), live = !!filePath && livePreview(state);
+    const sameFile = previous?.path === filePath;
+    if (previous && sameFile && previous.live === live && !tr?.docChanged && !tr?.effects.some(effect => effect.is(redraw))) return previous;
+    const hasRequests = !!filePath && this.service.hasRequests(filePath);
+    let document: string | undefined;
+    const read = () => document ??= state.doc.toString();
+    if (filePath && hasRequests) {
+      if (!previous || !sameFile) this.service.reconcile(filePath, read());
+      else if (tr?.docChanged) this.service.observe(filePath, tr.changes, tr.startState.doc.toString(), read(), tr.annotation(inlineSystemEdit));
+    }
+    if (!live) return { path: filePath, live, hasMarkers: false, decorations: Decoration.none };
+    const mayHaveMarkers = previous?.live
+      ? previous.hasMarkers || !!tr?.docChanged && changedLinesContainMarker(tr)
+      : containsMarker(state.doc);
+    const markers = mayHaveMarkers ? [...read().matchAll(markerPattern())] : [];
+    const decorations = hasRequests || markers.length ? this.decorations(state, read(), markers) : Decoration.none;
+    return { path: filePath, live, hasMarkers: markers.length > 0, decorations };
+  }
+  private decorations(state: EditorState, document?: string, markers?: readonly RegExpExecArray[]): DecorationSet {
     const filePath = statePath(state);
-    if (!filePath || state.field(Obsidian.editorLivePreviewField, false) !== true || state.facet(EditorView.editable) === false) return Decoration.none;
-    const document = state.doc.toString(), ranges: ReturnType<Decoration["range"]>[] = [];
+    if (!filePath || !livePreview(state)) return Decoration.none;
+    document ??= state.doc.toString();
+    markers ??= [...document.matchAll(markerPattern())];
+    const ranges: ReturnType<Decoration["range"]>[] = [];
     const records = this.service.list(filePath), known = new Map(records.map(r => [r.id, r]));
-    const markers = [...document.matchAll(markerPattern())], counts = new Map<string, number>();
+    const counts = new Map<string, number>(), controls = new Map<string, ReturnType<typeof locateInstruction>>();
     for (const match of markers) counts.set(match[1], (counts.get(match[1]) ?? 0) + 1);
     for (const r of records) {
       if ((counts.get(r.id) ?? 0) > 1) continue;
       if (!["thinking", "clarifying", "queued", "failed", "pending", "conflict", "interrupted", "save_failed", "saving"].includes(r.status)) continue;
       const control = locateInstruction(document, r);
+      controls.set(r.id, control);
       if (!control && !["saving", "save_failed"].includes(r.status)) continue;
       if (control && ["thinking", "clarifying", "queued", "interrupted", "failed"].includes(r.status)) {
         const display = inlineDisplayRange(state, control);
@@ -156,7 +192,7 @@ export class InlineAgentController {
     }
     for (const match of markers) {
       const request = known.get(match[1]), duplicate = (counts.get(match[1]) ?? 0) > 1;
-      if (!request || duplicate || request.status === "missing" || !locateInstruction(document, request)) {
+      if (!request || duplicate || request.status === "missing" || !(controls.has(request.id) ? controls.get(request.id) : locateInstruction(document, request))) {
         const message = !request ? "任务记录未同步" : duplicate ? "正文编号重复，位置已失效" : request.error ?? "正文位置已失效";
         ranges.push(Decoration.replace({ widget: new MissingRecordWidget(message, request ? this : undefined, request?.taskId), inclusive: false }).range(match.index, match.index + match[0].length));
       }

@@ -9,8 +9,9 @@ import { getDesktopPath } from "../platform/desktop-paths";
 import { emptyArrayOnMissingPathOrWarn } from "../core/error-handling";
 import type { KnowledgeBaseHealthHistoryEntry, KnowledgeBaseMaintenanceHistoryEntry, KnowledgeBaseMaintenanceMode, KnowledgeBaseSettings } from "../settings/settings";
 import { rawDigestStateLabel } from "./digest-status";
-import { createKnowledgeBaseIoBudget, type KnowledgeBaseIoBudget } from "./io-budget";
-import { isKnowledgeMaintenanceSourcePath, matchesRawDigest, rawDigestFingerprints, rawDigestRecordFromMarkdown, rawDigestRecordIsTrusted, readRawDigestRegistry, type RawDigestFingerprints, type RawDigestFrontmatterRecord, type RawDigestRegistryEntry } from "./raw-digest";
+import { fileSummaryBatches } from "./file-summary-batches";
+import { createKnowledgeBaseIoBudget, shouldReadKnowledgeBaseFileContent, type KnowledgeBaseIoBudget } from "./io-budget";
+import { isKnowledgeMaintenanceSourcePath, matchesRawDigest, rawDigestFingerprints, rawDigestRecordFromText, rawDigestRecordIsTrusted, readRawDigestRegistry, type RawDigestFingerprints, type RawDigestFrontmatterRecord, type RawDigestRegistryEntry } from "./raw-digest";
 import { readKnowledgeBaseTrackerHints } from "./tracker";
 import type { KnowledgeBaseRawDigestState, KnowledgeBaseRawDigestStatus, KnowledgeBaseRunCompletion } from "./types";
 import { isMissingPathError, exists, normalizeSlashes, walkFiles } from "./utils";
@@ -225,10 +226,12 @@ export async function buildKnowledgeBaseDashboardSnapshot(vaultPath: string, set
     rawSourceFiles,
     processedSources,
     registry.entries,
-    createKnowledgeBaseIoBudget({
-      maxFileBytes: options.maxRawFingerprintBytes,
-      maxTotalBytes: options.maxTotalRawFingerprintBytes
-    }), fingerprintCoverage, latestSources
+    options.maxRawFingerprintBytes === undefined && options.maxTotalRawFingerprintBytes === undefined
+      ? undefined
+      : createKnowledgeBaseIoBudget({
+        maxFileBytes: options.maxRawFingerprintBytes ?? Number.MAX_SAFE_INTEGER,
+        maxTotalBytes: options.maxTotalRawFingerprintBytes ?? Number.MAX_SAFE_INTEGER
+      }), fingerprintCoverage, latestSources
   );
   const trackerHints = bindings ? { paths: new Set<string>(), updatedAt: 0 } : await readKnowledgeBaseTrackerHints(vaultPath, trackerPath, rawContentFiles, true).catch(() => {
     readErrors.push(trackerPath);
@@ -454,25 +457,32 @@ async function attachRawFingerprints(
   files: KnowledgeBaseDashboardFile[],
   processed: Record<string, { size: number; mtime: number; fingerprint?: string }>,
   registryEntries: Record<string, RawDigestRegistryEntry>,
-  budget: KnowledgeBaseIoBudget,
+  budget: KnowledgeBaseIoBudget | undefined,
   coverage: { limited: number; failed: number },
   maintenance: ReadonlyMap<string, KnowledgeMaintenanceRecord["sources"][number]>
 ): Promise<KnowledgeBaseDashboardFile[]> {
   const result: KnowledgeBaseDashboardFile[] = [];
-  for (const file of files) {
+  const read = async (file: KnowledgeBaseDashboardFile): Promise<KnowledgeBaseDashboardFile> => {
+    // Only an explicitly requested partial snapshot has a total read limit.
+    // Normal dashboards still include every file, including large notes.
+    if (budget && !shouldReadKnowledgeBaseFileContent(file, budget).ok) {
+      coverage.limited++;
+      return file;
+    }
     const content = await fsp.readFile(path.join(vaultPath, file.path)).catch(() => { coverage.failed += 1; return null; });
+    if (!content) return { ...file, refinementState: "pending" };
+    const text = content.toString("utf8");
     let fingerprints: RawDigestFingerprints | undefined;
-    const state = content === null ? "pending" : maintenanceSourceState(content.toString("utf8"), { fingerprints: () => fingerprints = rawDigestFingerprints(file.path, content), registry: registryEntries[file.path], maintenance: maintenance.get(file.path), previous: processed[file.path] });
-    result.push({
+    const state = maintenanceSourceState(text, { fingerprints: () => fingerprints = rawDigestFingerprints(file.path, content), registry: registryEntries[file.path], maintenance: maintenance.get(file.path), previous: processed[file.path] });
+    return {
       ...file,
       ...(fingerprints ? { fingerprint: fingerprints[0], ...(fingerprints[1] ? { originalFingerprint: fingerprints[1] } : {}) } : {}),
       refinementState: state,
-      ...(content !== null ? {
-        refinementProcessed: state === "digested",
-        rawDigest: rawDigestRecordFromMarkdown(content)
-      } : {})
-    });
-  }
+      refinementProcessed: state === "digested",
+      rawDigest: rawDigestRecordFromText(text)
+    };
+  };
+  for await (const batch of fileSummaryBatches(files, read)) result.push(...batch);
   return result;
 }
 

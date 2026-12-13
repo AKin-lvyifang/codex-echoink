@@ -1,4 +1,4 @@
-import { TFile, WorkspaceLeaf } from "obsidian";
+import { TFile, TFolder, WorkspaceLeaf } from "obsidian";
 import { EchoInkHomeView } from "../home/home-view";
 import { EchoInkViewService } from "../plugin/view-service";
 import { homeWorkspaceMarkup } from "../home/home-workspace-template";
@@ -10,6 +10,7 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { HomeActivityService } from "../home/home-activity-service";
+import { HOME_ACTIVITY_TOUCH_LIMIT, HomeActivityCore, homeActivityDate } from "../home/home-activity-core";
 import { buildKnowledgeBaseDashboardSnapshot } from "../knowledge-base/dashboard";
 import { DEFAULT_SETTINGS, normalizeSettingsData } from "../settings/settings";
 import { recordProductionMaintenanceTerminal } from "../plugin/knowledge-maintenance-history";
@@ -21,7 +22,7 @@ export async function runHomeWorkspaceDataTests(): Promise<void> {
   assert.match(homeWorkspaceMarkup("en"), /What stayed with you this week/);
   assert.match(homeWorkspaceMarkup("en"), /About activity/);
   assert.doesNotMatch(homeWorkspaceMarkup("en"), /这一周，留下的足迹|了解足迹记录/);
-  const root = await fsp.mkdtemp(path.join(os.tmpdir(), "echoink-home-data-"));
+  const root = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), "echoink-home-data-")));
   try {
     let now = new Date(2026, 8, 6, 10).getTime();
     const file = path.join(root, "plugin", "home-activity.json");
@@ -46,27 +47,64 @@ export async function runHomeWorkspaceDataTests(): Promise<void> {
     await activity.dispose();
     const restored = new HomeActivityService(file, () => now);
     await restored.initialize();
+    assert.deepEqual(restored.snapshot().touches ?? [], [], "legacy activity does not backfill hourly history");
     const before = restored.snapshot().events.map((e) => ({ ...e }));
     restored.restoreOpen("inbox/a.md");
     restored.open("inbox/a.md");
     assert.deepEqual(restored.snapshot().events, before, "reload is not a reopen");
+    restored.touch("inbox/a.md");
+    now += 1000;
+    restored.touch("inbox/a.md");
+    assert.equal(restored.snapshot().touches?.length, 1, "same note and hour have one entry");
+    assert.equal(restored.snapshot().touches?.[0].at, now);
     now += 86_400_000;
+    restored.touch("inbox/a.md");
+    assert.equal(restored.snapshot().touches?.length, 2, "a new day gets its own entry");
     restored.open(null); restored.open("inbox/a.md");
     assert.equal(restored.snapshot().events.filter((e) => e.kind === "reopened").length, 2);
     restored.rename("inbox", "notes");
+    assert(restored.snapshot().touches?.every(touch => touch.path === "notes/a.md"));
     assert(restored.snapshot().events.every((e) => e.path === "notes/a.md"));
     restored.delete("notes/a.md");
     assert.equal(restored.snapshot().events.length, 0);
+    assert.deepEqual(restored.snapshot().touches ?? [], []);
+    restored.touch("notes/kept.md");
     await restored.dispose();
+    await activityPathChanges();
+    const aged = new HomeActivityService(file, () => now + 401 * 86_400_000);
+    await aged.initialize();
+    assert.deepEqual(aged.snapshot().touches ?? [], [], "hourly evidence older than 400 days is pruned");
+    await aged.dispose();
 
     const settings = structuredClone(DEFAULT_SETTINGS.knowledgeBase);
+    const cappedFile = path.join(root, "plugin", "hourly-cap.json");
+    const date = homeActivityDate(now);
+    const hourly = Array.from({ length: HOME_ACTIVITY_TOUCH_LIMIT + 1 }, (_, i) => ({
+      path: `notes/${i}.md`, at: now - (HOME_ACTIVITY_TOUCH_LIMIT - i), date, hour: new Date(now).getHours()
+    }));
+    await fsp.writeFile(cappedFile, JSON.stringify({ version: 1, startedAt: now - 86_400_000, opened: [], events: [], touches: hourly.reverse() }));
+    const capped = new HomeActivityService(cappedFile, () => now);
+    await capped.initialize();
+    assert.equal(capped.snapshot(false).touches, undefined, "normal history does not load hourly records");
+    const touches = capped.snapshot().touches!;
+    assert.equal(touches.length, HOME_ACTIVITY_TOUCH_LIMIT);
+    assert.equal(touches[0].path, "notes/1.md", "legacy unordered records keep the newest touches");
+    capped.rename("notes/1.md", "notes/old.md", true);
+    capped.touch("notes/fresh.md");
+    assert.ok(!capped.snapshot().touches?.some(t => t.path === "notes/old.md"), "a rename does not make an old edit recent");
+    assert.equal(capped.snapshot().touches?.length, HOME_ACTIVITY_TOUCH_LIMIT);
+    assert.equal(capped.snapshot().touches?.at(-1)?.path, "notes/fresh.md");
+    await capped.dispose();
+    assert.equal(JSON.parse(await fsp.readFile(cappedFile, "utf8")).touches.length, HOME_ACTIVITY_TOUCH_LIMIT);
+
     let snapshot = await buildKnowledgeBaseDashboardSnapshot(root, settings);
     assert.equal(snapshot.health.assessment, "uninitialized");
     assert.equal(snapshot.checkFreshness.status, "missing");
     for (const folder of ["raw", "wiki", "outputs", "inbox"]) await fsp.mkdir(path.join(root, folder));
     await fsp.writeFile(path.join(root, "wiki/index.md"), "# Index");
     await fsp.writeFile(path.join(root, "outputs/.ingest-tracker.md"), "# Tracker\n- raw/a.md");
-    await fsp.writeFile(path.join(root, "raw/a.md"), "# Source");
+    // A tracker mention alone no longer implies calibration. Use the current source state.
+    await fsp.writeFile(path.join(root, "raw/a.md"), "---\n提炼状态: 待校准\n---\n# Source");
     snapshot = await buildKnowledgeBaseDashboardSnapshot(root, settings);
     assert.equal(snapshot.health.assessment, "local-structure", "real structure is assessable without a historical initialization flag");
     assert.equal(snapshot.health.score, 96);
@@ -133,10 +171,19 @@ export async function runHomeWorkspaceDataTests(): Promise<void> {
     const port = new ProductionPiKnowledgeMaintenanceToolPort({ vaultRootPath: root, privateKnowledgeRootPath: path.join(root, "private"), vaultId: "vault", userId: "user", deviceId: "device", domainService: {} as never, onTerminal: (event) => { received.push(event); } });
     const aborted = new AbortController(); aborted.abort();
     const input = { vaultId: "vault", conversationId: "conversation", piSessionId: "session", productRunId: "run", toolCallId: "cancel", request: "/maintain", mode: "maintain" as const, signal: aborted.signal };
-    assert.equal((await port.execute(input)).status, "cancelled");
-    assert.equal(received[0]?.result.status, "cancelled");
-    await port.execute({ ...input, signal: undefined, toolCallId: "invalid" });
-    assert.equal(received[1]?.result.maintenanceResult?.status, "failed");
+    try {
+      const stopped = await port.execute({ ...input, p1: { stage: "resume" } });
+      assert.equal(stopped.status, "cancelled");
+      const invalid = await port.execute({ ...input, signal: undefined, toolCallId: "invalid" });
+      assert.equal(invalid.status, "failed");
+      assert.equal(invalid.errorCode, "proposal_invalid");
+      assert.equal(received.length, 0, "cancelled before starting and invalid requests create no maintenance records");
+      const skipped = await port.execute({ ...input, signal: undefined, toolCallId: "skip", sourcePaths: ["raw/a.md"],
+        p1: { stage: "skip", skip: { sourcePath: "raw/a.md", reason: "Already reviewed" } } });
+      assert.ok(skipped.recordId && skipped.maintenanceResult, skipped.message);
+      assert.equal(received.length, 1);
+      assert.equal(received[0].result.recordId, skipped.recordId);
+    } finally { await port.dispose(); }
     await assertInboxAndSearch();
     await assertDerivedDiaryNotesStayOutOfHome();
     await assertHomeCaptureAndPendingSearch();
@@ -144,6 +191,48 @@ export async function runHomeWorkspaceDataTests(): Promise<void> {
     await assertHomeProgressiveLoading();
     console.log("Home activity, health evidence, search, empty Inbox and maintenance terminal: PASS");
   } finally { await fsp.rm(root, { recursive: true, force: true }); }
+}
+
+async function activityPathChanges(): Promise<void> {
+  const first = new Date(2026, 9, 18, 12).getTime(), second = first + 86_400_000;
+  const source = "notes/source.md", target = "notes/target.md";
+  const event = (path: string, at: number) => ({ path, at, date: homeActivityDate(at), kind: "modified" });
+  const hour = (path: string, at: number) => ({ path, at, date: homeActivityDate(at), hour: new Date(at).getHours() });
+  const data = { version: 1, startedAt: first - 1, opened: [source, target],
+    touches: [hour(source, first + 2), hour(target, first), hour(target, second), hour("orphan/test.md", first)], events: [
+    event(source, first + 2), event(target, first), event(target, second), event("folder.md/child.md", second)
+  ] };
+  let writes = 0;
+  const activity = new HomeActivityCore({ read: async () => JSON.stringify(data), write: async () => { writes++; } }, () => second + 2);
+  await activity.initialize();
+  activity.restoreOpen(source);
+  activity.rename(source, target, true);
+  activity.open(target);
+  assert.deepEqual(activity.snapshot().touches?.filter(t => t.path === target).map(t => t.at), [first + 2, second]);
+  activity.rename("orphan", "newParent");
+  assert.ok(activity.snapshot().touches?.some(t => t.path === "newParent/test.md"));
+  activity.delete("newParent/test.md", true);
+  assert.equal(activity.snapshot().touches?.length, 2);
+  const combined = activity.snapshot().events.filter(item => item.path === target);
+  assert.deepEqual(combined.map(item => item.at), [second, first + 2], "only the latest same-day collision replaces the original destination");
+  assert.ok(combined.every(item => item.kind === "modified"), "renaming the current file does not reopen it");
+  activity.delete("folder.md", true);
+  assert.ok(activity.snapshot().events.some(item => item.path === "folder.md/child.md"), "only an actual directory event moves descendants");
+  activity.rename("folder.md", "moved", false);
+  assert.ok(activity.snapshot().events.some(item => item.path === "moved/child.md"));
+  activity.rename(target, "notes/target.pdf", true);
+  assert.equal(activity.snapshot().events.some(item => item.path === target), false);
+  assert.deepEqual(activity.snapshot().touches ?? [], []);
+  activity.rename("notes/target.pdf", target, true);
+  activity.open(target);
+  assert.equal(activity.snapshot().events.some(item => item.path === target), false, "an attachment renamed back to Markdown does not inherit deleted note activity");
+  await activity.flush();
+  const before = writes;
+  activity.delete("moved", false);
+  assert.equal(activity.snapshot().events.length, 0);
+  await activity.flush();
+  assert.equal(writes, before + 1);
+  await activity.dispose();
 }
 
 async function assertHomeProgressiveLoading(): Promise<void> {
@@ -155,10 +244,10 @@ async function assertHomeProgressiveLoading(): Promise<void> {
   };
   const create = () => {
     const timers = new Map<number, () => void>();
-    const listeners = new Map<string, () => void>();
+    const listeners = new Map<string, (file: { path: string }) => void>();
     const fields = new Map<string, { text: string; setText(value: string): void; removeAttribute(): void; querySelector(): HTMLElement | null }>();
     const dataLoads: ReturnType<typeof deferred<any>>[] = [];
-    const healthLoads: ReturnType<typeof deferred<any>>[] = [];
+    const health = { score: 12, fail: false, reads: 0 };
     const renders: string[] = [];
     let nextTimer = 0;
     let active = false;
@@ -168,10 +257,11 @@ async function assertHomeProgressiveLoading(): Promise<void> {
       internalPlugins: { plugins: { "daily-notes": { instance: { options: daily } } } },
       vault: {
         getRoot: () => ({ children: [{ path: "journal" }, { path: "templates" }] }),
-        on: (event: string, callback: () => void) => { listeners.set(event, callback); return {}; }
+        getAbstractFileByPath: (path: string) => ["journal", "templates", "Daily"].includes(path) ? new TFolder() : null,
+        on: (event: string, callback: (file: { path: string }) => void) => { listeners.set(event, callback); return {}; }
       },
       workspace: {
-        on: () => ({}),
+        on: () => ({}), offref() {},
         rightSplit: { collapsed: true },
         getLeavesOfType: () => active ? [leaf] : [],
         getLeaf: () => leaf,
@@ -182,14 +272,17 @@ async function assertHomeProgressiveLoading(): Promise<void> {
       app, settings: structuredClone(DEFAULT_SETTINGS),
       homeActivity: { subscribe: () => () => undefined },
       getTodoStore: () => ({ subscribe: () => () => undefined }),
-      getKnowledgeSurfaceService: () => ({ getDashboardSnapshot: () => {
-        const load = deferred<any>(); healthLoads.push(load); return load.promise;
+      getKnowledgeSurfaceService: () => ({ getHealthSnapshot: () => {
+        health.reads++;
+        if (health.fail) throw new Error("health unavailable");
+        return { score: health.score };
       } })
     };
     const view = new EchoInkHomeView(leaf, plugin as never) as any;
     view.register = () => undefined;
     view.app = app;
     view.contentEl = {
+      addEventListener() {}, removeEventListener() {},
       addClass: () => undefined, removeClass: () => undefined, empty: () => undefined,
       ownerDocument: { hidden: false, hasFocus: () => true, addEventListener() {}, removeEventListener() {}, defaultView: {
         addEventListener() {}, removeEventListener() {},
@@ -202,7 +295,7 @@ async function assertHomeProgressiveLoading(): Promise<void> {
       if (!fields.has(name)) fields.set(name, { text: "", setText(value) { this.text = value; }, removeAttribute() {}, querySelector: () => null });
       return fields.get(name)!;
     };
-    for (const method of ["renderShell", "renderRecent", "renderActivity", "renderCalendar", "renderEntries", "renderTodos", "renderHealth", "renderDataPlaceholders", "applyModuleVisibility"]) {
+    for (const method of ["renderShell", "renderDailyExpression", "renderRecent", "renderActivity", "renderCalendar", "renderEntries", "renderTodos", "renderHealth", "renderDataPlaceholders", "applyModuleVisibility"]) {
       view[method] = () => renders.push(method);
     }
     view.dataService = { build: () => {
@@ -217,7 +310,7 @@ async function assertHomeProgressiveLoading(): Promise<void> {
       const [id, callback] = timers.entries().next().value!;
       timers.delete(id); callback(); return flight;
     };
-    return { view, service: new EchoInkViewService(plugin as never), timers, listeners, fields, dataLoads, healthLoads, renders, daily, runScheduled };
+    return { view, service: new EchoInkViewService(plugin as never), timers, listeners, fields, dataLoads, health, renders, daily, runScheduled };
   };
   const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
   const fixture = create();
@@ -226,6 +319,7 @@ async function assertHomeProgressiveLoading(): Promise<void> {
   await fixture.service.activateHomeView();
   await fixture.service.activateHomeView();
   assert.equal(fixture.dataLoads.length, 0);
+  assert.equal(fixture.health.reads, 0);
   assert.equal(fixture.renders.filter((name) => name === "renderShell").length, 1);
   const first = fixture.runScheduled();
   const firstData = { records: [{ path: "wiki/first.md" }] };
@@ -234,53 +328,53 @@ async function assertHomeProgressiveLoading(): Promise<void> {
   assert.equal(fixture.view.data, firstData);
   assert(fixture.renders.includes("renderRecent"));
   assert(fixture.renders.includes("renderCalendar"));
-  assert.equal(fixture.view.healthLoading, true, "notes and calendar render while health is still pending");
+  assert.equal(fixture.view.healthLoading, false);
+  assert.equal(fixture.view.health.score, 12);
   await fixture.service.activateHomeView();
   assert.equal(fixture.timers.size, 0, "revealing unchanged content does not restart the scan");
 
+  fixture.health.score = 88;
   fixture.daily.folder = "Daily";
   await fixture.service.activateHomeView();
   const second = fixture.runScheduled();
   const secondData = { records: [{ path: "Daily/today.md" }] };
   fixture.dataLoads[1].resolve(secondData);
-  fixture.healthLoads[1].resolve({ health: { score: 88 } });
   await second;
   const recentRenders = fixture.renders.filter((name) => name === "renderRecent").length;
-  fixture.healthLoads[0].resolve({ health: { score: 12 } });
   await first;
-  assert.equal(fixture.view.snapshot.health.score, 88, "late health data cannot replace a newer refresh");
+  assert.equal(fixture.view.health.score, 88, "the latest health snapshot is used on return");
+  fixture.health.score = 12;
+  await fixture.view.refreshHealth(fixture.view.refreshVersion - 1);
+  assert.equal(fixture.view.health.score, 88);
   assert.equal(fixture.view.data, secondData, "native journal changes are reflected on return");
   assert.equal(fixture.renders.filter((name) => name === "renderRecent").length, recentRenders,
     "health updates leave the current note/calendar DOM alone");
 
-  fixture.listeners.get("modify")!(); fixture.listeners.get("modify")!();
+  fixture.listeners.get("modify")!({ path: "Daily/today.md" }); fixture.listeners.get("modify")!({ path: "Daily/today.md" });
   const third = fixture.runScheduled();
   await fixture.view.onClose();
   const renderedBeforeClose = fixture.renders.length;
   fixture.dataLoads[2].resolve(firstData);
-  fixture.healthLoads[2].resolve({ health: { score: 99 } });
   await third;
   assert.equal(fixture.renders.length, renderedBeforeClose, "pending work never renders into a closed home");
 
   const failure = create();
   await failure.service.activateHomeView();
+  failure.health.fail = true;
   const failedLoad = failure.runScheduled();
   failure.dataLoads[0].resolve(firstData);
-  failure.healthLoads[0].reject(new Error("health unavailable"));
   await failedLoad;
   assert.equal(failure.view.data, firstData, "a health failure does not discard usable notes");
   assert.equal(failure.view.healthLoading, false);
-  assert.equal(failure.view.snapshot, null);
+  assert.equal(failure.view.health, null);
   const failedNotes = failure.view.refresh();
   failure.dataLoads[1].reject(new Error("notes unavailable"));
-  failure.healthLoads[1].resolve(null);
   await failedNotes;
   assert.match(failure.fields.get("recent-subtitle")!.text, /笔记读取失败/u);
   assert(!failure.renders.includes("renderDataPlaceholders"), "refresh failure preserves already rendered notes");
   failure.fields.get("recent-notes")!.querySelector = () => ({}) as HTMLElement;
   const failedLanguage = failure.view.refreshLanguage();
   failure.dataLoads[2].reject(new Error("notes unavailable after rebuilding the shell"));
-  failure.healthLoads[2].resolve(null);
   await failedLanguage;
   assert(failure.renders.includes("renderDataPlaceholders"), "a rebuilt shell exits loading even if earlier data is cached");
   await failure.view.onClose();
@@ -289,7 +383,6 @@ async function assertHomeProgressiveLoading(): Promise<void> {
   invalidSettings.daily.folder = "../outside";
   await invalidSettings.service.activateHomeView();
   const invalidLoad = invalidSettings.runScheduled();
-  invalidSettings.healthLoads[0].resolve(null);
   await invalidLoad;
   assert.equal(invalidSettings.dataLoads.length, 0);
   assert.match(invalidSettings.fields.get("recent-subtitle")!.text, /笔记读取失败/u);
@@ -298,13 +391,11 @@ async function assertHomeProgressiveLoading(): Promise<void> {
   await invalidSettings.service.activateHomeView();
   const recoveredLoad = invalidSettings.runScheduled();
   invalidSettings.dataLoads[0].resolve(firstData);
-  invalidSettings.healthLoads[1].resolve(null);
   await recoveredLoad;
   assert.equal(invalidSettings.view.data, firstData);
   invalidSettings.daily.folder = "../outside";
   await invalidSettings.service.activateHomeView();
   const invalidReturn = invalidSettings.runScheduled();
-  invalidSettings.healthLoads[2].resolve(null);
   await invalidReturn;
   assert.equal(invalidSettings.view.data, firstData, "invalid settings on return preserve the last usable notes and do not block navigation");
   await invalidSettings.view.onClose();

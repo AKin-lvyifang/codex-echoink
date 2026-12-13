@@ -117,21 +117,51 @@ export function findMaintenanceDomainMap(
   existing: readonly MaintenanceWikiDocument[],
   root: string
 ): string {
-  const owners = existing.filter(document => document.content.includes(markerPrefix) && readMaintenanceDomainBlocks(document.content).some(block => identity(block.domain) === identity(domain)));
-  if (owners.length > 1) throw new Error(`领域 ${domain} 存在多个领域区块，保留原文，请先选择地图。`);
-  if (owners.length) return owners[0].path;
-  const filename = `${safeDomain(domain)}索引.md`;
-  const named = existing.filter(document => identity(basename(document.path)) === identity(filename));
-  if (named.length > 1) throw new Error(`领域 ${domain} 有多个同名索引，需明确目标。`);
-  if (named.length === 1) return named[0].path;
-  const directories = entries.map(entry => parent(entry.path));
-  const indexes = existing.filter(document => identity(basename(document.path)) === "index.md" && directories.length > 0 &&
-    directories.every(directory => directory === parent(document.path) || within(directory, parent(document.path))));
-  indexes.sort((a, b) => b.path.split("/").length - a.path.split("/").length || compare(a.path, b.path));
-  if (indexes.length > 1 && indexes[0].path.split("/").length === indexes[1].path.split("/").length) {
-    throw new Error(`领域 ${domain} 的目录索引不唯一，需明确目标。`);
+  const locations = existing.map(({ path, content }) => ({
+    path,
+    domains: content.includes(markerPrefix) ? readMaintenanceDomainBlocks(content).map(block => block.domain) : []
+  }));
+  return indexMaintenanceDomainMapPaths(locations, root)(domain, entries.map(entry => entry.path));
+}
+
+/** Index parsed map owners and legacy names once, in the same priority order as the write planner. */
+export function indexMaintenanceDomainMapPaths(locations: Iterable<{ path: string; domains: readonly string[] }>, root: string) {
+  const owners = new Map<string, string[]>(), names = new Map<string, string[]>(), indexes = new Map<string, string[]>();
+  const add = (index: Map<string, string[]>, key: string, path: string) => {
+    const group = index.get(key);
+    if (group) group.push(path);
+    else index.set(key, [path]);
+  };
+  for (const { path, domains } of locations) {
+    for (const domain of new Set(domains.map(identity))) add(owners, domain, path);
+    const filename = identity(basename(path));
+    if (filename === "index.md") add(indexes, parent(path), path);
+    else if (filename.endsWith("索引.md")) add(names, filename, path);
   }
-  return indexes[0]?.path ?? join(root, filename);
+  return (domain: string, entryPaths: readonly string[]): string => {
+    const existing = owners.get(identity(domain));
+    if (existing && existing.length > 1) throw new Error(`领域 ${domain} 存在多个领域区块，保留原文，请先选择地图。`);
+    if (existing) return existing[0];
+    const filename = `${safeDomain(domain)}索引.md`;
+    const named = names.get(identity(filename));
+    if (named && named.length > 1) throw new Error(`领域 ${domain} 有多个同名索引，需明确目标。`);
+    if (named) return named[0];
+    if (entryPaths.length) {
+      let directory = parent(entryPaths[0]);
+      for (let index = 1; index < entryPaths.length && directory; index++) {
+        const entryDirectory = parent(entryPaths[index]);
+        while (directory && entryDirectory !== directory && !within(entryDirectory, directory)) directory = parent(directory);
+      }
+      for (;;) {
+        const matches = indexes.get(directory);
+        if (matches && matches.length > 1) throw new Error(`领域 ${domain} 的目录索引不唯一，需明确目标。`);
+        if (matches) return matches[0];
+        if (!directory) break;
+        directory = parent(directory);
+      }
+    }
+    return join(root, filename);
+  };
 }
 
 /** Plan all paths before rendering; no file operations or semantic/type inference. */

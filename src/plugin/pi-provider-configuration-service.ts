@@ -6,7 +6,7 @@ import type {
   ProviderStreams
 } from "@earendil-works/pi-ai";
 import { observeUsageStream, type UsageRequestEvent } from "../harness/usage/usage-stream";
-import { countTextTokens } from "../harness/usage/token-estimator";
+import { countTextTokensAsync } from "../harness/usage/token-estimator";
 import { xiaoechoBusyCode } from "../harness/pi/xiaoecho-retry";
 import { requestUrl } from "obsidian";
 import {
@@ -273,8 +273,13 @@ export class PiProviderConfigurationService {
       const message = await stream.result();
       const text = assistantText(message);
       const reportedInput = (message.usage?.input ?? 0) + (message.usage?.cacheRead ?? 0) + (message.usage?.cacheWrite ?? 0);
-      input.onUsage?.({ inputTokens: reportedInput || countTextTokens(input.systemPrompt + input.userPrompt),
-        outputTokens: message.usage?.output || countTextTokens(text), tokenSource: reportedInput ? "server" : "estimated", usageRequestId: input.requestId });
+      if (input.onUsage) {
+        const [inputTokens, outputTokens] = await Promise.all([
+          reportedInput || countTextTokensAsync(input.systemPrompt + input.userPrompt),
+          message.usage?.output || countTextTokensAsync(text)
+        ]);
+        input.onUsage({ inputTokens, outputTokens, tokenSource: reportedInput ? "server" : "estimated", usageRequestId: input.requestId });
+      }
       if (
         abortKind
         || message.stopReason !== "stop"

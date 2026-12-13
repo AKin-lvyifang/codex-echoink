@@ -189,17 +189,22 @@ export function projectPiImageAttachments(
     if (message.role !== "user" || !message.images?.length) {
       return { ...message };
     }
-    const entryId = piEntryIdFromProjectedMessageId(message.id);
-    const metadata = entryId
-      ? session.piImageAttachments?.[entryId]
-      : undefined;
-    return {
-      ...message,
-      images: message.images.map((fallback, index) =>
-        localPiImageAttachment(metadata?.[index], fallback, index)
-      )
-    };
+    return { ...message, images: projectLocalImages(session, message, message.images) };
   });
+}
+
+/** Used only when the conversation adapter has just made its own message copies. */
+export function projectOwnedPiImageAttachments(session: Readonly<StoredSession>, messages: ChatMessage[]): ChatMessage[] {
+  for (const message of messages) {
+    if (message.role === "user" && message.images?.length) message.images = projectLocalImages(session, message, message.images);
+  }
+  return messages;
+}
+
+function projectLocalImages(session: Readonly<StoredSession>, message: Readonly<ChatMessage>, images: readonly StoredAttachment[]): StoredAttachment[] {
+  const entryId = piEntryIdFromProjectedMessageId(message.id);
+  const metadata = entryId ? session.piImageAttachments?.[entryId] : undefined;
+  return images.map((fallback, index) => localPiImageAttachment(metadata?.[index], fallback, index));
 }
 
 export function copyPiImageAttachmentsForProjection(

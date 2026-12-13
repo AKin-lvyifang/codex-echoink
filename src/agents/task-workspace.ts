@@ -53,11 +53,17 @@ export function normalizeTaskWorkspace(value: unknown): TaskWorkspace {
   };
 }
 
+/** A remembered model or mode alone is not an unsent reply. */
+export function hasTaskDraftContent(draft?: TaskDraft): boolean {
+  return !!(draft && (draft.text.trim() || draft.attachments.length || draft.noteMentions?.length
+    || draft.annotations?.length || draft.drawingRequested || draft.selectedSkill));
+}
+
 /** A pure page/draft change. It cannot create a Conversation, Pi Session, or run. */
 export function prefillNewTask(workspace: TaskWorkspace, agentId: string, draft: TaskDraft): { workspace: TaskWorkspace; accepted: boolean } {
   if (!normalizeAgentId(agentId)) throw new Error("agent_id_invalid");
   const previous = Object.hasOwn(workspace.newTaskDrafts, agentId) ? workspace.newTaskDrafts[agentId] : undefined;
-  const accepted = !previous || (!previous.text.trim() && previous.attachments.length === 0 && !previous.noteMentions?.length && !previous.annotations?.length && !previous.drawingRequested && !previous.selectedSkill);
+  const accepted = !hasTaskDraftContent(previous);
   return {
     accepted,
     workspace: { ...workspace, page: { kind: "list", agentId }, newTaskDrafts: accepted ? { ...workspace.newTaskDrafts, [agentId]: normalizeDrafts({ [agentId]: draft })[agentId] } : workspace.newTaskDrafts }

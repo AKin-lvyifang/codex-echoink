@@ -30,6 +30,10 @@
 .echoink-agent-position { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .echoink-agent-task-count { white-space: nowrap; }
 .echoink-task-list-items { flex: 1; min-height: 0; overflow-y: auto; padding: 0 12px 12px; }
+.echoink-task-list-items.is-windowed { overflow-anchor: none; }
+.echoink-task-window-canvas { position: relative; }
+.echoink-task-window-canvas > * { position: absolute; inset-inline: 0; }
+.echoink-task-window-measure { top: 0; visibility: hidden; pointer-events: none; }
 .echoink-task-group-label { margin: 12px 0 6px; font-size: 11px; font-weight: 400; color: var(--text-faint); }
 .echoink-task-card { flex-direction: column; width: 100%; gap: 4px; margin: 0 0 6px; text-align: left; color: var(--text-normal); }
 .echoink-agent-tasks button.echoink-task-card.echoink-origin-control[data-slot="button"] { display: flex; align-items: stretch; height: auto; padding: 10px 12px; border: 1px solid var(--background-modifier-border); border-radius: 10px; background: transparent; box-shadow: none; }

@@ -1,3 +1,6 @@
+import { isTodoDueTime } from "../../home/todo-due";
+import { normalizeModelDate } from "../../core/model-date";
+
 export const PI_TODO_TOOL_IDS = ["todo_query", "todo_add", "todo_update", "todo_complete"] as const;
 export type PiTodoToolId = typeof PI_TODO_TOOL_IDS[number];
 export type PiTodoWriteToolId = Exclude<PiTodoToolId, "todo_query">;
@@ -29,10 +32,16 @@ function fields(value: unknown, requireTitle: boolean): TodoToolFields {
   if (result.title && /<!--\s*echoink-todo-id:/iu.test(result.title)) throw new Error("todo_invalid_request");
   if (requireTitle && !result.title || !requireTitle && !Object.keys(result).length) throw new Error("todo_invalid_request");
   if (result.dueDate) {
-    const date = new Date(`${result.dueDate}T12:00:00Z`);
-    if (!/^\d{4}-\d{2}-\d{2}$/u.test(result.dueDate) || !Number.isFinite(date.valueOf()) || date.toISOString().slice(0, 10) !== result.dueDate) throw new Error("todo_invalid_due_date");
+    const normalized = normalizeModelDate(result.dueDate);
+    if (!normalized) throw new Error("todo_invalid_due_date");
+    result.dueDate = normalized;
   }
-  if (result.dueTime && !/^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(result.dueTime)) throw new Error("todo_invalid_due_time");
+  if (result.dueTime) {
+    const time = result.dueTime.replace("：", ":");
+    const normalized = /^\d:\d{2}$/u.test(time) ? `0${time}` : time;
+    if (!isTodoDueTime(normalized)) throw new Error("todo_invalid_due_time");
+    result.dueTime = normalized;
+  }
   return result;
 }
 /**

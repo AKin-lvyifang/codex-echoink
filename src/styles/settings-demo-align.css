@@ -72,6 +72,7 @@ body[data-echoink-theme] .echoink-knowledge-page .knowledge-legacy.echoink-setti
 }
 .echoink-settings-demo.echoink-settings-aligned .echoink-settings-group > .setting-item + .setting-item,
 .echoink-settings-demo.echoink-settings-aligned .echoink-settings-group > button.echoink-settings-navigation-row.echoink-origin-control[data-slot=button]:not(.echoink-agent-settings-row):not(:first-child),
+.echoink-settings-demo.echoink-settings-aligned .echoink-review-archives-page .echoink-row-block + .echoink-row-block > .echoink-settings-compact-row:first-child,
 .echoink-settings-demo.echoink-settings-aligned .echoink-settings-compact-row + .echoink-settings-compact-row { border-top: 1px solid var(--line); }
 /* Keep navigation copy and its trailing value/arrow together against legacy narrow button rows. */
 .echoink-settings-demo.echoink-settings-aligned button.echoink-settings-navigation-row.echoink-origin-control[data-slot=button] { flex-direction: row; flex-wrap: nowrap; align-items: center; justify-content: space-between; text-align: left; }

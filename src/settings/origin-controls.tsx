@@ -1,11 +1,13 @@
 import { bindPressFeedback } from "../ui/press-feedback";
 import { watchImeComposition } from "../ui/ime-composition";
+import { ownedEl } from "../ui/owned-dom";
 import { createPortal, flushSync } from "react-dom";
-import { createRoot, type Root } from "react-dom/client";
+import { createRoot } from "react-dom/client";
 import type { CSSProperties, ReactNode } from "react";
 import { Scope, type App } from "obsidian";
-import { Button } from "../ui/components/origin/button";
-import { Input } from "../ui/components/origin/input";
+import { buttonVariants } from "../ui/components/origin/button";
+import { cn } from "../ui/components/origin/utils";
+import { inputClassName } from "../ui/components/origin/input";
 import { Switch } from "../ui/components/origin/switch";
 import { Checkbox } from "../ui/components/origin/checkbox";
 import { Slider } from "../ui/components/origin/slider";
@@ -14,42 +16,67 @@ import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem, SelectGr
 import { OriginPagination } from "../ui/components/origin/pagination";
 
 type ElementOptions = { cls?: string; text?: string; attr?: Record<string, string | number | boolean>; type?: string; value?: string };
-type Island = { root: Root; element: HTMLElement | null; document: Document; disposed: boolean; stopIme: () => void; cleanup?: () => void };
-const islands = new Set<Island>();
+type MountedControl = { element: HTMLElement | null; document: Document; dispose(): void };
+const mountedControls = new Set<MountedControl>();
 const windowCleanup = new Map<Document, () => void>();
+
+function registerControl(control: MountedControl): void {
+  const { document } = control;
+  mountedControls.add(control);
+  if (windowCleanup.has(document)) return;
+  const cleanup = () => disposeOriginControls(document.documentElement);
+  document.defaultView?.addEventListener("pagehide", cleanup);
+  document.defaultView?.addEventListener("beforeunload", cleanup);
+  windowCleanup.set(document, cleanup);
+}
 
 /** Portals keep the existing DOM hierarchy, labels and direct-child layout. */
 function createIsland(parent: HTMLElement) {
   const document = parent.ownerDocument;
-  const fragment = new document.defaultView!.DocumentFragment();
-  const island: Island = { root: createRoot(fragment), element: null, document, disposed: false, stopIme: watchImeComposition(parent) };
-  islands.add(island);
-  if (!windowCleanup.has(document)) {
-    const cleanup = () => disposeOriginControls(document.documentElement);
-    document.defaultView?.addEventListener("pagehide", cleanup);
-    document.defaultView?.addEventListener("beforeunload", cleanup);
-    windowCleanup.set(document, cleanup);
-  }
+  const root = createRoot(new document.defaultView!.DocumentFragment());
+  const stopIme = watchImeComposition(parent);
+  let disposed = false;
+  let cleanup: (() => void) | undefined;
+  const control: MountedControl = { element: null, document, dispose() {
+    disposed = true;
+    stopIme();
+    const element = control.element;
+    cleanup?.();
+    root.unmount();
+    // Obsidian may keep a focus target in a closed settings window. Detach
+    // our value adapters and React's click delegate from that retired node.
+    if (element) {
+      element.onclick = null;
+      element.onchange = null;
+      for (const key of ["value", "disabled", "checked", "indeterminate"]) Reflect.deleteProperty(element, key);
+    }
+  } };
+  registerControl(control);
   return {
-    ref: (element: HTMLElement | null) => { island.element = element; },
-    render: (node: ReactNode) => { if (!island.disposed) flushSync(() => island.root.render(createPortal(node, parent))); },
-    onDispose: (cleanup: () => void) => { island.cleanup = cleanup; },
-    element: () => island.element!
+    ref: (element: HTMLElement | null) => { control.element = element; },
+    render: (node: ReactNode) => { if (!disposed) flushSync(() => root.render(createPortal(node, parent))); },
+    onDispose: (onCleanup: () => void) => { cleanup = onCleanup; },
+    element: () => control.element!
   };
+}
+
+function registerNativeControl(parent: HTMLElement, element: HTMLElement, onDispose?: () => void): void {
+  const stopIme = watchImeComposition(parent);
+  registerControl({ element, document: parent.ownerDocument, dispose() {
+    stopIme();
+    try { onDispose?.(); } finally { element.remove(); }
+  } });
 }
 
 /** Call before empty/remove and on the owning view's close/unload. */
 export function disposeOriginControls(container: HTMLElement): void {
-  for (const island of [...islands].reverse()) {
-    if (island.document !== container.ownerDocument || !island.element || !container.contains(island.element)) continue;
-    islands.delete(island);
-    island.disposed = true;
-    island.stopIme();
-    island.cleanup?.();
-    island.root.unmount();
-  }
   const document = container.ownerDocument;
-  if (![...islands].some((island) => island.document === document)) {
+  for (const control of [...mountedControls].reverse()) {
+    if (control.document !== document || !control.element || !container.contains(control.element)) continue;
+    mountedControls.delete(control);
+    control.dispose();
+  }
+  if (![...mountedControls].some(control => control.document === document)) {
     const cleanup = windowCleanup.get(document);
     if (cleanup) {
       document.defaultView?.removeEventListener("pagehide", cleanup);
@@ -67,21 +94,33 @@ function decorate(element: HTMLElement, options: ElementOptions): void {
 
 /** Uncontrolled native fields preserve the existing input/IME/selection handlers. */
 export function createOriginInput(parent: HTMLElement, options: ElementOptions = {}): HTMLInputElement {
-  const island = createIsland(parent);
-  island.render(<Input ref={island.ref} className="echoink-origin-control" type={String(options.attr?.type ?? options.type ?? "text")} />);
-  const element = island.element() as HTMLInputElement;
+  const element = ownedEl(parent.ownerDocument, "input");
+  const type = String(options.attr?.type ?? options.type ?? "text");
+  element.className = inputClassName(type, "echoink-origin-control");
+  element.dataset.slot = "input";
+  element.setAttribute("type", type);
   decorate(element, options);
   if (options.value !== undefined) element.value = options.value;
+  parent.appendChild(element);
+  registerNativeControl(parent, element);
   return element;
 }
 
 export function createOriginButton(parent: HTMLElement, options: ElementOptions = {}, onDispose?: () => void): HTMLButtonElement {
-  const island = createIsland(parent);
-  if (onDispose) island.onDispose(onDispose);
-  island.render(<Button ref={island.ref} className={`echoink-origin-control${options.cls ? "" : " echoink-origin-button"}`} type="button" variant="outline" />);
-  const element = island.element() as HTMLButtonElement;
-  decorate(element, options);
+  const element = createStaticOriginButton(parent, options);
+  registerNativeControl(parent, element, onDispose);
   return element;
+}
+
+/** The caller owns the lifetime of buttons in recycled task rows. */
+export function createStaticOriginButton(parent: HTMLElement, options: ElementOptions = {}): HTMLButtonElement {
+  const button = ownedEl(parent.ownerDocument, "button");
+  button.className = cn(buttonVariants({ variant: "outline", className: `echoink-origin-control${options.cls ? "" : " echoink-origin-button"}` }));
+  button.type = "button";
+  button.dataset.slot = "button";
+  decorate(button, options);
+  parent.appendChild(button);
+  return button;
 }
 
 export function createOriginPagination(parent: HTMLElement, page: number, pages: number, onChange: (page: number) => void): HTMLElement {
@@ -138,9 +177,9 @@ export function createOriginCheck(parent: HTMLElement, options: ElementOptions =
       row.classList.toggle(`has-origin-${kind}-focus`, others.some(control => control.matches(":focus-visible")));
     });
   }
-  Object.defineProperty(element, "checked", { get: () => checked, set: (value: boolean) => { checked = Boolean(value); render(); } });
-  Object.defineProperty(element, "indeterminate", { get: () => indeterminate, set: (value: boolean) => { indeterminate = kind === "checkbox" && Boolean(value); render(); } });
-  Object.defineProperty(element, "disabled", { get: () => disabled, set: (value: boolean) => { disabled = Boolean(value); render(); } });
+  Object.defineProperty(element, "checked", { configurable: true, get: () => checked, set: (value: boolean) => { checked = Boolean(value); render(); } });
+  Object.defineProperty(element, "indeterminate", { configurable: true, get: () => indeterminate, set: (value: boolean) => { indeterminate = kind === "checkbox" && Boolean(value); render(); } });
+  Object.defineProperty(element, "disabled", { configurable: true, get: () => disabled, set: (value: boolean) => { disabled = Boolean(value); render(); } });
   decorate(element, { ...options, attr: Object.fromEntries(Object.entries(options.attr ?? {}).filter(([key]) => key !== "type" && key !== "role")) });
   return element;
 }
@@ -264,8 +303,8 @@ export function createOriginSelect(parent: HTMLElement, options: ElementOptions,
   </Select>);
   render();
   const element = island.element() as OriginSelectElement;
-  Object.defineProperty(element, "value", { get: () => value, set: (next: string) => { value = next; render(); } });
-  Object.defineProperty(element, "disabled", { get: () => disabled, set: (next: boolean) => { disabled = Boolean(next); render(); } });
+  Object.defineProperty(element, "value", { configurable: true, get: () => value, set: (next: string) => { value = next; render(); } });
+  Object.defineProperty(element, "disabled", { configurable: true, get: () => disabled, set: (next: boolean) => { disabled = Boolean(next); render(); } });
   decorate(element, options);
   return { element,
     addOption(next: string, label: string, renderIcon?: OriginSelectOption["renderIcon"], group?: string, presentation?: OriginSelectPresentation) { items.push({ value: next, label, renderIcon, group, ...presentation }); if (!value) value = next; render(); },

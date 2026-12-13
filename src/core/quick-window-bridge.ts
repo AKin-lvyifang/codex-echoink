@@ -29,7 +29,32 @@ export interface QuickNativeCloseEvent {
   preventDefault(): void;
 }
 
-export interface QuickNativeWindowHandle {
+interface QuickRemoteEmitter<Args extends unknown[]> {
+  on?(event: string, listener: (...args: Args) => void): void;
+  removeListener?(event: string, listener: (...args: Args) => void): void;
+}
+
+/** An Electron remote callback must be removable by the renderer that owns it. */
+export function subscribeQuickRemoteEvent<Args extends unknown[]>(
+  target: QuickRemoteEmitter<Args> | null | undefined,
+  event: string,
+  listener: (...args: Args) => void
+): (() => void) | null {
+  const release = () => {
+    try { target?.removeListener?.(event, listener); }
+    catch { /* The remote window may have already been destroyed. */ }
+  };
+  try {
+    if (!target?.on || !target.removeListener) return null;
+    target.on(event, listener);
+    return release;
+  } catch {
+    release();
+    return null;
+  }
+}
+
+export interface QuickNativeWindowHandle extends QuickRemoteEmitter<[QuickNativeCloseEvent]> {
   show(): void;
   hide(): void;
   focus(): void;
@@ -43,8 +68,6 @@ export interface QuickNativeWindowHandle {
   ): void;
   setBounds(bounds: QuickNativeWindowBounds): void;
   getBounds(): QuickNativeWindowBounds;
-  /** Remote-proxied EventEmitter: used for the window-level `close` hook. */
-  on?(event: string, listener: (event: QuickNativeCloseEvent) => void): void;
   readonly id?: number;
   readonly webContents?: { readonly id?: number };
 }
@@ -76,9 +99,7 @@ export interface QuickElectronRemote {
   getCurrentWindow?(): QuickNativeWindowHandle;
   getCurrentWebContents?(): { readonly id?: number };
   /** Remote-proxied Electron app; used to observe app quit for cleanup. */
-  app?: {
-    on?(event: string, listener: () => void): unknown;
-  };
+  app?: QuickRemoteEmitter<[]>;
   BrowserWindow?: {
     getAllWindows(): QuickNativeWindowHandle[];
     fromId?(id: number): QuickNativeWindowHandle | null;

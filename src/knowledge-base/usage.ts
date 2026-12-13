@@ -167,9 +167,9 @@ export class FileKnowledgeUsageStore {
     this.rootPath = path.join(this.layout.vaultRootPath, "knowledge-usage", "events");
   }
 
-  async initialize(): Promise<void> {
+  async initialize(prepareLayout = ensurePiNativeVaultFileLayout): Promise<void> {
     await serializePiNativeFileWrite(this.storageRootPath, async () => {
-      await ensurePiNativeVaultFileLayout(this.layout);
+      await prepareLayout(this.layout);
       await mkdir(this.rootPath, { recursive: true, mode: 0o700 });
     });
   }

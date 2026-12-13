@@ -31,20 +31,18 @@ export function nodeVaultMigrationIO(vaultRoot: string): VaultMigrationIO {
     let cursor = vaultRoot;
     for (const part of path.relative(vaultRoot, target).split(path.sep).slice(0, -1)) {
       cursor = path.join(cursor, part);
-      if (!await exists(cursor)) return;
-      await assertPlain(cursor, "directory");
+      if (!await assertPlain(cursor, "directory", true)) return;
     }
   };
   return {
     read: async file => { const target = resolve(file); await assertParents(target); return readOptional(target); },
-    write: async (file, bytes) => { const target = resolve(file); await assertParents(target); if (await exists(target)) await assertPlain(target, "file"); await cognitiveAtomicWrite(target, bytes); },
+    write: async (file, bytes) => { const target = resolve(file); await assertParents(target); await assertPlain(target, "file", true); await cognitiveAtomicWrite(target, bytes); },
     remove: file => fs.unlink(resolve(file)),
-    fileExists: async file => { const target = resolve(file); await assertParents(target); if (!await exists(target)) return false; await assertPlain(target, "file"); return true; },
+    fileExists: async file => { const target = resolve(file); await assertParents(target); return assertPlain(target, "file", true); },
     list: async directory => {
       const absolute = resolve(directory);
       await assertParents(absolute);
-      if (!await exists(absolute)) return { files: [], folders: [] };
-      await assertPlain(absolute, "directory");
+      if (!await assertPlain(absolute, "directory", true)) return { files: [], folders: [] };
       const entries = await fs.readdir(absolute, { withFileTypes: true });
       if (entries.some(entry => entry.isSymbolicLink())) throw new Error("Vault migration refuses symbolic links");
       return { files: entries.filter(entry => entry.isFile()).map(entry => `${directory}/${entry.name}`), folders: entries.filter(entry => entry.isDirectory()).map(entry => `${directory}/${entry.name}`) };
@@ -115,9 +113,8 @@ async function recoverIdentityChange(pluginRoot: string): Promise<void> {
   await fs.unlink(journal);
 }
 
-async function walkPlainFiles(directory: string, visit: (file: string) => void): Promise<void> {
-  if (!await exists(directory)) return;
-  await assertPlain(directory, "directory");
+async function walkPlainFiles(directory: string, visit: (file: string) => void, requireRoot = false): Promise<void> {
+  if (!await assertPlain(directory, "directory", !requireRoot)) return;
   for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
     const target = path.join(directory, entry.name);
     if (entry.isSymbolicLink()) throw new Error("EchoInk identity migration refuses symbolic links");
@@ -127,9 +124,8 @@ async function walkPlainFiles(directory: string, visit: (file: string) => void):
   }
 }
 async function copyPlainTree(source: string, destination: string): Promise<void> {
-  await assertPlain(source, "directory");
   const files: string[] = [];
-  await walkPlainFiles(source, file => files.push(file));
+  await walkPlainFiles(source, file => files.push(file), true);
   await fs.mkdir(destination, { recursive: true });
   for (const file of files) {
     const target = path.join(destination, path.relative(source, file));
@@ -137,9 +133,11 @@ async function copyPlainTree(source: string, destination: string): Promise<void>
     await fs.copyFile(file, target);
   }
 }
-async function assertPlain(file: string, type: "file" | "directory"): Promise<void> {
-  const stat = await fs.lstat(file);
+async function assertPlain(file: string, type: "file" | "directory", allowMissing = false): Promise<boolean> {
+  const stat = await fs.lstat(file).catch(error => { if (allowMissing && missing(error)) return null; throw error; });
+  if (!stat) return false;
   if (stat.isSymbolicLink() || (type === "file" ? !stat.isFile() : !stat.isDirectory())) throw new Error("EchoInk identity migration requires an ordinary path");
+  return true;
 }
 async function exists(file: string): Promise<boolean> {
   try { await fs.lstat(file); return true; } catch (error) { if (missing(error)) return false; throw error; }
@@ -148,6 +146,6 @@ async function readOptional(file: string): Promise<string | null> {
   try { await assertPlain(file, "file"); return await fs.readFile(file, "utf8"); } catch (error) { if (missing(error)) return null; throw error; }
 }
 async function writeJson(file: string, value: unknown): Promise<void> {
-  if (await exists(file)) await assertPlain(file, "file");
+  await assertPlain(file, "file", true);
   await atomicWriteJsonFile(file, value, "EchoInk vault identity", value => value);
 }

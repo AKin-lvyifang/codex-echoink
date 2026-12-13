@@ -55,6 +55,9 @@ export class ConversationRunService {
   /** Told once each turn has fully settled and been saved; used by the company dispatcher. */
   private readonly settledListeners = new Set<(id: string, outcome: QueuedTurnOutcome, turnStartedAt: number) => void>();
   private readonly resumeFlights = new Map<string, Promise<QueuedTurnOutcome>>();
+  // The turn stops accepting commands before the final save and the company
+  // and notification readers finish consuming the displayed messages.
+  private readonly bodyReaders = new Map<string, Promise<QueuedTurnOutcome>>();
   private readonly resumeControllers = new Map<string, AbortController>();
   private readonly resumeErrors = new Map<string, string>();
   private readonly resumeContexts = new Map<string, Readonly<TaskResumeContext>>();
@@ -78,6 +81,10 @@ export class ConversationRunService {
     this.settledListeners.add(listener); return () => { this.settledListeners.delete(listener); };
   }
   isTurnActive(id: string): boolean { const state = this.runs.get(id); return !!(state?.flight || state?.running); }
+  usesConversationBody(id: string): boolean {
+    return this.bodyReaders.has(id) || this.isResuming(id) || !!this.runs.get(id)?.queueStartInProgress || this.turnQueue.hasQueuedItems(id)
+      || this.pendingInteractions.has(id) || this.isTurnActive(id);
+  }
   setTaskLifecycle(lifecycle: ConversationTaskLifecycle): void {
     this.taskLifecycle = lifecycle;
   }
@@ -359,10 +366,12 @@ export class ConversationRunService {
       }
     });
     state.flight = flight;
+    this.bodyReaders.set(session.id, flight);
     if (source === "queue") for (const subscriber of this.subscribers) {
       try { subscriber.turnStarting?.(frozen); } catch (error) { console.error("Queued turn scroll failed", error); }
     }
-    return await flight;
+    try { return await flight; }
+    finally { if (this.bodyReaders.get(session.id) === flight) this.bodyReaders.delete(session.id); }
   }
   async startNextQueuedTurn(id: string): Promise<void> {
     const state = this.runs.get(id);

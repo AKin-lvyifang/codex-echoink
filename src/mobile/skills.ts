@@ -1,7 +1,7 @@
 import type { DataAdapter } from "obsidian";
 import { BUILTIN_SKILLS, renderBuiltinSkill, isRemoteOnlySkill, isBuiltinSkillId } from "../harness/resources/builtin-skills";
 import { SkillContentResolver, adapterSkillContentFiles, type ResolvedSkillContent } from "../harness/resources/skill-content";
-import { builtinTrigger, isSimpleTask, normalizeTaskText } from "../harness/resources/skill-routing";
+import { builtinTrigger, isSimpleTask, normalizeTaskText, needsSkillMatching, hasBuiltinSkillTrigger, type AutomaticSkillDecision } from "../harness/resources/skill-routing";
 import type { EchoInkResource } from "../resources/types";
 import { sha256Hex } from "../utils/sha256";
 import { skillIcon } from "../agents/skill-icons";
@@ -165,18 +165,24 @@ export class MobileSkillsService {
     return !(isRemoteOnlySkill(item.id) && !this.contentResolver.hasRemoteAccess() && !await this.contentResolver.isUserCopy(item.id, item.path));
   }
   /** 智能判断给出的技能；选中的不可用时返回 null，回到原来的规则。 */
-  private async decidedCandidates(decision: Readonly<{ skillId: string | null; fresh?: boolean }>, agentId: string): Promise<SkillEntry[] | null> {
-    const find = (id: string) => this.entries().find(item => item.id === id);
+  private async decidedCandidates(decision: AutomaticSkillDecision, agentId: string): Promise<SkillEntry[] | null> {
+    const entries = this.entries();
+    const find = (id: string) => entries.find(item => item.id === id);
     const chosen = decision.skillId ? find(decision.skillId) : undefined;
     if (decision.skillId && (!chosen || !await this.decisionUsable(chosen, agentId))) return null;
     const freshness = decision.fresh ? find("evidence-freshness-audit") : undefined;
     return [...(freshness && await this.decisionUsable(freshness, agentId) ? [freshness] : []), ...(chosen && chosen !== freshness ? [chosen] : [])];
   }
-  async resolveRunSkills(taskId: string, agentId: string, text: string, selection?: string | readonly string[], recordUsage = true, decision?: Readonly<{ skillId: string | null; fresh?: boolean }>): Promise<ResolvedSkillContent[]> {
-    await this.prepare();
+  async resolveRunSkills(taskId: string, agentId: string, text: string, selection?: string | readonly string[], recordUsage = true, decision?: AutomaticSkillDecision): Promise<ResolvedSkillContent[]> {
     const selectedIds = typeof selection === "string" ? [selection] : selection;
-    const normalized = normalizeTaskText(text), policy = this.policy(agentId);
-    const decided = !selectedIds && decision && !isSimpleTask(normalized) ? await this.decidedCandidates(decision, agentId) : null;
+    const normalized = normalizeTaskText(text);
+    if (!selectedIds && (!needsSkillMatching(normalized, decision) || !decision && !hasBuiltinSkillTrigger(normalized))) {
+      this.runs.delete(taskId);
+      return [];
+    }
+    await this.prepare();
+    const policy = this.policy(agentId);
+    const decided = !selectedIds && decision ? await this.decidedCandidates(decision, agentId) : null;
     const candidates = selectedIds ? selectedIds.map(id => this.entry(id)) : decided ? decided : isSimpleTask(normalized) ? [] : this.entries().filter(item => item.enabled && isBuiltinSkillId(item.id) && builtinTrigger(item.id, normalized).matched)
       .sort((a, b) => builtinTrigger(b.id as Parameters<typeof builtinTrigger>[0], normalized).score - builtinTrigger(a.id as Parameters<typeof builtinTrigger>[0], normalized).score);
     const resolved: ResolvedSkillContent[] = [], roles = new Set<string>();

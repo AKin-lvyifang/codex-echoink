@@ -1,3 +1,4 @@
+import { diaryLifeEvidence } from "./life-extraction";
 import type { DiaryOrganizerState } from "./types";
 
 export function emptyDiaryOrganizerState(): DiaryOrganizerState {
@@ -14,6 +15,7 @@ export function readDiaryOrganizerState(raw: unknown): DiaryOrganizerState {
     || value.items.some(item => !item || typeof item.id !== "string" || typeof item.documentId !== "string" || !item.candidate
       || !["pending", "review", "written", "ignored", "undone"].includes(item.status))) throw new Error("日记整理进度已损坏，原文件已保留。如问题持续，请点击“上报问题”。");
   const state = structuredClone(value);
+  for (const doc of state.documents) if (doc.life) doc.life = diaryLifeEvidence(doc.life);
   for (const item of state.items) {
     // Older receipts have only updatedAt. Freeze it once so future scans do not
     // make historical writes appear new on the home screen.

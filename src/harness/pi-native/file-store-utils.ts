@@ -86,6 +86,20 @@ export async function ensurePiNativeVaultFileLayout(
   ]);
 }
 
+/** Share layout preparation among stores in one PiLocalDataService.create call. */
+export function createPiNativeVaultLayoutPreparation(): typeof ensurePiNativeVaultFileLayout {
+  let vaultRootPath: string | undefined;
+  let ready: Promise<void> | undefined;
+  return (layout) => {
+    vaultRootPath ??= layout.vaultRootPath;
+    if (layout.vaultRootPath !== vaultRootPath) return ensurePiNativeVaultFileLayout(layout);
+    return ready ??= ensurePiNativeVaultFileLayout(layout).catch(error => {
+      ready = undefined;
+      throw error;
+    });
+  };
+}
+
 /** Serializes every read-modify-write rooted in the same Pi-native repository. */
 export function serializePiNativeFileWrite<T>(
   storageRootPath: string,
@@ -108,13 +122,20 @@ export async function readJsonFileIfPresent(
   filePath: string,
   label: string
 ): Promise<unknown> {
-  let bytes: Buffer;
+  const bytes = await readBytesIfPresent(filePath);
+  return bytes === null ? null : parseStoredJson(bytes, label);
+}
+
+export async function readBytesIfPresent(filePath: string): Promise<Buffer | null> {
   try {
-    bytes = await readFile(filePath);
+    return await readFile(filePath);
   } catch (error) {
     if (isNodeErrorWithCode(error, "ENOENT")) return null;
     throw error;
   }
+}
+
+export function parseStoredJson(bytes: Buffer, label: string): unknown {
   try {
     return JSON.parse(bytes.toString("utf8")) as unknown;
   } catch (error) {
@@ -136,6 +157,15 @@ export async function atomicWriteJsonFile<T>(
   normalizeValue: (value: unknown) => T
 ): Promise<T> {
   const normalized = normalizeValue(value);
+  await publishJsonDocument(filePath, normalized);
+  return normalized;
+}
+
+/** A background update may become obsolete during fsync or a Windows
+ * sharing violation. Test it immediately before the actual publication. */
+export async function publishJsonDocument(
+  filePath: string, normalized: unknown, current?: () => boolean
+): Promise<Buffer | null> {
   const parentPath = path.dirname(filePath);
   await mkdir(parentPath, { recursive: true, mode: 0o700 });
   const bytes = Buffer.from(`${JSON.stringify(normalized, null, 2)}\n`, "utf8");
@@ -157,6 +187,7 @@ export async function atomicWriteJsonFile<T>(
     // Retry publication only: the durable, closed temporary file is reused.
     const retryDelays = [25, 75, 150] as const;
     for (let attempt = 0; ; attempt++) {
+      if (current && !current()) return null;
       try {
         await fs.rename(temporaryPath, filePath);
         break;
@@ -171,8 +202,7 @@ export async function atomicWriteJsonFile<T>(
     }
     temporaryExists = false;
     await syncDirectory(parentPath);
-
-    return normalized;
+    return bytes;
   } finally {
     if (temporaryExists) await unlink(temporaryPath).catch(() => undefined);
   }
@@ -248,7 +278,8 @@ export function requireExactKeys(
   optional: readonly string[],
   label: string
 ): void {
-  const allowed = new Set([...required, ...optional]);
+  // These schemas have short field lists and are checked per record. Avoid
+  // constructing another array and Set for every entry in a large catalog.
   for (const key of required) {
     if (!Object.prototype.hasOwnProperty.call(value, key)) {
       throw new PiNativeFileStoreError(
@@ -258,7 +289,7 @@ export function requireExactKeys(
     }
   }
   for (const key of Object.keys(value)) {
-    if (!allowed.has(key)) {
+    if (!required.includes(key) && !optional.includes(key)) {
       throw new PiNativeFileStoreError(
         "store-corrupt",
         `${label} 包含未声明字段 ${key}`

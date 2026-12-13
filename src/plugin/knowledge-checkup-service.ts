@@ -1,4 +1,5 @@
 import { requireModuleOwner } from "../agents/registry";
+import { parseModelJson } from "../core/model-json";
 import type CodexForObsidianPlugin from "../main";
 import { createKnowledgeDeepCheckupService } from "./knowledge-deep-checkup-service";
 import { KnowledgeDeepRepairPlanner } from "./knowledge-deep-repair-planner";
@@ -301,12 +302,7 @@ export class KnowledgeCheckupService {
       JSON.stringify(input),
       1800,
     );
-    const value = JSON.parse(
-      text
-        .trim()
-        .replace(/^```(?:json)?\s*/u, "")
-        .replace(/\s*```$/u, ""),
-    ) as {
+    const value = parseModelJson(text) as {
       target: string;
       type: MaintenanceRelationType;
       reason: string;
@@ -361,14 +357,7 @@ export class KnowledgeCheckupService {
         }),
         600,
       );
-      branch = (
-        JSON.parse(
-          text
-            .trim()
-            .replace(/^```(?:json)?\s*/u, "")
-            .replace(/\s*```$/u, ""),
-        ) as { branch: string }
-      ).branch;
+      branch = (parseModelJson(text) as { branch: string }).branch;
     }
     if (
       !branch ||

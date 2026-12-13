@@ -13,6 +13,7 @@ import {
 } from "../../knowledge-base/usage";
 import {
   PiChatUiProjector,
+  piEntryIdFromProjectedMessageId,
   type PiChatUiToolApprovalView,
   type PiChatUiToolReceiptView,
   type PiChatUiViewModel,
@@ -61,10 +62,163 @@ export async function runPiChatUiProjectorTests(): Promise<void> {
   assertToolOnlyAssistantEntryResolvesFromDurableBranchPresence();
   assertPhaseTwoLiveToolProductStatesStayOnOneCard();
   assertLiveReadCompletionSurvivesAnswerDeltas();
+  assertOwnedAnswerDeltasMatchFullProjection();
+  assertOwnedProviderReasoningDeltasMatchFullProjection();
+  assertDurableEntryUpsertsKeepOrderAndMetadata();
   assertPhaseTwoDurableToolProductStatesReopenWithoutLegacyEvents();
   assertPhaseTwoWriteTerminalStatesRemainDistinct();
   assertSessionRunAndBranchScopesDoNotCross();
   assertInterruptedReadbackNeverPretendsTheRunCompleted();
+}
+
+function assertOwnedAnswerDeltasMatchFullProjection(): void {
+  const projector = new PiChatUiProjector();
+  let owned = projector.createEmpty({ piSessionId: "session-live", activeLeafId: "leaf-at-run-start", now: 1 });
+  owned.messages.push({ id: "previous-user", role: "user", text: "A prior user message", createdAt: 1,
+    noteMentions: [{ vaultRelativePath: "original.md", fileName: "Original" }] });
+  let full = structuredClone(owned);
+  const compare = (event: PiChatRuntimeEvent, approvals?: readonly PiChatUiToolApprovalView[]) => {
+    const previous = owned;
+    owned = projector.projectRuntimeEvent({ current: owned, event, approvals, ownsIntermediateView: true });
+    full = projector.projectRuntimeEvent({ current: full, event, approvals });
+    assert.deepEqual(owned, full);
+    return previous;
+  };
+  const delta = (at: number, textDelta: string) => runtimeEvent("message_update", at, { messageKey: "owned-answer", textDelta });
+  compare(runtimeEvent("tool_execution_start", 2, { toolCallId: "write", toolName: "note_create", args: {} }));
+  compare(runtimeEvent("message_start", 3, { messageKey: "owned-answer", role: "assistant" }));
+  assert.notEqual(compare(delta(4, "起始")).messages[0], owned.messages[0], "the first delta projects the complete view");
+  const before = compare(delta(5, "，续写"));
+  assert.equal(before.messages[0], owned.messages[0], "only privately owned views share unchanged history");
+  assert.notEqual(before.messages.at(-1), owned.messages.at(-1));
+  assert.equal(before.messages.at(-1)?.text, "起始");
+  assert.equal(compare(delta(6, " ")).messages[0], owned.messages[0], "whitespace also extends the established answer");
+
+  const publicCopy = projector.projectRuntimeEvent({ current: owned, event: delta(7, "单独读取") });
+  assert.notEqual(publicCopy.messages[0], owned.messages[0]);
+  assert.notEqual(publicCopy.messages[0].noteMentions, owned.messages[0].noteMentions);
+  publicCopy.messages[0].text = "edited";
+  assert.equal(owned.messages[0].text, "A prior user message");
+
+  const approval: PiChatUiToolApprovalView = { piSessionId: owned.piSessionId, productRunId: "run-live",
+    toolCallId: "write", operationIdentity: "fixture-write", status: "approved",
+    preview: "Create fixture.md", updatedAt: 8 };
+  assert.notEqual(compare(delta(8, "，审批更新"), [approval]).messages[0], owned.messages[0]);
+  assert.equal(onlyTool(owned).approval?.status, "approved");
+  compare(delta(9, "。"));
+  assert.equal(onlyTool(owned).approval, undefined, "omitting product records keeps existing full projection semantics");
+
+  projector.projectRuntimeEvent({
+    current: owned,
+    event: runtimeEvent("tool_execution_start", 10, { toolCallId: "write", toolName: "note_create", args: {} })
+  });
+  assert.notEqual(compare(delta(11, " 时间已更新")).messages[0], owned.messages[0]);
+  assert.equal(onlyTool(owned).createdAt, 10, "tool time changes invalidate the proof");
+  const stopped = compare(runtimeEvent("product_run_settled", 12, { terminalState: "cancelled" }));
+  assert.notEqual(stopped.messages[0], owned.messages[0]);
+  const changedBranch = compare(runtimeEvent("branch_changed", 13, { previousLeafId: "leaf-at-run-start" }, "session-live", "retry", "new-leaf"));
+  assert.equal(owned.activeLeafId, "new-leaf");
+  assert.notEqual(owned.messages[0], changedBranch.messages[0]);
+  assert.doesNotMatch(JSON.stringify(owned.messages), /起始/u);
+}
+
+function assertOwnedProviderReasoningDeltasMatchFullProjection(): void {
+  const projector = new PiChatUiProjector();
+  const session = "session-live", run = "run-live", leaf = "leaf-at-run-start";
+  const messageKey = "reasoning-response", reasoningId = "reasoning-segment";
+  let owned = projector.createEmpty({ piSessionId: session, activeLeafId: leaf });
+  owned.messages.push({ id: "history", role: "user", text: "Earlier note reference", createdAt: 1,
+    noteMentions: [{ vaultRelativePath: "Original.md", fileName: "Original" }] });
+  let full = structuredClone(owned);
+  const compare = (event: PiChatRuntimeEvent, input: { approvals?: readonly PiChatUiToolApprovalView[]; receipts?: readonly PiChatUiToolReceiptView[] } = {}) => {
+    const previous = owned;
+    owned = projector.projectRuntimeEvent({ current: owned, event, ...input, ownsIntermediateView: true });
+    full = projector.projectRuntimeEvent({ current: full, event, ...input });
+    assert.deepEqual(owned, full);
+    return previous;
+  };
+  const delta = (at: number, textDelta: string, maintenanceContext = false) =>
+    runtimeEvent("provider_reasoning_delta", at, { messageKey, reasoningId, textDelta, maintenanceContext }, session, run, "sdk-user-entry");
+  const reasoning = (view: PiChatUiViewModel) => view.messages.find(message => message.assistantTurn?.turnId === run)!;
+  compare(runtimeEvent("reasoning_summary", 2, { summary: createReasoningSummary({
+    conversationId: "conversation-fixture", productRunId: run, piSessionId: session, startedAt: 2
+  }) }));
+  compare(runtimeEvent("provider_reasoning_start", 3, { messageKey, reasoningId }));
+  compare(runtimeEvent("tool_execution_start", 4, { toolCallId: "live-write", toolName: "note_create", args: { path: "Results.md" } }));
+  assert.notEqual(owned.messages.at(-1), reasoning(owned), "the carrier is before the tool card");
+  assert.notEqual(compare(delta(5, "正在核对")).messages[0], owned.messages[0], "first delta proves the carrier position");
+  const before = compare(delta(6, "。"));
+  assert.equal(before.messages[0], owned.messages[0]);
+  assert.equal(onlyTool(before), onlyTool(owned));
+  assert.notEqual(reasoning(before), reasoning(owned));
+  assert.equal(reasoning(before).assistantTurn?.providerReasoningSegments?.[0].text, "正在核对");
+
+  owned.messages = owned.messages.map(message => message);
+  assert.equal(compare(delta(7, "继续")).messages[0], owned.messages[0], "the runtime's sanitized array retains identical messages");
+  const publicCopy = projector.projectRuntimeEvent({ current: owned, event: delta(8, "读取副本") });
+  assert.notEqual(publicCopy.messages[0], owned.messages[0]);
+  assert.notEqual(publicCopy.messages[0].noteMentions, owned.messages[0].noteMentions);
+  assert.notEqual(publicCopy.messages[0].noteMentions?.[0], owned.messages[0].noteMentions?.[0]);
+  publicCopy.messages[0].text = "Edited";
+  assert.equal(owned.messages[0].text, "Earlier note reference");
+
+  owned.messages = owned.messages.map(message => message.id === "history" ? { ...message, text: "Updated earlier history" } : message);
+  full.messages = full.messages.map(message => message.id === "history" ? { ...message, text: "Updated earlier history" } : message);
+  assert.notEqual(compare(delta(9, "。")).messages[0], owned.messages[0], "a replacement containing changed messages no longer proves the prior position");
+  const approval: PiChatUiToolApprovalView = { piSessionId: session, productRunId: run, toolCallId: "live-write",
+    operationIdentity: "approved-test", status: "approved", preview: "Create Results.md", updatedAt: 10 };
+  assert.notEqual(compare(delta(10, "审批"), { approvals: [approval] }).messages[0], owned.messages[0]);
+  assert.equal(onlyTool(owned).approval?.status, "approved");
+
+  compare(delta(11, "普通"));
+  const receipt: PiChatUiToolReceiptView = { piSessionId: session, productRunId: run, toolCallId: "live-write",
+    operationIdentity: "approved-test", status: "completed", readbackVerified: true, readbackSummary: "Verified Results.md", updatedAt: 12 };
+  assert.notEqual(compare(delta(12, "读回确认"), { receipts: [receipt] }).messages[0], owned.messages[0]);
+  assert.equal(onlyTool(owned).status, "verifying", "the receipt does not fabricate a durable Tool Result");
+  assert.equal(onlyTool(owned).details, "Verified Results.md");
+  compare(delta(13, "普通"));
+  assert.notEqual(compare(delta(14, "PRIVATE_MAINTENANCE_REASONING", true)).messages[0], owned.messages[0]);
+  assert.doesNotMatch(JSON.stringify(owned), /PRIVATE_MAINTENANCE_REASONING/u);
+  assert.equal(reasoning(owned).assistantTurn?.providerReasoningSegments?.[0].text, "正在理解资料并核对已有知识。");
+
+  compare(delta(15, "公开"));
+  const privateEvent = runtimeEvent("message_update", 16, { messageKey: "hidden-reasoning-message", textDelta: "PRIVATE_HIDDEN_REASONING" });
+  compare(privateEvent);
+  assert.doesNotMatch(JSON.stringify(owned), /PRIVATE_HIDDEN_REASONING/u);
+  const foreign = compare({ ...delta(17, "FOREIGN_SESSION"), piSessionId: "foreign-session" });
+  assert.deepEqual(foreign, owned);
+  compare({ ...delta(18, "FOREIGN_RUN"), productRunId: "foreign-run" });
+  assert.doesNotMatch(JSON.stringify(owned), /FOREIGN_/u);
+  compare(runtimeEvent("provider_reasoning_end", 19, { messageKey, reasoningId, text: "最终思考", status: "completed" }));
+  assert.equal(reasoning(owned).assistantTurn?.providerReasoningSegments?.[0].text, "最终思考");
+  compare(runtimeEvent("branch_changed", 20, { previousLeafId: leaf }, session, run, "new-branch"));
+  assert.equal(owned.activeLeafId, "new-branch");
+  compare(delta(21, "本分支没有旧载体"));
+  assert.equal(reasoning(owned), undefined);
+}
+
+function assertDurableEntryUpsertsKeepOrderAndMetadata(): void {
+  const projector = new PiChatUiProjector();
+  const entries: PiSessionBranchEntryView[] = [
+    messageEntry("user", null, 1, { role: "user", content: [
+      { type: "text", text: "Original prompt" }, { type: "image", mimeType: "image/png" }
+    ] }),
+    { type: "custom", id: "repeated", parentId: "user", timestamp: isoTime(2), customType: "fixture-diagnostic", data: { message: "Earlier diagnostic" } },
+    messageEntry("tool-call", "repeated", 3, { role: "assistant", content: [
+      { type: "toolCall", id: "read", name: "note_read", arguments: { relativePath: "Fixture.md" } }
+    ] }),
+    messageEntry("tool-result", "tool-call", 4, { role: "toolResult", toolCallId: "read", toolName: "note_read", content: "Content", isError: false }),
+    messageEntry("user", "tool-result", 5, { role: "user", content: "Edited prompt" }),
+    messageEntry("repeated", "user", 6, { role: "assistant", content: "Answer replacing the earlier diagnostic" })
+  ];
+  const view = projector.projectSessionBranch({ piSessionId: "branch-with-duplicates", activeLeafId: "repeated", entries });
+  assert.deepEqual(view.messages.map(message => piEntryIdFromProjectedMessageId(message.id)), ["user", "repeated", undefined]);
+  assert.equal(view.messages[0].text, "Edited prompt");
+  assert.equal(view.messages[0].images?.length, 1, "duplicate durable updates keep untouched previous fields");
+  assert.equal(view.messages[1].text, "Answer replacing the earlier diagnostic");
+  assert.equal(view.messages[1].role, "assistant");
+  assert.equal(onlyTool(view).status, "completed");
+  assert.deepEqual(view.pendingToolCallIds, []);
 }
 
 function assertLiveReadCompletionSurvivesAnswerDeltas(): void {

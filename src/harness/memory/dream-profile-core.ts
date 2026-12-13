@@ -1,5 +1,6 @@
 import { USER_PROFILE_SLOTS, USER_PROFILE_ITEM_HARD_MAX_CHARS, profileSlotDefinition, type UserProfileSection } from "./user-profile-core";
 import type { PersonalMemoryRecord } from "./personal-memory-contracts";
+import { parseModelJson } from "../../core/model-json";
 export interface DreamUserProfileCandidate { section: UserProfileSection; profileKey: string; text: string }
 export function userProfileMemoryEligible(record: PersonalMemoryRecord): boolean {
   if (record.pinned) return false;
@@ -27,7 +28,7 @@ export function buildUserProfileDreamPrompt(record: PersonalMemoryRecord): { sys
 }
 export function parseUserProfileDreamCandidates(text: string): DreamUserProfileCandidate[] {
   if (text.trim() === "no_change") return [];
-  let value: unknown; try { value = JSON.parse(text); } catch { throw new Error("记忆整理结果无效，画像未保存。请稍后重新整理。"); }
+  let value: unknown; try { value = parseModelJson(text); } catch { throw new Error("记忆整理结果无效，画像未保存。请稍后重新整理。"); }
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("记忆整理结果无效，画像未保存。请稍后重新整理。");
   const rows = (value as Record<string, unknown>).userProfileItems;
   if (Object.keys(value).some(key => key !== "userProfileItems") || !Array.isArray(rows) || rows.length > 1) throw new Error("记忆整理结果无效，画像未保存。请稍后重新整理。");

@@ -32,7 +32,7 @@ const LAND_MS = 420;
 /** 日记页里的「N 月人格」二级页：揭晓与结果。只有用户点击才请求云端。 */
 export class DiaryPersonaPanel {
   private month = "";
-  private phase: "reveal" | "result" = "result";
+  private phase: "reveal" | "result" | "ready" = "result";
   private landed = 0;
   private fresh = false;
   private busy = false;
@@ -76,15 +76,18 @@ export class DiaryPersonaPanel {
     button.onclick = () => { void this.open(month, !result); };
   }
 
-  async open(month: string, generate: boolean): Promise<void> {
-    this.clearTimers(); this.generation++;
+  async open(month: string, generate: boolean, waitForUser = false): Promise<void> {
+    this.clearTimers(); const generation = ++this.generation;
     this.month = month; this.error = null; this.quota = null; this.yearEligible.clear();
     this.root.hidden = false; this.host.show();
-    this.entries = await this.host.monthEntries(month);
+    const entries = await this.host.monthEntries(month);
+    if (generation !== this.generation) return;
+    this.entries = entries;
     this.fly = sentences(eligibleEntries(this.entries));
+    if (waitForUser && !this.resultFor(month)) { this.phase = "ready"; this.render(); return; }
     if (generate || !this.resultFor(month)) { await this.generate(); return; }
     this.phase = "result"; this.fresh = true; this.render();
-    void this.refreshQuota();
+    if (!waitForUser) void this.refreshQuota();
   }
   close(): void { this.clearTimers(); this.generation++; this.root.hidden = true; disposeChildren(this.root); }
   dispose(): void { this.close(); }
@@ -151,6 +154,12 @@ export class DiaryPersonaPanel {
     });
     title.createEl("h1", { text: this.title(this.month) });
     if (this.phase === "result") this.renderResult(head);
+    else if (this.phase === "ready") {
+      const ready = this.root.createDiv({ cls: "journal-persona-status" });
+      const enough = eligibleEntries(this.entries).length >= PERSONA_MIN_ENTRIES;
+      ready.createSpan({ text: enough ? this.t("本月尚未生成", "No result this month") : personaErrorText("NOT_ENOUGH_ENTRIES", this.zh) });
+      if (enough) this.host.button(ready, this.t("生成人格", "Generate persona"), () => this.generate(), "is-primary");
+    }
     else this.root.createDiv({ cls: "journal-persona-reveal" });
     if (this.phase === "reveal") this.renderReveal();
   }

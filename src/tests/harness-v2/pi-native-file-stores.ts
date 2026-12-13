@@ -6,6 +6,7 @@ import {
   realpath,
   rm,
   stat,
+  utimes,
   writeFile
 } from "node:fs/promises";
 import * as os from "node:os";
@@ -62,10 +63,28 @@ export async function runPiNativeFileStoreTests(): Promise<void> {
     assert.equal(created.sessionFile, undefined);
     const withSessionFile = await catalog.sessionFile(
       "conversation-a",
-      sessionFile,
+      process.platform === "win32" ? path.join(catalog.sessionRootPath.toUpperCase(), path.basename(sessionFile)) : sessionFile,
       ++now
     );
     assert.equal(withSessionFile.sessionFile, sessionFile);
+    const reopened = new FileConversationCatalog({ storageRootPath, vaultId: "vault-a" });
+    assert.equal(await reopened.sessionFile("conversation-a"), withSessionFile.sessionFile);
+    assert.equal((await catalog.sessionFile("conversation-a", sessionFile, ++now)).sessionFile, sessionFile);
+    const installed = await readFile(catalog.filePath, "utf8");
+    const originalStat = await stat(catalog.filePath);
+    const result = await catalog.get("conversation-a");
+    assert.equal(result?.title, "First");
+    Object.assign(result!, { title: "changed by a caller" });
+    assert.equal((await catalog.get("conversation-a"))?.title, "First", "reading a warm catalog still returns independent records");
+    const edited = installed.replace('"First"', '"Third"');
+    assert.notEqual(edited, installed);
+    await writeFile(catalog.filePath, edited);
+    await utimes(catalog.filePath, originalStat.atime, originalStat.mtime);
+    assert.equal((await catalog.get("conversation-a"))?.title, "Third", "a same-size external update remains visible");
+    await writeFile(catalog.filePath, "{");
+    await assert.rejects(catalog.get("conversation-a"), { code: "store-corrupt" });
+    await writeFile(catalog.filePath, installed);
+    assert.equal((await catalog.get("conversation-a"))?.sessionFile, sessionFile);
     await writeFile(sessionFile, "{\"type\":\"session\"}\n", "utf8");
 
     assert.equal((await catalog.list()).length, 1);
@@ -451,6 +470,23 @@ async function assertStoreRenameRetryChains(root: string): Promise<void> {
     assert.equal((await catalog.diagnostics("retry-conversation")).length, 1);
   });
   const catalogBytes = await readFile(catalog.filePath, "utf8");
+  let reopened = false;
+  await withRenameFaults("win32", (target, attempt) => {
+    if (target === catalog.filePath && attempt === 1) {
+      reopened = true;
+      return renameError("EBUSY");
+    }
+    return undefined;
+  }, async trace => {
+    const candidates = await catalog.listAutoArchiveCandidates(100);
+    assert.deepEqual(await catalog.archiveInactive(candidates, 100, () => !reopened), [],
+      "a foreground task reopened during a sharing violation must not be archived");
+    assert.deepEqual(trace.waits, [25]);
+    assert.equal(trace.attempts.length, 1, "do not retry a superseded background edit");
+    assert.equal(await readFile(catalog.filePath, "utf8"), catalogBytes);
+    assert.equal((await catalog.get("retry-conversation"))?.status, "active");
+    assert.equal((await readdir(path.dirname(catalog.filePath))).some(name => name.endsWith(".tmp")), false);
+  });
   const catalogError = renameError("EBUSY");
   await withRenameFaults("win32", target => target === catalog.filePath ? catalogError : undefined, async trace => {
     await assert.rejects(catalog.rename("retry-conversation", "Must not publish", 4), error => error === catalogError);

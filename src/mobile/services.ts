@@ -18,6 +18,7 @@ import { TFolder, TFile, type App, type EventRef } from "obsidian";
 import type { HomeHost } from "../home/home-host";
 import { EchoInkTodoStore } from "../home/todo-store";
 import { HomeActivityCore } from "../home/home-activity-core";
+import { subscribeVaultFileChanges } from "../platform/vault-events";
 import { BUILTIN_SKILLS } from "../harness/resources/builtin-skills";
 import { SkillContentResolver, adapterSkillContentFiles, SKILL_PRODUCT_RULES } from "../harness/resources/skill-content";
 import type { AccountService } from "../membership/account-service";
@@ -82,6 +83,7 @@ export class MobileServices implements HomeHost {
   readonly englishPage: MobileEnglishDiaryPort;
   readonly app: App;
   readonly homeActivity: HomeActivityCore;
+  private disposeActivityVault?: () => void;
   private preferenceRoot: string;
   private readonly todos: EchoInkTodoStore;
   private capabilitiesService?: MobileCapabilitiesService;
@@ -283,12 +285,14 @@ export class MobileServices implements HomeHost {
     await this.homeActivity.initialize(); await this.todos.initialize();
     this.homeActivity.restoreOpen(this.app.workspace.getActiveFile()?.path ?? null);
     this.registerEvent(this.app.workspace.on("file-open", file => this.homeActivity.open(file?.path ?? null)));
-    this.registerEvent(this.app.vault.on("create", file => { if (file instanceof TFile) this.homeActivity.record(file.path, "created"); }));
-    this.registerEvent(this.app.vault.on("modify", file => { if (file instanceof TFile) { this.homeActivity.record(file.path, "modified"); } }));
-    this.registerEvent(this.app.vault.on("rename", (file, old) => this.homeActivity.rename(old, file.path)));
-    this.registerEvent(this.app.vault.on("delete", file => this.homeActivity.delete(file.path)));
+    this.disposeActivityVault?.();
+    this.disposeActivityVault = subscribeVaultFileChanges(this.app.vault, event => {
+      if (event.kind === "rename") this.homeActivity.rename(event.oldPath, event.path, event.isFile);
+      else if (event.kind === "delete") this.homeActivity.delete(event.path, event.isFile);
+      else if (event.isFile) this.homeActivity.record(event.path, event.kind === "create" ? "created" : "modified");
+    });
   }
-  async dispose() { this.journalFormatService?.dispose(); (this.englishPage as MobileEnglishDiaryService).dispose(); (this.knowledgePage as MobileKnowledgePageService).dispose(); (this.modules as MobileModuleService).dispose(); this.todos.dispose(); this.lifestyle?.dispose(); await this.memoryService?.suspend(); await this.homeActivity.dispose(); }
+  async dispose() { this.disposeActivityVault?.(); this.disposeActivityVault = undefined; this.journalFormatService?.dispose(); (this.englishPage as MobileEnglishDiaryService).dispose(); (this.knowledgePage as MobileKnowledgePageService).dispose(); (this.modules as MobileModuleService).dispose(); this.todos.dispose(); this.lifestyle?.dispose(); await this.memoryService?.suspend(); await this.homeActivity.dispose(); }
   lifestyle!: MobileLifestyleService;
   get accountService() { return this.host.accountService; }
   async initializeFinance() { this.lifestyle = new MobileLifestyleService(this, this.preferenceRoot); await this.lifestyle.initialize(); }

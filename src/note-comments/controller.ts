@@ -93,11 +93,27 @@ export class NoteCommentController implements SelectionToolbarContributor {
   private editorExtension(controller: NoteCommentController) {
     return ViewPlugin.fromClass(class {
       decorations: DecorationSet = Decoration.none;
-      constructor(readonly view: EditorView) { controller.editors.add(view); this.decorations = controller.decorationsFor(view); }
+      private path: string | undefined;
+      private enabled = controller.live();
+      constructor(readonly view: EditorView) {
+        controller.editors.add(view);
+        this.path = controller.editorPath(view);
+        this.decorations = controller.decorationsFor(this.path, () => view.state.doc.toString());
+      }
       update(update: ViewUpdate) {
-        if (update.docChanged) controller.mapChanges(update);
-        if (update.docChanged || update.viewportChanged || update.transactions.some(tr => tr.effects.some(effect => effect.is(controller.redraw)))) this.decorations = controller.decorationsFor(update.view);
-        if (update.docChanged || update.geometryChanged || update.viewportChanged) controller.schedulePosition();
+        const path = controller.editorPath(this.view), sameFile = path === this.path;
+        const enabled = controller.live(), settingsChanged = enabled !== this.enabled;
+        this.enabled = enabled;
+        this.path = path;
+        const redraw = update.transactions.some(tr => tr.effects.some(effect => effect.is(controller.redraw)));
+        if (update.docChanged || !sameFile || redraw || settingsChanged) {
+          let next: string | undefined;
+          const markdown = () => next ??= update.state.doc.toString();
+          if (update.docChanged && sameFile && path) controller.mapChanges(path, update, markdown);
+          this.decorations = controller.decorationsFor(path, markdown);
+        }
+        if (settingsChanged) controller.scheduleRender();
+        if (update.docChanged || !sameFile || update.geometryChanged || update.viewportChanged) controller.schedulePosition();
       }
       destroy() { controller.editors.delete(this.view); }
     }, { decorations: instance => instance.decorations });
@@ -244,15 +260,15 @@ export class NoteCommentController implements SelectionToolbarContributor {
 
   // ---- Editor underlines -------------------------------------------------
   private editorPath(view: EditorView): string | undefined { return view.state.field(Obsidian.editorInfoField, false)?.file?.path; }
-  private decorationsFor(view: EditorView): DecorationSet {
-    const filePath = this.editorPath(view);
+  private decorationsFor(filePath: string | undefined, readMarkdown: () => string): DecorationSet {
     if (!filePath || !this.live()) return Decoration.none;
-    const markdown = view.state.doc.toString();
     const marks: import("@codemirror/state").Range<Decoration>[] = [];
     const spans: { id: string; anchor: SelectionAnchor }[] = this.threadsFor(filePath).map(thread => ({ id: thread.id, anchor: thread.anchor }));
     if (this.draft?.path === filePath) spans.push({ id: DRAFT, anchor: this.draft.anchor });
+    let markdown: string | undefined;
     for (const item of spans) {
       if (item.anchor.invalid) continue;
+      markdown ??= readMarkdown();
       const span = resolveSourceSpan(markdown, item.anchor, this.versions.get(item.id) === markdown);
       if (!span || span.from === span.to) continue;
       const cls = `echoink-comment-mark${item.id === this.activeId ? " is-active" : ""}${item.id === DRAFT ? " is-draft" : ""}`;
@@ -260,19 +276,21 @@ export class NoteCommentController implements SelectionToolbarContributor {
     }
     return Decoration.set(marks, true);
   }
-  private mapChanges(update: ViewUpdate): void {
-    const filePath = this.editorPath(update.view);
-    if (!filePath) return;
-    const previous = update.startState.doc.toString(), next = update.state.doc.toString();
+  private mapChanges(filePath: string, update: ViewUpdate, readMarkdown: () => string): void {
+    let previous: string | undefined;
     let moved = false, broken = false;
     for (const thread of this.service.threads(filePath, true)) {
       if (!thread.anchor.source || thread.anchor.invalid) continue;
       const before = JSON.stringify(thread.anchor);
-      mapSourceChangeOnce(this.versions, thread.id, thread.anchor, update.changes, previous, next);
+      previous ??= update.startState.doc.toString();
+      mapSourceChangeOnce(this.versions, thread.id, thread.anchor, update.changes, previous, readMarkdown());
       if (JSON.stringify(thread.anchor) !== before) moved = true;
       if (thread.anchor.invalid) broken = true;
     }
-    if (this.draft?.path === filePath && this.draft.anchor.source && !this.draft.anchor.invalid) mapSourceChangeOnce(this.versions, DRAFT, this.draft.anchor, update.changes, previous, next);
+    if (this.draft?.path === filePath && this.draft.anchor.source && !this.draft.anchor.invalid) {
+      previous ??= update.startState.doc.toString();
+      mapSourceChangeOnce(this.versions, DRAFT, this.draft.anchor, update.changes, previous, readMarkdown());
+    }
     if (moved) this.service.anchorChanged();
     // A comment whose text was just edited away switches to "text changed" at once.
     if (broken) this.scheduleRender();
@@ -496,7 +514,7 @@ export class NoteCommentController implements SelectionToolbarContributor {
 
   // ---- Positioning ---------------------------------------------------------
   private schedulePosition(): void {
-    if (this.disposed || this.positionFrame) return;
+    if (this.disposed || this.positionFrame || !this.surfaces.size) return;
     const win = this.plugin.app.workspace.containerEl.ownerDocument.defaultView!;
     this.positionFrame = win.requestAnimationFrame(() => { this.positionFrame = 0; for (const surface of this.surfaces.values()) this.position(surface); });
   }

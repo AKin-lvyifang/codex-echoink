@@ -54,6 +54,10 @@ export class InlineRequestService {
   /** A queue already ready at boot pauses; handling a still-blocking predecessor resumes its successors normally. */
   canAutomaticallyRegenerate(id: string): boolean { return this.requests.has(id) && !this.restoredReadyQueues.has(id); }
   subscribe(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
+  hasRequests(path: string): boolean {
+    for (const request of this.requests.values()) if (request.path === path) return true;
+    return false;
+  }
   list(path?: string): InlineRequest[] { return [...this.requests.values()].filter(r => !path || r.path === path).sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map(r => structuredClone(r)); }
   get(id: string): InlineRequest | undefined { const r = this.requests.get(id); return r && structuredClone(r); }
   compare(id: string): void {

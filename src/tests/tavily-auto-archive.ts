@@ -6,7 +6,7 @@ import { webSearchAvailable } from "../tools/web-search-settings";
 import { searchTavily, TavilyError, type TavilyTransport } from "../tools/tavily-search";
 import { normalizeSettingsData } from "../settings/settings";
 import { PiWebSearchSecurity, createWebSearchTool } from "../harness/pi-native/pi-web-search";
-import { ConversationAutoArchive } from "../plugin/conversation-auto-archive";
+import { ConversationAutoArchive, type AutoArchivePort } from "../plugin/conversation-auto-archive";
 import { FileConversationCatalog } from "../harness/pi-native/file-conversation-catalog";
 import { createAgentSession, ModelRuntime, SessionManager, SettingsManager, CURRENT_SESSION_VERSION, VERSION } from "@earendil-works/pi-coding-agent";
 import { InMemoryCredentialStore, InMemoryModelsStore } from "@earendil-works/pi-ai";
@@ -105,12 +105,25 @@ try {
   for (const id of ["old","threshold","recent","viewed","running","queue","pinned","draft","run-recent"]) {
     await archiveCatalog.upsert({conversationId:id,piSessionId:`pi-${id}`,vaultId:archiveCatalog.vaultId,title:id,status:"active",defaultMemoryMode:"normal",createdAt:old,updatedAt:id==="recent"?now:id==="threshold"?now-7*86_400_000:old});
   }
+  const draftEntry = (await archiveCatalog.get("draft"))!;
+  await archiveCatalog.drafts("draft", [{ draftId: "stored-draft", conversationId: "draft", piSessionId: draftEntry.piSessionId,
+    source: "restart", text: "synthetic draft", createdAt: now }]);
   const protectedIds = new Set(["viewed","running","queue","pinned"]);
-  const archiver = new ConversationAutoArchive({days:()=>days,list:()=>archiveCatalog.list({statuses:["active"]}),
-    activity:async id => ({updatedAt:id==="run-recent"?now:(await archiveCatalog.get(id))!.updatedAt,hasDrafts:id==="draft"}),
-    isProtected:id=>protectedIds.has(id),archive:async id=>{await archiveCatalog.status(id,"archived");},changed:async()=>{refreshes++;},onError:()=>{errors++;}},()=>now);
+  const checked: string[] = [];
+  const port: AutoArchivePort = {
+    days: () => days, catalog: archiveCatalog,
+    runs: {
+      recentlyActiveConversations: async ids => new Set(ids.has("run-recent") ? ["run-recent"] : []),
+      archiveActivityReader: () => async () => ({ latest: id => id === "run-recent" ? now : 0 })
+    },
+    isProtected: id => protectedIds.has(id), sync: async () => {},
+    prepare: async id => { checked.push(id); }, archived: async () => {},
+    changed: async () => { refreshes++; }, onError: () => { errors++; }
+  };
+  const archiver = new ConversationAutoArchive(port, () => now);
   await archiver.scan(); assert.equal((await archiveCatalog.get("old"))!.status,"active");
   days=7; archiver.configure(); await archiver.scan();
+  assert.deepEqual(checked, ["old"], "drafted, protected and provably active tasks skip preparation");
   assert.equal((await archiveCatalog.get("old"))!.status,"archived"); assert.equal(refreshes,1);
   for (const id of ["threshold","recent","viewed","running","queue","pinned","draft","run-recent"]) assert.equal((await archiveCatalog.get(id))!.status,"active",id);
   await archiveCatalog.status("old","active"); await archiver.scan(); assert.equal((await archiveCatalog.get("old"))!.status,"active","restore resets catalog activity");
@@ -118,13 +131,85 @@ try {
   await archiver.dispose(); assert.equal(errors,0);
   let unblock!: () => void; let scans = 0; let mutations = 0;
   days = 7;
-  const delayed = new ConversationAutoArchive({days:()=>days,
-    list:async()=>{scans++;await new Promise<void>(resolve=>{unblock=resolve;});return archiveCatalog.list({statuses:["active"]});},
-    activity:async()=>({updatedAt:old,hasDrafts:false}),isProtected:()=>false,
-    archive:async()=>{mutations++;},changed:async()=>{},onError:()=>{errors++;}},()=>now);
+  const delayed = new ConversationAutoArchive({
+    ...port, catalog: {
+      listAutoArchiveCandidates: async cutoff => {
+        scans++;
+        await new Promise<void>(resolve => { unblock = resolve; });
+        return archiveCatalog.listAutoArchiveCandidates(cutoff);
+      },
+      archiveInactive: async () => { mutations++; return []; }
+    }
+  }, () => now);
   delayed.configure(); const first = delayed.scan(); const second = delayed.scan();
   assert.equal(scans,1,"concurrent scans share one flight"); days=0; delayed.configure(); unblock();
   await Promise.all([first,second]); assert.equal(mutations,0,"turning off while awaiting IO prevents subsequent archives");
   await delayed.dispose(); assert.equal(errors,0);
+  let beginBulk!: () => void, endBulk!: () => void;
+  const startedBulk = new Promise<void>(resolve => { beginBulk = resolve; });
+  const releaseBulk = new Promise<void>(resolve => { endBulk = resolve; });
+  days = 7;
+  const bulk = new ConversationAutoArchive({
+    ...port, runs: {
+      recentlyActiveConversations: async (_ids, _cutoff, live) => {
+        beginBulk(); await releaseBulk;
+        assert.equal(live(), false);
+        return new Set();
+      },
+      archiveActivityReader: () => async () => assert.fail("disabled scan cannot read scoped activity")
+    },
+    prepare: async () => { mutations++; }
+  }, () => now);
+  bulk.configure();
+  const scan = bulk.scan();
+  await startedBulk;
+  days = 0; bulk.configure(); endBulk();
+  await scan; await bulk.dispose();
+  assert.equal(mutations, 0); assert.equal(errors, 0);
+  // Every write below lands after the scan read these entries as inactive.
+  // One failed release must not strand the rest of the batch.
+  const raceCatalog = new FileConversationCatalog({ storageRootPath: path.join(root, "race"), vaultId: "race", now: () => now });
+  await raceCatalog.initialize();
+  const raceIds = ["active", "draft", "failed", "new-run", "renamed", "restored", "valid", "write"];
+  for (const id of raceIds) {
+    await raceCatalog.upsert({ conversationId: id, piSessionId: "pi-" + id, vaultId: raceCatalog.vaultId,
+      title: id, status: "active", defaultMemoryMode: "normal", createdAt: old, updatedAt: old });
+  }
+  const lateChanges = new Set<string>(), completed: string[] = [];
+  const raceRuns = new FileProductRunStore({ storageRootPath: raceCatalog.storageRootPath, catalog: raceCatalog, vaultId: raceCatalog.vaultId });
+  await raceRuns.initialize();
+  days = 7;
+  const race = new ConversationAutoArchive({
+    ...port, catalog: raceCatalog, runs: raceRuns,
+    isProtected: id => lateChanges.has(id),
+    prepare: async id => {
+      if (id === "failed") throw new Error("one session still busy");
+      if (id !== "write") return;
+      lateChanges.add("active");
+      await raceCatalog.drafts("draft", [{ conversationId: "draft", piSessionId: "pi-draft",
+        text: "new unsent message", draftId: "later", source: "restart", createdAt: now }]);
+      await raceRuns.create({ productRunId: "live", conversationId: "new-run", piSessionId: "pi-new-run",
+        userEntryId: "entry", toolCallIds: [], memoryMode: "normal", state: "accepted",
+        activeLeafId: null, createdAt: now, updatedAt: now });
+      await raceCatalog.rename("renamed", "latest title");
+      await raceCatalog.status("restored", "archived");
+      await raceCatalog.status("restored", "active");
+    },
+    archived: async ids => { completed.push(...ids); }
+  }, () => now);
+  await race.scan(); await race.dispose();
+  assert.deepEqual(completed.sort(), ["valid", "write"]);
+  assert.equal((await raceCatalog.drafts("draft"))[0].text, "new unsent message");
+  assert.equal((await raceCatalog.get("renamed"))?.title, "latest title");
+  assert.deepEqual((await raceCatalog.list({ statuses: ["active"] })).map(entry => entry.conversationId).sort(), raceIds.slice(0, 6));
+  assert.equal(errors, 1); assert.equal(refreshes, 2);
+  const cancelled = new ConversationAutoArchive({
+    ...port, catalog: raceCatalog, runs: raceRuns, isProtected: () => false,
+    prepare: async () => { days = 0; cancelled.configure(); },
+    archived: async () => assert.fail("disabled during preparation")
+  }, () => now);
+  await cancelled.scan(); await cancelled.dispose();
+  assert.equal(errors, 1); assert.equal(refreshes, 2);
+  assert.equal((await raceCatalog.get("failed"))?.status, "active");
   console.log("Tavily transport, settings persistence, native Pi tool loop/toggle/read-only/replay, and local catalog auto-archive checks passed (controlled responses; pinned protection port only, no existing pin UI).");
 } finally { await rm(root,{recursive:true,force:true}); }

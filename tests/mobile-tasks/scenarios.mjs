@@ -522,15 +522,24 @@ export async function taskScenarios({ MobileRuntime, MobileStore, loadMobileSett
 
   await test("each task retains its own warm search through sends/stop and invalidates real host events", async () => {
     const state = await fixture(); const a = state.store.session.id, b = (await state.store.createSession()).id;
-    let reads = 0, released = 0; const read = state.app.vault.read.bind(state.app.vault);
+    let reads = 0; const read = state.app.vault.read.bind(state.app.vault);
     state.app.vault.read = async file => { reads++; return read(file); };
-    const off = state.app.vault.offref.bind(state.app.vault); state.app.vault.offref = event => { released++; off(event); };
+    const on = state.app.vault.on.bind(state.app.vault), off = state.app.vault.offref.bind(state.app.vault);
+    const attached = [], released = [];
+    state.app.vault.on = (...args) => { const ref = on(...args); attached.push(ref); return ref; };
+    state.app.vault.offref = ref => { released.push(ref); off(ref); };
     await state.runtime.send("手机", a); await state.runtime.send("先完成", a); assert.equal(reads, 1);
     await state.runtime.stopTask(a); await state.runtime.send("本地问答", a); assert.equal(reads, 1);
     await state.runtime.send("手机", b); assert.equal(reads, 2, "Another task owns a separate index");
     const file = state.app.vault.getAbstractFileByPath("笔记/来源.md"); state.files.set(file.path, "修改后的平板决定"); state.app.vault.trigger("modify", file);
     await state.runtime.send("平板", a); await state.runtime.send("平板", b); assert.equal(reads, 4);
-    state.runtime.dispose(); assert.equal(released, 8); state.runtime.dispose(); assert.equal(released, 8);
+    assert.deepEqual(attached.map(ref => ref.name).sort(), ["create", "delete", "modify", "rename"], "both indexes use one host subscription per change type");
+    assert.equal(released.length, 0);
+    state.runtime.dispose();
+    assert.equal(released.length, attached.length);
+    assert.ok(attached.every(ref => released.includes(ref)), "tear down all four original host subscriptions");
+    state.runtime.dispose();
+    assert.equal(released.length, attached.length, "repeat disposal has no effect");
   });
 
   await test("stopping pauses old queue; new explicit input runs alone and cold reopening never replays", async () => {

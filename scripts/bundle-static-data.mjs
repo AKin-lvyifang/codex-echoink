@@ -92,6 +92,17 @@ export function compressPinyinDictionary(source, fileName) {
 export const pinyinDictionaryCompressionPlugin = {
   name: "echoink-pinyin-dictionary-storage",
   setup(build) {
+    // The local lazy loader uses require so dictionary evaluation waits for a
+    // pinyin search. Keep it on the official ESM entry and compressed data.
+    build.onResolve({ filter: /^pinyin-pro$/ }, async args => {
+      if (args.kind !== "require-call" || !args.importer.endsWith("note-pinyin.ts")) return;
+      const packagePath = require.resolve("pinyin-pro/package.json");
+      const metadata = JSON.parse(await fs.readFile(packagePath, "utf8"));
+      if (metadata.version !== "3.29.3" || metadata.module !== "./dist/esm/index.mjs") {
+        throw new Error("pinyin-pro package changed; re-audit the official ESM entry.");
+      }
+      return { path: path.join(path.dirname(packagePath), metadata.module), sideEffects: false };
+    });
     build.onLoad({ filter: /[\\/]pinyin-pro[\\/]dist[\\/]esm[\\/]data[\\/](?:dict[1-5]|surname)\.mjs$/ }, async (args) => {
       const metadata = JSON.parse(await fs.readFile(path.resolve(path.dirname(args.path), "../../../package.json"), "utf8"));
       if (metadata.version !== "3.29.3") {
