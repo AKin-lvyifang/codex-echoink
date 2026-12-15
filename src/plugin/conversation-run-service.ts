@@ -197,7 +197,7 @@ export class ConversationRunService {
     this.resumeErrors.delete(id);
     const flight = Promise.resolve().then(async () => {
       await this.taskLifecycle?.ready;
-      if (!(Platform.isDesktopApp && (this.session(id).agentId ?? GENERAL_ASSISTANT_ID) === GENERAL_ASSISTANT_ID) && this.taskLifecycle?.ownsConversation(id) && await this.taskLifecycle.resume(id) === "restored") return "completed";
+      if (!(Platform.isDesktopApp && (this.session(id).agentId ?? GENERAL_ASSISTANT_ID) === GENERAL_ASSISTANT_ID) && this.taskLifecycle?.ownsConversation(id) && await this.taskLifecycle.resume(id, controller.signal) === "restored") return "completed";
       if (submitted) repairQueuedXiaoechoModelSelection(this.plugin.settings, submitted);
       const prepared = await this.plugin.prepareTaskResume(id, message, submitted, controller.signal);
       if (controller.signal.aborted) return "cancelled";

@@ -11,6 +11,7 @@ import {
 } from "../knowledge-base/knowledge-maintenance-protocol";
 import { canonicalRawMarkdownForDigest, rawDigestFingerprint } from "../knowledge-base/raw-digest";
 import { maintenanceFailureText } from "../knowledge-base/maintenance-user-copy";
+import { emptyKnowledgeFolderBindings, registerKnowledgeFolderBindings } from "../knowledge-base/root-paths";
 import { VaultDomainService } from "../harness/pi-native/vault-domain-service";
 import { ObsidianVaultDomainAdapter } from "../plugin/obsidian-vault-domain-adapter";
 import {
@@ -67,6 +68,9 @@ export async function runKnowledgeLinkSourceCharacterizationTests(): Promise<voi
   const root = await realpath(await mkdtemp(path.join(tmpdir(), "echoink-source-characterization-")));
   try {
     console.log("Source characterization: real production port + VaultDomainService; temporary host fixture, no Provider.");
+    await runShortSourceWriteAndResume(path.join(root, "short-resume"));
+    await runShortSourceWriteAndResume(path.join(root, "short-ambiguous"), true);
+    assertShortSourceValidation();
     for (const scenario of SCENARIOS) {
       const started = performance.now();
       const before = originalNote(scenario.old);
@@ -111,12 +115,160 @@ export async function runKnowledgeLinkSourceCharacterizationTests(): Promise<voi
     console.log(`PASS: ${SCENARIOS.length} characterization scenarios; elapsedMs=${Math.round(performance.now() - startedAt)}; networkAttempts=0.`);
     console.log("Boundary: prior sources survive only with server-authenticated expectedTarget baseline; adopted evidence contains this batch's sources only.");
     console.log("Boundary: multiple selected sources still require an explicit relation to current evidence; old provenance alone cannot select a current source.");
-    console.log("Not verified: real Obsidian UI, real model tendency to omit markers, custom folder bindings, or the proposed backlink implementation.");
+    console.log("Not verified: real Obsidian UI or Provider.");
   } finally {
     globalThis.fetch = originalFetch;
     restoreRequestUrl();
     await rm(root, { recursive: true, force: true });
   }
+}
+
+async function runShortSourceWriteAndResume(root: string, ambiguous = false): Promise<void> {
+  const vault = path.join(root, "vault"), privateRoot = path.join(root, "private");
+  const fixture = await nativeJournalFixture(vault);
+  const ordinary = "材料/实验记录.md", current = "材料/校准记录.md", old = "旧材料/校准清单.md";
+  const written = "wiki/实验记录.md", pending = "wiki/校准要点.md";
+  const sourcePaths = [ordinary, current];
+  const oldText = "# 校准清单\n\n历次设备校准需要保存原始读数。\n";
+  const oldMarker = sourceMarker(old, sha256(oldText));
+  const shortLink = "[[校准清单#历史记录|旧校准记录]]";
+  const other = "材料/校准清单.md";
+  const otherSource = ambiguous ? `[[${other}]]\n${sourceMarker(other, sha256(oldText))}\n` : "";
+  const before = `# 校准要点\n\n## 操作\n\n保留设备编号。\n\n## 来源\n\n${shortLink}\n${oldMarker}\n${otherSource}`;
+  const after = before.replace("保留设备编号。", "保留设备编号，并记录校准时间。");
+  const config = emptyKnowledgeFolderBindings();
+  Object.assign(config.roles.raw, { enabled: true, readPaths: ["材料", "旧材料"], writePath: "材料" });
+  Object.assign(config.roles.wiki, { enabled: true, readPaths: ["wiki"], writePath: "wiki" });
+  const release = registerKnowledgeFolderBindings(vault, () => config);
+  let port: ProductionPiKnowledgeMaintenanceToolPort | undefined;
+  let restarted: ProductionPiKnowledgeMaintenanceToolPort | undefined;
+  try {
+    const adapter = new ObsidianVaultDomainAdapter(fixture.app, VAULT_ID, vault);
+    const domain = new VaultDomainService(adapter, { allowMissingParentDirectories: true });
+    const writes: string[] = [];
+    const createFile = adapter.createFile.bind(adapter), updateFile = adapter.updateFile.bind(adapter);
+    adapter.createFile = async (...args) => { await createFile(...args); writes.push(args[0].relativePath); };
+    adapter.updateFile = async (...args) => { await updateFile(...args); writes.push(args[0].relativePath); };
+    const makePort = () => new ProductionPiKnowledgeMaintenanceToolPort({ vaultRootPath: vault, privateKnowledgeRootPath: privateRoot, vaultId: VAULT_ID, userId: "fixture", deviceId: "fixture", domainService: domain, dateKey: () => "2026-10-15" });
+    port = makePort();
+    await port.initialize();
+    const input = {
+      vaultId: VAULT_ID, conversationId: "short-source-resume", piSessionId: "short-source-resume", productRunId: "short-source-resume", toolCallId: "short-source-write", mode: "maintain" as const, request: "", sourcePaths,
+      preferenceSnapshot: { profileVersion: "echoink-knowledge-preference-profile-v1" as const, state: "default" as const, revision: `sha256:${"a".repeat(64)}` }
+    };
+    const interruption = "synthetic interruption before the short-source page's write-ahead log";
+    await fixture.write(ordinary, "# 实验记录\n\n实验记录需要标注负责人员。\n");
+    await fixture.write(current, "# 校准记录\n\n设备校准完成后应记录校准时间。\n");
+    await fixture.write(old, oldText);
+    if (ambiguous) await fixture.write(other, oldText);
+    await fixture.write(pending, before);
+    if (!ambiguous) {
+      const state = port.state, createWal = state.createWal.bind(state);
+      state.createWal = async wal => {
+        if (wal.actions.some(entry => entry.action.targetPath === pending)) {
+          state.createWal = createWal;
+          throw new Error(interruption);
+        }
+        return createWal(wal);
+      };
+    }
+    const first = await executeStagedMaintenanceFixture(port, domain, { ...input, candidateActions: [
+      { targetPath: written, content: "# 实验记录\n\n记录实验操作和人员分工。\n\n## 要点\n\n实验记录应标注负责人员。\n", expectedTarget: { kind: "missing" } },
+      { targetPath: pending, content: after, expectedTarget: { kind: "file", contentRevision: `sha256:${sha256(before)}` } }
+    ] }, [[ordinary], [current]]);
+    assert.equal(first.status, "failed", first.message);
+    assert.deepEqual(writes, [written], first.message);
+    assert.equal(await readFile(path.join(vault, pending), "utf8"), before);
+    const firstBytes = await readFile(path.join(vault, written), "utf8"), writesBeforeResume = writes.length;
+    const [checkpoint] = await readPrivateMaintenanceRecords(privateRoot, { vaultId: VAULT_ID });
+    const draft = checkpoint.p1?.drafts["page-1"];
+    assert.ok(draft);
+    console.log(`Short source initial write: ${first.message.split("\n")[0]}; record=${checkpoint.recordId}; draft=${sha256(draft.content)}; successful page writes=${writes.length}.`);
+    const failureCopy = "未能核对《校准要点》的来源。已保存的内容会保留。";
+    if (ambiguous) assert.equal(first.userReceipt?.text, failureCopy);
+    else assert.ok(first.message.includes(interruption), first.message);
+    assert.ok(draft.content.includes(`${shortLink}\n${oldMarker}`));
+    assert.ok(draft.content.includes(`[[${current}|`));
+    restarted = makePort();
+    await restarted.initialize();
+    const resumed = await restarted.execute({ ...input, toolCallId: "short-source-resume", p1: { stage: "resume" } });
+    if (ambiguous) {
+      assert.equal(resumed.status, "failed", resumed.message);
+      assert.match(resumed.message, /^knowledge_candidate_source_mismatch:/u);
+      assert.equal(resumed.userReceipt?.text, failureCopy);
+      assert.equal(maintenanceFailureText(resumed.message, pending, true), "Could not verify the sources for 《校准要点》. Saved work is preserved.");
+      assert.equal(await readFile(path.join(vault, pending), "utf8"), before);
+      assert.deepEqual(writes, [written]);
+      console.log("PASS: ambiguous short source is rejected before writing; write and resume name the affected page without prompting another retry.");
+      return;
+    }
+    assert.equal(resumed.status, "completed", resumed.message);
+    assert.equal(resumed.recordId, checkpoint.recordId);
+    assert.equal(resumed.maintenanceResult?.status, "completed");
+    assert.equal(await readFile(path.join(vault, pending), "utf8"), draft.content);
+    assert.equal(await readFile(path.join(vault, written), "utf8"), firstBytes);
+    assert.deepEqual(writes.slice(writesBeforeResume).filter(relative => relative === written || relative === pending), [pending]);
+    const wal = (await restarted.state.listRecoverableWals(VAULT_ID)).find(wal => wal.actions.some(entry => entry.action.targetPath === pending));
+    assert.equal(wal?.status, "completed");
+    assert.equal(wal?.authorization.contract.toolCallId, draft.toolCallId);
+    assert.equal(fixture.providerCalls(), 0);
+    console.log(`PASS: short source resumed same batch and draft; record=${checkpoint.recordId}; draft=${sha256(draft.content)}; successful page rewrites=0.`);
+  } finally {
+    await restarted?.dispose();
+    await port?.dispose();
+    release();
+  }
+}
+
+function sourceMarker(path: string, digest: string): string {
+  return `<!-- echoink-source: ${JSON.stringify({ path, revision: `sha256:${digest}` })} -->`;
+}
+
+function assertShortSourceValidation(): void {
+  const prior = "旧材料/校准清单.md", current = "材料/本次记录.md", sameName = "材料/校准清单.md";
+  const oldHash = sha256(prior), currentHash = sha256(current), currentMarker = sourceMarker(current, currentHash);
+  const oldMarker = sourceMarker(prior, oldHash), oldLink = "[[校准清单#历史记录|旧校准记录]]";
+  const baselineContent = `# 合成知识页\n\n${oldLink}\n${oldMarker}`;
+  const content = `${baselineContent}\n[[知识页的普通关联]]\n[[${current}]]\n${currentMarker}`;
+  const input = { targetPath: TARGET, baselineContent, content, selectedSources: [{ relativePath: current, contentSha256: currentHash }] };
+  const evidence = [{ relativePath: current, revision: `sha256:${currentHash}` }];
+  for (const link of [oldLink, "[[校准清单.md]]", "[[校准清单|之前的资料]]", "[旧资料](校准清单.md#历史记录)"]) {
+    const candidate = { ...input, baselineContent: baselineContent.replace(oldLink, link), content: content.replace(oldLink, link) };
+    assert.deepEqual(validateKnowledgeMaintenanceCandidateSources(candidate), evidence);
+    const completed = completeKnowledgeMaintenanceCandidateSources(candidate);
+    assert.deepEqual(validateKnowledgeMaintenanceCandidateSources({ ...candidate, content: completed }), evidence);
+    assert.ok(completed.includes(`[[${current}|原始材料]]`));
+    assert.ok(completed.includes("[[知识页的普通关联]]"));
+  }
+  const sameNameMarker = sourceMarker(sameName, sha256(sameName));
+  const mismatch = /knowledge_candidate_source_mismatch/u;
+  for (const candidate of [
+    { ...input, selectedSources: [...input.selectedSources, { relativePath: sameName, contentSha256: sha256(sameName) }] },
+    { ...input, baselineContent: `${baselineContent}\n${sameNameMarker}` }
+  ]) {
+    assert.throws(() => validateKnowledgeMaintenanceCandidateSources(candidate), mismatch);
+    assert.throws(() => completeKnowledgeMaintenanceCandidateSources(candidate), mismatch);
+  }
+  const fullPath = { ...input, content: content.replace(oldLink, `[[${prior}]]`), selectedSources: [...input.selectedSources, { relativePath: sameName, contentSha256: sha256(sameName) }] };
+  assert.deepEqual(validateKnowledgeMaintenanceCandidateSources(fullPath), evidence);
+  assert.deepEqual(validateKnowledgeMaintenanceCandidateSources({ ...fullPath, content: content.replace(oldLink, `[[../${prior}]]`) }), evidence);
+  assert.throws(() => validateKnowledgeMaintenanceCandidateSources({ ...input, content: content.replace(oldLink, "[[错误目录/校准清单.md]]") }), mismatch);
+  const outsiders = { ...input, content: `${content}\n[[未绑定/额外笔记.md]]\n${sourceMarker("未绑定/额外笔记.md", sha256("outside"))}` };
+  assert.throws(() => validateKnowledgeMaintenanceCandidateSources(outsiders), mismatch);
+  assert.throws(() => completeKnowledgeMaintenanceCandidateSources(outsiders), /来源不在本次范围/u);
+  const changed = { ...input, content: content.replace(oldMarker, sourceMarker(prior, sha256("changed"))) };
+  assert.throws(() => validateKnowledgeMaintenanceCandidateSources(changed), /knowledge_candidate_source_revision_mismatch/u);
+  assert.throws(() => completeKnowledgeMaintenanceCandidateSources(changed), /旧来源标记已变化/u);
+  const markerOnly = { ...input, baselineContent: baselineContent.replace(oldLink, "") };
+  assert.throws(() => validateKnowledgeMaintenanceCandidateSources(markerOnly), mismatch);
+  assert.throws(() => completeKnowledgeMaintenanceCandidateSources(markerOnly), /旧来源标记已变化/u);
+  const literalName = "材料/校准%20清单.md", decodedName = "材料/校准 清单.md";
+  for (const [selected, expected] of [[[literalName, decodedName], literalName], [[decodedName], decodedName]] as const) {
+    const selectedSources = selected.map(relativePath => ({ relativePath, contentSha256: sha256(relativePath) }));
+    const candidate = { targetPath: TARGET, selectedSources, content: `[[校准%20清单]]\n${sourceMarker(expected, sha256(expected))}` };
+    assert.deepEqual(validateKnowledgeMaintenanceCandidateSources(candidate), [{ relativePath: expected, revision: `sha256:${sha256(expected)}` }]);
+  }
+  console.log("PASS: short source links, display aliases, anchors, direct and completed candidates; scope, same-name and revision checks remain enforced.");
 }
 
 function assertPercentSourceRoundTrips(): void {

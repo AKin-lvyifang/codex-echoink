@@ -1,5 +1,6 @@
 /** Shared source authoring/validation; all filesystem policy is supplied by its host. */
 import { matchesRawDigest } from "./raw-digest-core";
+import { Phase3MaintenanceError } from "./maintenance-error";
 
 export interface KnowledgeMaintenanceSourcesHost {
   normalizePath(value: string): string;
@@ -30,7 +31,7 @@ export function completeKnowledgeMaintenanceCandidateSources(input: Readonly<{
   const allowed = new Map(input.selectedSources.map((source) => [source.relativePath, source.contentSha256]));
   const baseline = baselineSources(input.baselineContent, input.targetPath, host);
   const markers = extractMachineSourceMarkers(input.content, host);
-  const links = readableSourceLinks(input.content, input.targetPath, host, new Set([...allowed.keys(), ...baseline.links]));
+  const links = candidateSourceLinks(input.content, input.targetPath, host, allowed.keys(), baseline, markers);
   for (const [source, revision] of markers) {
     if (!allowed.has(source) && (!baseline.links.has(source) || baseline.markers.get(source) !== revision)) throw new Error(`来源不在本次范围或旧来源标记已变化：${source}`);
     links.add(source);
@@ -57,7 +58,7 @@ export function completeKnowledgeMaintenanceCandidateSources(input: Readonly<{
 /**
  * Fail-closed validation for every model-authored Wiki/Projects candidate.
  * Human links and machine revisions must form the same non-empty source set,
- * and every source must be one of the Raw snapshots locked for this run.
+ * and every source must be locked for this run or retained from the trusted baseline.
  */
 export function validateKnowledgeMaintenanceCandidateSources(input: Readonly<{
   targetPath: string;
@@ -71,15 +72,15 @@ export function validateKnowledgeMaintenanceCandidateSources(input: Readonly<{
     { contentSha256: normalizeDigest(source.contentSha256), originalContentSha256: source.originalContentSha256 === undefined ? undefined : normalizeDigest(source.originalContentSha256) }
   ]));
   const baseline = baselineSources(input.baselineContent, targetPath, host);
-  const links = readableSourceLinks(input.content, targetPath, host, new Set([...allowed.keys(), ...baseline.links]));
   const markers = extractMachineSourceMarkers(input.content, host);
+  const links = candidateSourceLinks(input.content, targetPath, host, allowed.keys(), baseline, markers);
   const missingLinks = [...markers.keys()].filter(relativePath => !links.has(relativePath));
   const affectedPaths = missingLinks.length ? `: ${JSON.stringify(missingLinks)}` : "";
   if (links.size === 0 || markers.size === 0) {
     throw new Error(`knowledge_candidate_source_missing${affectedPaths}`);
   }
   if (missingLinks.length) {
-    throw new Error(`knowledge_candidate_source_mismatch${affectedPaths}`);
+    throw sourceMismatch(targetPath, missingLinks);
   }
   const evidence: KnowledgeMaintenanceSourceEvidence[] = [];
   for (const relativePath of [...links].sort((left, right) =>
@@ -106,8 +107,53 @@ export function validateKnowledgeMaintenanceCandidateSources(input: Readonly<{
 
 function baselineSources(content: string | undefined, targetPath: string, host: KnowledgeMaintenanceSourcesHost) {
   const markers = extractMachineSourceMarkers(content ?? "", host);
-  const links = readableSourceLinks(content ?? "", targetPath, host, new Set(markers.keys()));
+  const paths = new Set(markers.keys());
+  const { links } = readableSourceLinks(content ?? "", targetPath, host, paths, shortSourceTargets(paths), paths);
   return { links, markers };
+}
+
+function candidateSourceLinks(
+  content: string,
+  targetPath: string,
+  host: KnowledgeMaintenanceSourcesHost,
+  selectedPaths: Iterable<string>,
+  baseline: ReturnType<typeof baselineSources>,
+  markers: ReadonlyMap<string, string>
+): Set<string> {
+  const selected = [...selectedPaths];
+  const allowed = new Set([...selected, ...baseline.links]);
+  // Even an unreadable baseline marker can make a short link ambiguous. Only
+  // sources with a current marker or readable baseline link can be matched.
+  const candidates = new Set([...selected, ...baseline.markers.keys()]);
+  const marked = new Set([...markers.keys(), ...baseline.links]);
+  const { links, ambiguous } = readableSourceLinks(content, targetPath, host, allowed, shortSourceTargets(candidates), marked);
+  // A retained marker must not cause completion to hide an ambiguous short link
+  // by synthesizing the missing full-path link for it.
+  const unresolved = [...marked].filter(source => ambiguous.has(sourceBaseName(source)) && !links.has(source));
+  if (unresolved.length) throw sourceMismatch(targetPath, unresolved);
+  return links;
+}
+
+function sourceMismatch(targetPath: string, sources: readonly string[]): Phase3MaintenanceError {
+  return new Phase3MaintenanceError("proposal_invalid", `knowledge_candidate_source_mismatch: ${JSON.stringify(sources)}`, targetPath);
+}
+
+function shortSourceTargets(candidates: ReadonlySet<string>): Map<string, string | null> {
+  const targets = new Map<string, string | null>();
+  for (const source of candidates) {
+    const name = sourceBaseName(source);
+    if (name) targets.set(name, targets.has(name) ? null : source);
+  }
+  return targets;
+}
+
+function sourceBaseName(source: string): string {
+  return (source.split("/").at(-1) ?? "").replace(/\.md$/iu, "");
+}
+
+function shortSourceName(value: string): string {
+  const target = value.split(/[?#]/u, 1)[0] ?? "";
+  return /[/\\:]/u.test(target) ? "" : target.replace(/\.md$/iu, "");
 }
 
 export function extractMachineSourceMarkers(content: string, host: KnowledgeMaintenanceSourcesHost): Map<string, string> {
@@ -153,25 +199,41 @@ function readableSourceLinks(
   content: string,
   knowledgePath: string,
   host: KnowledgeMaintenanceSourcesHost,
-  allowed: ReadonlySet<string>
-): Set<string> {
+  allowed: ReadonlySet<string>,
+  shortTargets: ReadonlyMap<string, string | null>,
+  marked: ReadonlySet<string>
+): { links: Set<string>; ambiguous: Set<string> } {
   const links = new Set<string>();
+  const ambiguous = new Set<string>();
+  const resolveShort = (literal: string, decoded: string): string | null => {
+    const literalName = shortSourceName(literal);
+    const name = shortTargets.has(literalName) ? literalName : shortSourceName(decoded);
+    const source = shortTargets.get(name);
+    if (source === null) ambiguous.add(name);
+    return source && allowed.has(source) && marked.has(source) ? source : null;
+  };
   for (const match of content.matchAll(
     /\[\[([^\]|#\r\n]+)(?:#[^\]|\r\n]+)?(?:\|[^\]\r\n]+)?\]\]/gu
   )) {
-    const relativePath = resolveRawLink(match[1] ?? "", knowledgePath, host, allowed);
+    const relativePath = resolveRawLink(match[1] ?? "", knowledgePath, host, allowed, resolveShort);
     if (relativePath) links.add(relativePath);
   }
   for (const match of content.matchAll(/\[[^\]\r\n]*\]\(([^)\r\n]+)\)/gu)) {
     const target = (match[1] ?? "").trim().replace(/^<|>$/gu, "")
       .split(/\s+["']/u, 1)[0] ?? "";
-    const relativePath = resolveRawLink(target, knowledgePath, host, allowed);
+    const relativePath = resolveRawLink(target, knowledgePath, host, allowed, resolveShort);
     if (relativePath) links.add(relativePath);
   }
-  return links;
+  return { links, ambiguous };
 }
 
-function resolveRawLink(value: string, knowledgePath: string, host: KnowledgeMaintenanceSourcesHost, allowed?: ReadonlySet<string>): string | null {
+function resolveRawLink(
+  value: string,
+  knowledgePath: string,
+  host: KnowledgeMaintenanceSourcesHost,
+  allowed?: ReadonlySet<string>,
+  resolveShort?: (literal: string, decoded: string) => string | null
+): string | null {
   const literal = value.trim();
   if (allowed) {
     const exact = resolveRawLinkPath(literal, knowledgePath, host, allowed);
@@ -183,7 +245,7 @@ function resolveRawLink(value: string, knowledgePath: string, host: KnowledgeMai
   } catch { /* A literal percent sign is valid in a source filename. */ }
   const decodedMatch = allowed && decoded !== literal ? resolveRawLinkPath(decoded, knowledgePath, host, allowed) : null;
   // Still surface links to Raw files outside the allowed snapshot for validation.
-  return decodedMatch ?? resolveRawLinkPath(decoded, knowledgePath, host);
+  return decodedMatch ?? resolveRawLinkPath(decoded, knowledgePath, host) ?? resolveShort?.(literal, decoded) ?? null;
 }
 
 function resolveRawLinkPath(value: string, knowledgePath: string, host: KnowledgeMaintenanceSourcesHost, allowed?: ReadonlySet<string>): string | null {

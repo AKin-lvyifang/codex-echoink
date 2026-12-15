@@ -60,18 +60,33 @@ export interface MaintenanceP1Host {
   date(): string;
 }
 
+/** Cold local recovery can precede creation of the model runtime. */
+export function restoreP1Holds(records: readonly KnowledgeMaintenanceRecord[], vaultRoot: string): void {
+  for (const record of records) if (isP1Open(record)) holdP1Pages(record, vaultRoot);
+}
+
+function holdP1Pages(record: KnowledgeMaintenanceRecord, vaultRoot: string): void {
+  const state = record.p1!;
+  holdMaintenancePages(record.recordId, vaultRoot, [
+    ...state.writingPlan.map(item => item.targetPath),
+    ...state.p2?.finalization.map(item => item.targetPath) ?? [],
+    ...state.p2?.treeJobs?.map(item => item.targetPath) ?? [],
+  ]);
+}
+
 /** Same tool/session, same private records and WAL; stage results are never terminal receipts. */
 export class MaintenanceP1Workflow {
   constructor(private readonly host: MaintenanceP1Host) {}
   async restoreHolds(): Promise<void> {
-    for (const r of await this.host.records()) if (isP1Open(r)) holdMaintenancePages(r.recordId, this.host.vaultRootPath, [...r.p1!.writingPlan.map(p => p.targetPath), ...r.p1!.p2?.finalization.map(p => p.targetPath) ?? [], ...r.p1!.p2?.treeJobs?.map(job => job.targetPath) ?? []]);
+    restoreP1Holds(await this.host.records(), this.host.vaultRootPath);
   }
   async execute(input: Readonly<PiKnowledgeMaintenanceToolInput>): Promise<Readonly<PiKnowledgeMaintenanceToolResult>> {
     try { return await this.run(input); }
     catch (error) {
       const diagnostic = boundedMaintenanceMessage(`${error instanceof Error ? error.message : String(error)}${error && typeof error === "object" && "currentSnapshot" in error ? "\n请重新sections读取完整当前目录，不猜编号。" : ""}`);
       const record = (await this.host.records().catch((): KnowledgeMaintenanceRecord[] => [])).find(record => record.originConversationId === input.conversationId && isP1Open(record));
-      const currentPath = input.p1?.targetPath ?? record?.p1?.writingPlan.find(item => item.id === input.p1?.pageId)?.targetPath;
+      const currentPath = (error instanceof Phase3MaintenanceError ? error.relativePath : undefined)
+        ?? input.p1?.targetPath ?? record?.p1?.writingPlan.find(item => item.id === input.p1?.pageId)?.targetPath;
       const userReceipt = { ...(record ? maintenanceReceiptForRecord(record) : { version: 1 as const }), text: maintenanceFailureText(diagnostic, currentPath) };
       const message = `${diagnostic}${record ? `\n${JSON.stringify({ userReceipt })}` : ""}`;
       return { status: "failed", ...(record ? { recordId: record.recordId } : {}), processedSourcePaths: [], errorCode: error instanceof MaintenanceCopyError ? "maintenance_copy_limit" : error instanceof Phase3MaintenanceError ? error.code : "proposal_invalid", message, userReceipt };
@@ -191,7 +206,7 @@ export class MaintenanceP1Workflow {
         state.p2.titlePolicy = MAINTENANCE_SHORT_TITLE_POLICY;
       }
       state.writingPlan = plan; state.phase = "write";
-      holdMaintenancePages(record.recordId, this.host.vaultRootPath, [...plan.map(p => p.targetPath), ...state.p2?.finalization.map(p => p.targetPath) ?? [], ...state.p2?.treeJobs?.map(job => job.targetPath) ?? []]);
+      holdP1Pages(record, this.host.vaultRootPath);
       await this.host.save(record);
       if (!plan.length) await this.finalize(input, record);
       return this.receipt(record, "写作清单已持久化；按pendingPages逐页write。尚无草稿的页需继续写作。");

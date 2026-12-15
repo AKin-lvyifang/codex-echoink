@@ -1079,6 +1079,7 @@ export default class CodexForObsidianPlugin extends Plugin {
     await this.getViewService().openEchoInkSettings(target === "knowledge" ? "knowledgeBase" : target === "models" ? "providers" : "general",
       target === "agent" ? "general:personality-template" : target === "knowledge" ? "knowledge:onboarding" : target === "models" ? "models:default" : target === "weather" ? "general:weather" : "general:appearance");
   }
+  async openArchivedConversations(): Promise<void> { await this.getViewService().openEchoInkSettings("review", "review:archives", false); }
   async openEchoInkGeneralSettings(): Promise<void> { await this.getViewService().openEchoInkSettings("general"); }
   async openWorkbenchModuleSettings(id: import("./agents/types").AgentModuleId): Promise<void> {
     if (id === "journal") return this.getViewService().openEchoInkSettings("general", "module:journal");
@@ -1393,6 +1394,11 @@ export default class CodexForObsidianPlugin extends Plugin {
     const productRuns = this.piLocalData?.productRuns ?? new ReportRuns({ storageRootPath, vaultId: identity.vaultId, catalog });
     const report = await collectDesktopRunReport({ catalog, productRuns, conversationId, recentErrors: runErrors.snapshot(),
       environment });
+    const diagnostic = await this.knowledgeSystemService?.diagnostic(conversationId);
+    if (diagnostic) {
+      report.diagnostics.push(diagnostic);
+      if (diagnostic.error) report.missing = report.missing.filter(part => part !== "error_text_not_persisted");
+    }
     return freezeReport(report, redaction);
   }
   async readPiConversationCatalogEntry(conversationId: string): Promise<Readonly<PiConversationCatalogEntry> | null> {
@@ -1815,6 +1821,9 @@ export default class CodexForObsidianPlugin extends Plugin {
     await view.openTaskDetail(entry.conversationId);
     return true;
   }
+  knowledgeSystemRecovery(id: string) {
+    return this.knowledgeSystemService?.recoveryFor(id, this.settings.settingsLanguage === "en");
+  }
   getKnowledgeSystemService(): KnowledgeSystemService {
     if (!this.knowledgeSystemService) {
       this.knowledgeSystemService = createProductionKnowledgeSystemService(this);
@@ -1916,7 +1925,7 @@ export default class CodexForObsidianPlugin extends Plugin {
   ): Promise<Readonly<PiConversationCatalogEntry>> {
     this.manualTitleChanges.add(conversationId);
     await this.settlePiRuntimeFlight();
-    return this.piRuntimeBundle
+    const renamed = this.piRuntimeBundle
       ? await this.piRuntimeBundle.runtime.renameConversation(
           conversationId,
           title
@@ -1925,6 +1934,8 @@ export default class CodexForObsidianPlugin extends Plugin {
           conversationId,
           title
         );
+    this.knowledgeSystemService?.refreshBlockers();
+    return renamed;
   }
   async setPiConversationMemoryMode(
     conversationId: string,

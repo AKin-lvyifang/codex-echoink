@@ -6,7 +6,11 @@ import {
   type KnowledgeAnalysisDocument,
   type KnowledgeDomainAnalysis,
 } from "./knowledge-system-analysis";
-import { backgroundMaintenancePageWrite } from "./maintenance-page-lock";
+import { maintenancePageOwners, onMaintenancePagesChanged, tryMaintenancePageWrite } from "./maintenance-page-lock";
+import {
+  KnowledgeMapHeld, KnowledgeSystemFailure, knowledgeSystemRecovery, legacySystemIssue,
+  type KnowledgeSystemBlocker, type KnowledgeSystemIssue,
+} from "./knowledge-system-recovery";
 import type {
   KnowledgeSystemMovePlan,
   KnowledgeSystemMoveProgress,
@@ -63,6 +67,9 @@ export interface KnowledgeSystemTask {
   selected?: number;
   moveProgress?: KnowledgeSystemMoveProgress;
   moveBlocker?: { conversationId?: string; title: string };
+  blockers?: KnowledgeSystemBlocker[];
+  issue?: KnowledgeSystemIssue;
+  lastFailure?: KnowledgeSystemIssue;
   error?: string;
   receipt?: string;
   createdAt: number;
@@ -80,6 +87,7 @@ export interface KnowledgeSystemTaskHost {
   createConversation(domain: string, agentId: string): Promise<string>;
   assertAccess(task: KnowledgeSystemTask, write: boolean): Promise<void>;
   read(path: string): Promise<string | null>;
+  blocker?(recordId: string, readOnly?: boolean): Promise<KnowledgeSystemBlocker>;
   write(task: KnowledgeSystemTask, signal: AbortSignal): Promise<void>;
   planMove?(
     task: KnowledgeSystemTask,
@@ -110,17 +118,81 @@ export class KnowledgeSystemTaskService {
     string,
     { controller: AbortController; flight: Promise<void> }
   >();
+  private unsubscribe?: () => void;
   constructor(private readonly host: KnowledgeSystemTaskHost) {
     this.ready = host.load().then(async (tasks) => {
       this.tasks = tasks;
-      for (const task of tasks)
-        if (["reading", "writing", "waiting-maintain", "moving", "linking"].includes(task.phase)) {
+      this.unsubscribe = onMaintenancePagesChanged(() => this.refreshBlockers(true));
+      for (const task of tasks) {
+        if (task.phase === "interrupted") task.issue ??= legacySystemIssue(task.error);
+        task.lastFailure ??= task.issue;
+        if (task.phase === "waiting-maintain" || (task.approved && ["interrupted", "writing"].includes(task.phase)
+          && !task.issue && this.owners(task).length)) {
           task.phase = "interrupted";
-          task.error = "上次已停下，继续时复用已读全文和提案。";
+          await this.updateBlockers(task);
+        } else if (["reading", "writing", "moving", "linking"].includes(task.phase)) {
+          task.phase = "interrupted";
+          task.error = "梳理已暂停，已保留当前进度。";
           await host.changed(task);
-        } else if (task.phase === "awaiting-confirmation") await host.changed(task);
+        } else if (task.phase === "awaiting-confirmation" || task.phase === "interrupted") await host.changed(task);
+      }
     });
   }
+
+  recoveryFor(id: string, en = false) {
+    const task = this.forConversation(id);
+    return task && knowledgeSystemRecovery(task, en);
+  }
+
+  private owners(task: KnowledgeSystemTask) {
+    return maintenancePageOwners(this.host.vaultRoot, task.mapPath);
+  }
+
+  private async describeOwners(ids: string[]): Promise<KnowledgeSystemBlocker[]> {
+    return Promise.all(ids.map(async recordId =>
+      await this.host.blocker?.(recordId).catch(() => undefined) ?? { recordId }));
+  }
+
+  /** Release changes the available action, never starts a write. */
+  refreshBlockers(ownershipChanged = false): void {
+    for (const task of this.tasks) {
+      if (task.phase !== "waiting-maintain" && !(ownershipChanged && task.phase === "interrupted" && task.approved && !task.issue)) continue;
+      if (ownershipChanged && this.owners(task).join("\0") === (task.blockers ?? []).map(b => b.recordId).join("\0")) continue;
+      void this.updateBlockers(task).catch(() => console.warn("Could not refresh knowledge maintenance status"));
+    }
+  }
+
+  private async updateBlockers(task: KnowledgeSystemTask): Promise<void> {
+    const ids = this.owners(task);
+    const blockers = ids.length ? await this.describeOwners(ids) : [];
+    if (!this.unsubscribe || !["waiting-maintain", "interrupted"].includes(task.phase) || !this.tasks.includes(task)) return;
+    if (ids.join("\0") !== this.owners(task).join("\0")) return this.updateBlockers(task);
+    if (blockers.length) {
+      if (task.phase === "waiting-maintain" && JSON.stringify(task.blockers) === JSON.stringify(blockers)) return;
+      task.phase = "waiting-maintain";
+      task.blockers = blockers;
+    } else {
+      task.phase = "interrupted";
+      delete task.blockers;
+    }
+    await this.persist(task);
+  }
+
+  async diagnostic(id: string) {
+    const task = this.forConversation(id);
+    if (!task) return;
+    const ids = this.owners(task);
+    const snapshot = {
+      kind: "knowledge-system", phase: task.phase, approved: !!task.approved, move: !!task.approved?.move,
+      error: task.lastFailure ?? legacySystemIssue(task.error) ?? null, maintenanceHeld: ids.length > 0,
+    };
+    const blockers = await Promise.all(ids.map(async recordId => {
+      const record = await this.host.blocker?.(recordId, true).catch(() => undefined);
+      return { recordId, conversationId: record?.conversationId, phase: record?.phase };
+    }));
+    return { ...snapshot, blockers };
+  }
+
   list(): readonly KnowledgeSystemTask[] {
     return this.tasks;
   }
@@ -129,7 +201,7 @@ export class KnowledgeSystemTaskService {
   }
   hasUnfinishedMove(id: string): boolean {
     const task = this.forConversation(id);
-    return !!task?.moveProgress && task.phase !== "completed";
+    return !!task?.moveProgress && !["completed", "deferred"].includes(task.phase);
   }
   async prepareStatusChange(id: string, status: "active" | "archived" | "deleted"): Promise<void> {
     await this.ready;
@@ -204,6 +276,8 @@ export class KnowledgeSystemTaskService {
     delete task.write;
     delete task.moveProgress;
     delete task.moveBlocker;
+    delete task.blockers;
+    delete task.issue;
     const latest = await this.host.discover(task.domain);
     task.coverage = Object.fromEntries(
       Object.entries(task.coverage).filter(([path, coverage]) =>
@@ -322,61 +396,84 @@ export class KnowledgeSystemTaskService {
   private validateConfirmation(binding: KnowledgeSystemConfirmation): KnowledgeSystemTask {
     const task = this.get(binding.taskId);
     if (!task.proposal || task.proposalVersion !== binding.proposalVersion)
-      throw new Error("这份提案已失效，请查看最新方案后确认。");
+      throw new KnowledgeSystemFailure("invalid_confirmation", "这份提案已失效，请查看最新方案后确认。");
     const current = this.confirmation(task, binding.framework, binding.move === true);
     if (JSON.stringify(binding) !== JSON.stringify(current))
-      throw new Error("这份提案已失效，请查看最新方案后确认。");
+      throw new KnowledgeSystemFailure("invalid_confirmation", "这份提案已失效，请查看最新方案后确认。");
     return task;
   }
   async confirm(binding: KnowledgeSystemConfirmation): Promise<void> {
     await this.ready;
+    const bound = this.get(binding.taskId);
+    if (bound.phase === "awaiting-confirmation" && bound.conversationId === binding.conversationId &&
+      bound.proposal?.version !== bound.proposalVersion) {
+      await this.interrupt(bound, new KnowledgeSystemFailure("invalid_confirmation", "原方案已失效。"));
+      return;
+    }
     const task = this.validateConfirmation(binding);
     if (task.phase !== "awaiting-confirmation")
       throw new Error("当前提案不能确认，请继续任务后再确认。");
-    await this.host.assertAccess(task, true);
-    if (binding.move) {
-      const blocker = await this.host.checkMove?.(
-        task,
-        task.proposal!.choices[binding.framework].move!,
-      );
-      if (blocker) {
-        task.moveBlocker = blocker;
-        task.error = `「${blocker.title}」还没完成，请先继续或结束它，再搬家。`;
-        await this.persist(task);
-        return;
+    try {
+      await this.host.assertAccess(task, true);
+      if (binding.move && !this.owners(task).length) {
+        const blocker = await this.host.checkMove?.(task, task.proposal!.choices[binding.framework].move!);
+        this.validateConfirmation(binding);
+        if (blocker && task.phase === "awaiting-confirmation" && !this.owners(task).length) {
+          task.moveBlocker = blocker;
+          task.error = `知识维护「${blocker.title}」尚未完成。请先完成该任务。`;
+          await this.persist(task);
+          return;
+        }
       }
+    } catch (error) {
+      if (this.forConversation(binding.conversationId)?.proposalVersion === binding.proposalVersion) {
+        const reason = error instanceof KnowledgeSystemFailure ? error.reason : legacySystemIssue(error instanceof Error ? error.message : "");
+        if (reason && reason !== "permission" && reason !== "write_failed") {
+          await this.interrupt(task, error);
+          return;
+        }
+        task.lastFailure = reason ?? "write_failed";
+        await this.persist(task);
+      }
+      throw error;
     }
+    this.validateConfirmation(binding);
+    if (task.phase !== "awaiting-confirmation") return;
     delete task.moveBlocker;
     delete task.error;
-    this.validateConfirmation(binding);
     task.approved = structuredClone(binding);
     task.selected = binding.framework;
-    task.phase = "waiting-maintain";
-    await this.persist(task);
     return this.runWriter(task);
   }
   async stop(conversationId: string): Promise<void> {
     const task = this.forConversation(conversationId);
     if (!task || ["completed", "deferred"].includes(task.phase)) return;
     const writer = this.writers.get(task.id);
+    if (!writer && ["waiting-maintain", "interrupted"].includes(task.phase)) return;
     writer?.controller.abort();
     await writer?.flight;
-    if (task.phase !== "completed") {
+    if (!["completed", "waiting-maintain", "interrupted"].includes(task.phase)) {
       task.phase = "interrupted";
       task.error = "已停下，已读全文和提案已保留。";
       await this.persist(task);
     }
   }
-  async resume(conversationId: string): Promise<"model" | "restored"> {
+  async resume(conversationId: string, signal?: AbortSignal): Promise<"model" | "restored"> {
     await this.ready;
+    const current = this.forConversation(conversationId);
+    if (current?.phase === "waiting-maintain") {
+      await this.updateBlockers(current);
+      if (this.owners(current).length) return "restored";
+    }
     const task = this.owned(conversationId);
-    delete task.error;
+    if ((knowledgeSystemRecovery(task)?.kind ?? "resume") !== "resume" || signal?.aborted) return "restored";
     if (task.approved) {
-      this.validateConfirmation(task.approved);
-      await this.runWriter(task);
+      await this.runWriter(task, signal);
       return "restored";
     }
     if (task.proposal) {
+      delete task.error;
+      delete task.issue;
       task.phase = "awaiting-confirmation";
       await this.persist(task);
       return "restored";
@@ -403,8 +500,11 @@ export class KnowledgeSystemTaskService {
     await this.persist(task);
   }
   async dispose(): Promise<void> {
+    await this.ready.catch(() => undefined);
+    this.unsubscribe?.();
     for (const writer of this.writers.values()) writer.controller.abort();
     await Promise.allSettled([...this.writers.values()].map((writer) => writer.flight));
+    this.unsubscribe = undefined;
     await this.saveFlight;
   }
   private owned(conversationId: string): KnowledgeSystemTask {
@@ -418,44 +518,73 @@ export class KnowledgeSystemTaskService {
       throw new Error("当前会话没有可用的梳理提案任务。");
     return task;
   }
-  private async runWriter(task: KnowledgeSystemTask): Promise<void> {
+  private async interrupt(task: KnowledgeSystemTask, error: unknown, aborted = false): Promise<void> {
+    task.phase = "interrupted";
+    task.error = error instanceof Error ? error.message : String(error);
+    if (!aborted && !task.moveBlocker) {
+      task.issue = error instanceof KnowledgeSystemFailure ? error.reason : legacySystemIssue(task.error) ?? "write_failed";
+      task.lastFailure = task.issue;
+    }
+    await this.persist(task);
+  }
+
+  private async runWriter(task: KnowledgeSystemTask, signal?: AbortSignal): Promise<void> {
     if (this.writers.has(task.id)) return this.writers.get(task.id)!.flight;
     const controller = new AbortController();
+    const abort = () => controller.abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
     const flight = Promise.resolve().then(async () => {
       try {
-        task.phase = "waiting-maintain";
+        delete task.issue;
+        delete task.error;
+        delete task.moveBlocker;
+        delete task.blockers;
+        if (this.owners(task).length) {
+          task.phase = "interrupted";
+          await this.updateBlockers(task);
+          return;
+        }
+        task.phase = "writing";
         await this.persist(task);
-        await backgroundMaintenancePageWrite(
+        await tryMaintenancePageWrite(
           this.host.vaultRoot,
           task.mapPath,
           async () => {
-            if (controller.signal.aborted) return;
-            this.validateConfirmation(task.approved!);
+            const binding = task.approved!;
+            if (binding.taskId !== task.id || !task.proposal?.choices[binding.framework])
+              throw new KnowledgeSystemFailure("invalid_confirmation", "这份提案已失效，请查看最新方案后确认。");
+            this.validateConfirmation(binding);
             await this.host.assertAccess(task, true);
-            const choice = task.proposal!.choices[task.approved!.framework];
-            if (task.approved!.move) {
+            const choice = task.proposal.choices[binding.framework];
+            if (binding.move) {
               const blocker = await this.host.checkMove?.(task, choice.move!);
               if (blocker) {
                 task.moveBlocker = blocker;
-                throw new Error(`「${blocker.title}」还没完成，请先继续或结束它，再搬家。`);
+                throw new Error(`知识维护「${blocker.title}」尚未完成。请先完成该任务。`);
               }
+              if (controller.signal.aborted || this.owners(task).length) return;
               await this.host.move!(task, controller.signal, async (phase) => {
                 task.phase = phase;
                 await this.persist(task);
               });
             } else {
-              for (const doc of task.documents)
-                if (knowledgeSystemHash((await this.host.read(doc.path)) ?? "") !== doc.revision)
-                  throw new Error("条目已修改，请重新梳理后确认。");
+              for (const doc of task.documents) {
+                if (controller.signal.aborted || this.owners(task).length) return;
+                const content = await this.host.read(doc.path);
+                if (content === null || knowledgeSystemHash(content) !== doc.revision)
+                  throw new KnowledgeSystemFailure("entries_changed", "条目已修改，请重新梳理后确认。");
+              }
             }
             if (controller.signal.aborted) throw new Error("已停下，继续时只处理剩余步骤。");
-            if (!task.write) {
+            const prepared = task.write;
+            if (!prepared) {
               const before = await this.host.read(task.mapPath);
               const after = applyDomainMapBlockPatches(before ?? "", [
                 {
                   domain: task.domain,
-                  before: task.approved!.move ? choice.move!.beforeMapBlock : task.block,
-                  after: task.approved!.move ? choice.move!.afterBlock : choice.afterBlock,
+                  before: binding.move ? choice.move!.beforeMapBlock : task.block,
+                  after: binding.move ? choice.move!.afterBlock : choice.afterBlock,
                 },
               ]);
               task.write = {
@@ -467,9 +596,13 @@ export class KnowledgeSystemTaskService {
             }
             task.phase = "writing";
             await this.persist(task);
+            if (controller.signal.aborted || this.owners(task).length) {
+              if (!prepared) delete task.write;
+              return;
+            }
             await this.host.write(task, controller.signal);
             task.phase = "completed";
-            const framework = task.proposal!.analysis.frameworks[task.approved!.framework];
+            const framework = task.proposal.analysis.frameworks[binding.framework];
             const moved = task.moveProgress?.moved.length ?? 0;
             task.receipt =
               `已梳理「${task.domain}」：${task.documents.length} 条知识、` +
@@ -480,13 +613,17 @@ export class KnowledgeSystemTaskService {
           },
           controller.signal,
         );
-        if (controller.signal.aborted && this.get(task.id).phase !== "completed")
-          throw new Error("已停下，继续时只处理未完成写入。");
+        if (this.get(task.id).phase !== "completed") {
+          task.phase = "interrupted";
+          await this.updateBlockers(task);
+        }
       } catch (error) {
-        task.phase = "interrupted";
-        task.error = error instanceof Error ? error.message : String(error);
-        await this.persist(task);
+        if (error instanceof KnowledgeMapHeld) {
+          task.phase = "interrupted";
+          await this.updateBlockers(task);
+        } else await this.interrupt(task, error, controller.signal.aborted);
       } finally {
+        signal?.removeEventListener("abort", abort);
         this.writers.delete(task.id);
       }
     });

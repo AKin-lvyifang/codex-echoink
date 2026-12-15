@@ -989,7 +989,7 @@ export async function rebasePrivateMaintenanceRecords(rootPath: string, from: st
   });
 }
 
-async function readPrivateMaintenanceRecord(rootPath: string, recordId: string, vaultId?: string): Promise<KnowledgeMaintenanceRecord | null> {
+export async function readPrivateMaintenanceRecord(rootPath: string, recordId: string, vaultId?: string): Promise<KnowledgeMaintenanceRecord | null> {
   if (!/^maintenance-[a-f0-9]{32}$/u.test(recordId)) throw new Error("维护记录已损坏，无法读取。请点击“上报问题”。");
   const raw = await readJsonFileIfPresent(path.join(rootPath, "records", `${recordId}.json`), "维护记录");
   if (raw === null) return null;

@@ -111,6 +111,7 @@ export interface SessionMenuCallbacks {
   onDelete?: () => void;
   onStop?: () => void;
   onResume?: () => void;
+  resumeLabel?: string;
   onRevoke?: () => void;
   onRetrySave?: () => void;
   onOpenSource?: () => void;
@@ -319,7 +320,7 @@ export function openSessionMenu(
     if (run) menu.addItem(item => item.setTitle(conversationUiText(language, zh, en)).setIcon(icon).onClick(run));
   };
   add(callbacks.onStop, "停止", "Stop", "square");
-  add(callbacks.onResume, "继续", "Continue", "play");
+  add(callbacks.onResume, callbacks.resumeLabel ?? "继续", callbacks.resumeLabel ?? "Continue", "play");
   add(callbacks.onRevoke, "撤销建议", "Revoke suggestion", "undo-2");
   add(callbacks.onRetrySave, "重试保存", "Retry saving", "refresh-cw");
   add(callbacks.onOpenSource, "查看正文", "Open source note", "file-text");

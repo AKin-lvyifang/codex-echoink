@@ -1624,8 +1624,9 @@ export class EchoInkWorkbenchView extends ItemView {
     body.createSpan({ cls: "wb-task-title", text: title });
     const inline = state === "waiting" ? workbenchInlineQuestion(entry, this.pending(entry)) : undefined;
     const recovery = state === "interrupted" ? this.plugin.taskToolCallRecovery?.(entry.conversationId, this.interruptions.get(entry.conversationId)) : undefined;
-    const step = recovery?.message ?? (activity && state === "interrupted" ? undefined : activity ? this.summary(entry) : inline ? entry.taskStage : this.summary(entry));
-    if (step && !(state === "interrupted" && step === this.t("没做完", "Not finished"))) body.createSpan({ cls: `wb-task-step${activity ? " wb-maintenance-summary" : ""}`, text: state === "interrupted" && !activity && !recovery ? this.t(`已中断：${step}`, `Stopped at: ${step}`) : step });
+    const organization = state === "interrupted" ? this.plugin.knowledgeSystemRecovery?.(entry.conversationId) : undefined;
+    const step = organization?.message ?? recovery?.message ?? (activity && state === "interrupted" ? undefined : activity ? this.summary(entry) : inline ? entry.taskStage : this.summary(entry));
+    if (step && !(state === "interrupted" && step === this.t("没做完", "Not finished"))) body.createSpan({ cls: `wb-task-step${activity ? " wb-maintenance-summary" : ""}`, text: state === "interrupted" && !activity && !recovery && !organization ? this.t(`已中断：${step}`, `Stopped at: ${step}`) : step });
     if (activity) renderMaintenanceProgressBar(body, activity);
     if (state === "interrupted") {
       const footer = card.createDiv({ cls: "wb-task-footer" });
@@ -1635,6 +1636,15 @@ export class EchoInkWorkbenchView extends ItemView {
       const archiveKey = `archive-${entry.conversationId}`;
       const pending = this.busy.has(key) || !!this.plugin.isTaskResuming?.(entry.conversationId);
       const archiving = this.busy.has(archiveKey);
+      if (organization) {
+        footer.createSpan({ cls: "wb-grow" });
+        const action = this.button(footer, organization.label, key,
+          () => this.runAction(key, () => this.plugin.getKnowledgeSystemService().recover(entry.conversationId, organization.kind)), "primary");
+        action.classList.add("is-small");
+        action.disabled = pending || !!this.taskError;
+        setAmicroButtonPending(action, pending);
+        return card;
+      }
       footer.createSpan({ cls: "wb-interruption wb-grow", text: recovery ? `${localDateLabel(interruptedAt, Date.now(), this.language)} ${localTaskTime(interruptedAt)}` : activity ? info?.failureMessage ?? this.summary(entry) : this.interruptionText(entry, info) });
       if (activity?.status === "failed") {
         const archive = this.button(footer, this.t("归档任务", "Archive task"), archiveKey,

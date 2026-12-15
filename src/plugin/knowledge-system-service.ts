@@ -1,3 +1,6 @@
+import { restoreP1Holds } from "../knowledge-base/maintenance-p1-workflow";
+import { KnowledgeSystemFailure } from "../knowledge-base/knowledge-system-recovery";
+import { readPrivateMaintenanceRecord, readPrivateMaintenanceRecords } from "./pi-knowledge-maintenance-production";
 import { requireModuleOwner } from "../agents/registry";
 import { writeKnowledgeSystemMap } from "./knowledge-system-write";
 import {
@@ -107,6 +110,7 @@ export function createProductionKnowledgeSystemService(
       "knowledge-system",
       "tasks.json",
     );
+  const recordsRoot = path.join(path.dirname(store), "..", "knowledge");
   const read = async (relative: string) => {
     const file = plugin.app.vault.getAbstractFileByPath(relative);
     return file instanceof TFile ? plugin.app.vault.read(file) : null;
@@ -121,11 +125,29 @@ export function createProductionKnowledgeSystemService(
         };
         if (value.version !== 1 || !Array.isArray(value.tasks))
           throw new Error("梳理检查点不兼容。");
+        if (value.tasks.some(task => task.proposal && !["completed", "deferred"].includes(task.phase))) {
+          // A restored confirmation may be used before the first model turn.
+          const local = await plugin.getKnowledgeUpgradeLocalData();
+          await plugin.getKnowledgeSurfaceService()?.upgrade.ready;
+          restoreP1Holds(await readPrivateMaintenanceRecords(recordsRoot, { vaultId: local.deviceScope.vaultIdDigest }), root);
+        }
         return value.tasks;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
         throw error;
       }
+    },
+    blocker: async (recordId, readOnly) => {
+      const record = await readPrivateMaintenanceRecord(recordsRoot, recordId);
+      const conversationId = record?.originConversationId;
+      const phase = record?.p1?.phase ?? record?.upgrade?.phase;
+      if (readOnly || !conversationId) return { recordId, conversationId, phase };
+      const entry = await plugin.readPiConversationCatalogEntry(conversationId);
+      return {
+        recordId, phase, title: entry?.title || record.summary,
+        conversationId: entry && entry.status !== "deleted" ? conversationId : undefined,
+        archived: entry?.status === "archived",
+      };
     },
     save: async (tasks) => {
       await fs.mkdir(path.dirname(store), { recursive: true });
@@ -187,7 +209,7 @@ export function createProductionKnowledgeSystemService(
     assertAccess: async (task, write) => {
       const entry = await plugin.readPiConversationCatalogEntry(task.conversationId);
       if (!entry || entry.status !== "active" || entry.agentId !== task.agentId)
-        throw new Error("梳理会话或负责人已变化，请重新触发。");
+        throw new KnowledgeSystemFailure("binding_changed", "梳理会话或负责人已变化，请重新触发。");
       const access = plugin.getCodexView()?.knowledgeSystemWorkspaceAccess(task.conversationId) ?? {
         permission:
           plugin.settings.taskWorkspace?.replyDrafts[task.conversationId]?.selectedPermission ??
@@ -196,7 +218,7 @@ export function createProductionKnowledgeSystemService(
         memoryMode: "no_memory" as const,
       };
       if (write && (access.permission === "read-only" || access.mode !== "agent"))
-        throw new Error("当前工作区只读，请允许写入并切到 Agent 模式后再确认。");
+        throw new KnowledgeSystemFailure("permission", "当前工作区只读，请允许写入并切到 Agent 模式后再确认。");
       requireAgentCapability(
         checkAgentCapability(
           createPiAgentCapabilityContext(plugin, task.agentId, [], access),
@@ -211,7 +233,7 @@ export function createProductionKnowledgeSystemService(
         classifyKnowledgePath(bindings, task.mapPath) !== "wiki" ||
         task.documents.some((doc) => classifyKnowledgePath(bindings, doc.path) !== "wiki")
       )
-        throw new Error("知识库目录已变化，请重新梳理。");
+        throw new KnowledgeSystemFailure("binding_changed", "知识库目录已变化，请重新梳理。");
     },
     read,
     planMove: (task, framework) => planKnowledgeSystemMove(plugin, task, framework),
@@ -224,28 +246,24 @@ export function createProductionKnowledgeSystemService(
           ? "completed"
           : task.phase === "awaiting-confirmation"
             ? "waiting"
-            : task.phase === "interrupted"
+            : task.phase === "interrupted" || task.phase === "waiting-maintain"
               ? "interrupted"
               : "running";
-      const movePlan = task.proposal?.choices[task.approved?.framework ?? 0].move;
+      const movePlan = task.proposal?.choices[task.approved?.framework ?? 0]?.move;
+      const recovery = service.recoveryFor(task.conversationId, plugin.settings.settingsLanguage === "en");
       await plugin.setPiConversationTaskMetadata(task.conversationId, {
         taskStatus: status,
-        taskStage:
-          task.phase === "reading"
+        taskStage: recovery?.message ?? (task.phase === "reading"
             ? `已读 ${service.readCount(task)} / ${task.documents.length} 篇`
             : task.phase === "awaiting-confirmation"
               ? "等待确认框架"
-              : task.phase === "waiting-maintain"
-                ? "等待知识维护结束"
-                : task.phase === "writing"
+              : task.phase === "writing"
                   ? "正在写入地图"
                   : task.phase === "moving"
                     ? `已搬 ${task.moveProgress?.moved.length ?? 0} / ${movePlan?.files.length ?? 0} 篇`
                     : task.phase === "linking"
                       ? `已同步 ${task.moveProgress?.linked.length ?? 0} 篇引用`
-                      : task.phase === "interrupted"
-                        ? "梳理已停下"
-                        : "梳理完成",
+                      : "梳理完成"),
         ...(status === "waiting"
           ? {
               pendingResponse: {
@@ -265,6 +283,7 @@ export function createProductionKnowledgeSystemService(
       service.notifyChanged(task);
     },
   });
+  plugin.register(plugin.onConversationCatalogChanged(() => service.refreshBlockers()));
   return service;
 }
 
@@ -361,6 +380,34 @@ export class KnowledgeSystemService extends KnowledgeSystemTaskService {
     }
   }
 
+  /** A stale button must never turn into authorization for a different action. */
+  async recover(id: string, action: NonNullable<ReturnType<KnowledgeSystemTaskService["recoveryFor"]>>["kind"], recordId?: string): Promise<void> {
+    await this.ready;
+    const task = this.forConversation(id);
+    if (!task || this.recoveryFor(id)?.kind !== action) return;
+    if (action === "restart") {
+      await this.defer(id);
+      await this.launch(task.domain);
+    } else if (action === "resume") {
+      await this.plugin.openTaskDetail(id);
+      if (this.recoveryFor(id)?.kind !== "resume") return;
+      // Provider validation can fail before beginTurn. There is no model run to resume yet.
+      if (!task.proposalVersion && !task.proposal && !task.approved) await this.requestProposal(task);
+      else await this.plugin.resumeTask(id);
+    } else {
+      const target = task.blockers?.find(b => b.conversationId && (recordId ? b.recordId === recordId : !b.archived))
+        ?? task.blockers?.find(b => b.conversationId && !recordId);
+      await this.openMaintenance(id, target?.conversationId);
+    }
+  }
+
+  async openMaintenance(id: string, origin?: string): Promise<void> {
+    const entry = origin ? await this.plugin.readPiConversationCatalogEntry(origin).catch(() => null) : null;
+    if (entry?.status === "archived") await this.plugin.openArchivedConversations();
+    else if (entry?.status === "active") await this.plugin.openTaskDetail(entry.conversationId);
+    else await this.plugin.openRunReport(id);
+  }
+
   async launch(domain: string): Promise<string> {
     const owner = requireModuleOwner(this.plugin.settings.agentRegistry, "knowledge-base");
     const { task, created } = await this.start(domain, owner.id);
@@ -369,19 +416,22 @@ export class KnowledgeSystemService extends KnowledgeSystemTaskService {
     if (archived) await this.plugin.setPiConversationStatus(task.conversationId, "active");
     await this.plugin.openTaskDetail(task.conversationId);
     if (archived) await this.plugin.resumeTask(task.conversationId);
-    else if (created) {
-      try {
-        const view = this.plugin.getCodexView();
-        if (!view) throw new Error("对话栏尚未就绪，请重试。");
-        await view.startKnowledgeSystemConversation(
-          task.conversationId,
-          `请为「${domain}」梳理知识体系。先逐页读完全文，再给我两个框架方案，等我确认。`,
-        );
-      } catch (error) {
-        await this.settle(task.conversationId, "failed");
-        throw error;
-      }
-    }
+    else if (created) await this.requestProposal(task);
     return task.conversationId;
+  }
+
+  private async requestProposal(task: KnowledgeSystemTask): Promise<void> {
+    try {
+      const view = this.plugin.getCodexView();
+      if (!view) throw new Error("对话栏尚未就绪，请重试。");
+      await view.startKnowledgeSystemConversation(
+        task.conversationId,
+        `请为「${task.domain}」梳理知识体系。先逐页读完全文，再给我两个框架方案，等我确认。`,
+      );
+    } catch (error) {
+      if (!task.proposalVersion) task.lastFailure = "start_failed";
+      await this.settle(task.conversationId, "failed");
+      throw error;
+    }
   }
 }

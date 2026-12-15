@@ -299,7 +299,7 @@ async function confirmationScopeTests(): Promise<void> {
       assert.equal(task.phase, "awaiting-confirmation");
       assert.equal(effects, 0);
       assert.equal(disk.get("wiki/index.md"), "");
-      assert.match(task.error!, /继续或结束/u);
+      assert.match(task.error!, /未完成维护.*请先完成该任务/u);
       blocked = false;
       await service.confirm(binding);
       assert.equal(effects, 1);

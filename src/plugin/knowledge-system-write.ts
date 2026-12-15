@@ -1,5 +1,7 @@
 import type CodexForObsidianPlugin from "../main";
 import type { KnowledgeSystemTask } from "../knowledge-base/knowledge-system-task";
+import { maintenancePageIsHeld } from "../knowledge-base/maintenance-page-lock";
+import { KnowledgeMapHeld, KnowledgeSystemFailure } from "../knowledge-base/knowledge-system-recovery";
 import { knowledgeSystemHash } from "../knowledge-base/knowledge-system-task";
 import { domainMapBlock } from "../knowledge-base/maintenance-tree-map";
 import { VaultDomainService } from "../harness/pi-native/vault-domain-service";
@@ -25,7 +27,7 @@ export async function writeKnowledgeSystemMap(
   const write = task.write!,
     data = await plugin.getKnowledgeUpgradeLocalData(),
     entry = await data.catalog.get(task.conversationId);
-  if (!entry || !task.approved) throw new Error("确认绑定暂不可用。");
+  if (!entry || !task.approved) throw new KnowledgeSystemFailure("invalid_confirmation", "确认绑定暂不可用。");
   const choice = task.proposal!.choices[task.approved.framework];
   const afterBlock = task.approved.move ? choice.move!.afterBlock : choice.afterBlock;
   const vaultId = data.deviceScope.vaultIdDigest,
@@ -60,7 +62,7 @@ export async function writeKnowledgeSystemMap(
   if (inspection.state === "receipt_present") {
     if (inspection.receipt.status === "completed" && inspection.receipt.readback.readbackVerified)
       return;
-    throw new Error("这次写入尚未核对，请保留地图后重试。");
+    throw new KnowledgeSystemFailure("write_unverified", "这次写入尚未核对，请保留地图后重试。");
   }
   if (inspection.state === "readback_required") {
     const receipt = await data.receipts.recoverMissingReceipt(identity, async () => {
@@ -78,7 +80,7 @@ export async function writeKnowledgeSystemMap(
       };
     });
     if (receipt.status === "completed") return;
-    throw new Error("地图有了新修改，请核对后重新梳理。");
+    throw new KnowledgeSystemFailure("map_changed", "地图有了新修改，请核对后重新梳理。");
   }
   if (inspection.state === "not_found") {
     const authorization = await confirmAndConsumeApprovalTicket({
@@ -97,6 +99,7 @@ export async function writeKnowledgeSystemMap(
     content: write.after,
     signal,
     beforeSideEffect: async () => {
+      if (maintenancePageIsHeld(root, write.path)) throw new KnowledgeMapHeld();
       await data.receipts.markEffectStarted(identity);
     },
   };
@@ -117,5 +120,5 @@ export async function writeKnowledgeSystemMap(
     },
   });
   if (result.status !== "completed" || !result.readbackVerified)
-    throw new Error("地图未完成写入，原内容保留，请核对后继续。");
+    throw new KnowledgeSystemFailure("write_unverified", "地图未完成写入，原内容保留，请核对后继续。");
 }

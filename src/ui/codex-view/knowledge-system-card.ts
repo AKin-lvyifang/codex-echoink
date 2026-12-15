@@ -1,6 +1,7 @@
 import { actionFailureText } from "../../core/error-copy";
 import { Component, MarkdownRenderer, Notice } from "obsidian";
 import type CodexForObsidianPlugin from "../../main";
+import type { KnowledgeSystemBlocker } from "../../knowledge-base/knowledge-system-recovery";
 import type { KnowledgeSystemTask } from "../../knowledge-base/knowledge-system-task";
 import { renderKnowledgeFrameworkMap } from "../../knowledge-base/knowledge-system-analysis";
 import { createSmoothAIApprovalCard } from "./smooth-chat-ui";
@@ -32,11 +33,13 @@ export class KnowledgeSystemConversationCard {
       return;
     }
     const service = this.plugin.getKnowledgeSystemService();
+    const en = this.plugin.settings.settingsLanguage === "en";
+    const recovery = service.recoveryFor(task.conversationId, en);
     const state = this.choices.get(task.id),
-      choice = state?.version === task.proposalVersion ? state.index : 0;
-    const move = state?.version === task.proposalVersion ? state.move !== false : true;
+      choice = task.approved?.framework ?? (state?.version === task.proposalVersion ? state.index : 0);
+    const move = task.approved ? !!task.approved.move : state?.version === task.proposalVersion ? state.move !== false : true;
     const movePlan = task.proposal?.choices[choice]?.move;
-    const signature = JSON.stringify([task.id, task.updatedAt, task.phase, choice, move]);
+    const signature = JSON.stringify([task.id, task.updatedAt, task.phase, choice, move, recovery, task.blockers]);
     if (this.root?.parentElement === parent && this.signature === signature) return;
     this.dispose();
     this.signature = signature;
@@ -71,23 +74,19 @@ export class KnowledgeSystemConversationCard {
     });
     elements.root.setAttribute("aria-label", `梳理${task.domain}`);
     elements.root.querySelector(".codex-smooth-ai-approval-state")!.textContent =
-      task.phase === "reading"
+      recovery ? (en ? `Organize ${task.domain}` : `梳理${task.domain}`) : task.phase === "reading"
         ? `已读 ${service.readCount(task)} / ${task.documents.length} 篇`
-        : task.phase === "waiting-maintain"
-          ? "等待知识维护结束"
-          : task.phase === "writing"
+        : task.phase === "writing"
             ? "正在写入地图"
             : task.phase === "moving"
               ? `已搬 ${task.moveProgress?.moved.length ?? 0} / ${movePlan?.files.length ?? 0} 篇`
               : task.phase === "linking"
                 ? `已同步 ${task.moveProgress?.linked.length ?? 0} / ${movePlan?.links.length ?? 0} 篇引用`
-                : task.phase === "interrupted"
-                  ? "梳理已停下"
-                  : `梳理${task.domain}`;
-    if (task.error)
+                : `梳理${task.domain}`;
+    if (recovery || task.error)
       elements.root.createDiv({
-        cls: "codex-interaction-error",
-        text: task.error,
+        cls: recovery ? "codex-smooth-ai-approval-section" : "codex-interaction-error",
+        text: task.moveBlocker ? task.error : recovery?.message ?? task.error,
         attr: { role: "status" },
       });
     if (task.moveBlocker?.conversationId) {
@@ -96,11 +95,11 @@ export class KnowledgeSystemConversationCard {
         cls: "codex-smooth-ai-approval-button",
       });
       open.onclick = () => {
-        void this.plugin.openTaskDetail(task.moveBlocker!.conversationId!);
+        void service.openMaintenance(task.conversationId, task.moveBlocker?.conversationId);
       };
     }
     let review: HTMLElement | undefined;
-    if (task.proposal) {
+    if (task.proposal && !recovery) {
       const options = elements.root.createDiv({
         cls: "codex-interaction-options",
         attr: { role: "radiogroup", "aria-label": "选择框架方案" },
@@ -142,7 +141,7 @@ export class KnowledgeSystemConversationCard {
         this.component,
       );
     }
-    if (movePlan) {
+    if (movePlan && !recovery) {
       const label = elements.root.createEl("label", { cls: "codex-knowledge-system-move-option" });
       elements.root.insertBefore(label, review!);
       const checkbox = createOriginCheck(
@@ -220,14 +219,20 @@ export class KnowledgeSystemConversationCard {
       if (elements.approveButton) actions.insertBefore(stop, elements.approveButton);
       invoke(stop, () => stopManagedTask(this.plugin, task.conversationId));
     }
-    if (task.phase === "interrupted") {
-      const resume = createOriginButton(actions, {
-        text: "继续",
-        cls: "mod-cta",
-        attr: { type: "button" },
-      });
-      invoke(resume, async () => {
-        await this.plugin.resumeTask(task.conversationId);
+    if (recovery) {
+      if (recovery.kind !== "report") {
+        const report = createOriginButton(actions, { text: en ? "Report a problem" : "上报问题", attr: { type: "button" } });
+        invoke(report, () => this.plugin.openRunReport(task.conversationId));
+      }
+      const targets: (KnowledgeSystemBlocker | undefined)[] = recovery.kind === "maintenance" ? task.blockers!.filter(b => b.conversationId) : [undefined];
+      targets.forEach((target, index) => {
+        const label = target?.archived ? (en ? "View archives" : "查看归档会话") : recovery.label;
+        const button = createOriginButton(actions, {
+          text: targets.length > 1 ? `${label} · ${target?.title}` : label,
+          cls: index === targets.length - 1 ? "mod-cta" : "",
+          attr: { type: "button" },
+        });
+        invoke(button, () => service.recover(task.conversationId, recovery.kind, target?.recordId));
       });
     }
   }

@@ -61,6 +61,24 @@ try {
   await test("revocation inside process prevents the next actual write", async () => { const f = await fixture(), before = await f.read(), run = await f.begin(); f.before(async () => { await f.store.setPermission("read-only"); }); await assert.rejects(f.call(run, args(before, "new"))); assert.equal(await f.read(), before); assert.equal(f.writes, 0); });
   await test("native unsaved edits remain in their editor without overwriting disk", async () => { const f = await fixture(), before = await f.read(), run = await f.begin(); const editor = f.editor(before); f.before(async () => { editor.value = "later typing"; }); await assert.rejects(f.call(run, args(before, "new")), /未保存|刚刚/); assert.equal(editor.value, "later typing"); assert.equal(await f.read(), before); });
   await test("real Raw snapshots own machine markers and readable source links", async () => { const f = await fixture(), before = await f.read(), source = await f.read("Raw/来源.md"), run = await f.begin(); const result = await f.call(run, args(before, "# 知识成果\n\n保留决定。", { sourcePaths: ["Raw/来源.md"] })); assert.match(await f.read(), /\[\[Raw\/来源.md\|原始材料\]\]/); assert.ok((await f.read()).includes(`sha256:${hash(source)}`)); assert.equal(result.details.sourceEvidence.length, 1); assert.notEqual(result.details.afterHash, f.store.getSession(f.taskId).operations[0].requestedHash); assert.equal((await api.inspectMobileTaskResume(f.host.app, f.store, f.taskId)).issues.length, 0); });
+  await test("existing shortest source link survives mobile note_update", async () => {
+    const f = await fixture();
+    const oldPath = "旧材料/校准清单.md", oldText = "# 校准清单\n\n历次校准需要保存读数。";
+    f.settings.knowledgeBase.folderBindings.roles.raw.readPaths.push("旧材料");
+    await f.host.app.vault.create(oldPath, oldText);
+    const shortLink = "[[校准清单#历史记录|旧校准记录]]";
+    const oldMarker = `<!-- echoink-source: ${JSON.stringify({ path: oldPath, revision: `sha256:${hash(oldText)}` })} -->`;
+    const before = `${await f.read()}\n\n## 来源\n\n${shortLink}\n${oldMarker}\n`;
+    await f.external("Wiki/目标.md", before);
+    const run = await f.begin();
+    const result = await f.call(run, args(before, before.replace("保留真实内容。", "记录校准时间。"), { sourcePaths: ["Raw/来源.md"] }));
+    const after = await f.read();
+    assert.ok(after.includes(shortLink));
+    assert.ok(after.includes(oldMarker));
+    assert.ok(after.includes("[[Raw/来源.md|原始材料]]"));
+    assert.deepEqual(plain(result.details.sourceEvidence), [{ relativePath: "Raw/来源.md", revision: `sha256:${hash(await f.read("Raw/来源.md"))}` }]);
+    assert.equal(result.details.readbackVerified, true);
+  });
   await test("new model-authored provenance markers without sources are rejected", async () => { const f = await fixture(), before = await f.read(), run = await f.begin(); await assert.rejects(f.call(run, args(before, '# forged\n<!-- echoink-source: {"path":"Raw/来源.md","revision":"sha256:' + "0".repeat(64) + '"} -->')), /来源标记/); assert.equal(f.writes, 0); });
   await test("source changes while waiting for target process stop publication", async () => { const f = await fixture(), before = await f.read(), run = await f.begin(); f.before(async () => f.external("Raw/来源.md", "changed source")); await assert.rejects(f.call(run, args(before, "new", { sourcePaths: ["Raw/来源.md"] })), /来源/); assert.equal(await f.read(), before); });
   await test("silent source disk change after target write cannot produce a completed receipt", async () => { const f = await fixture(), before = await f.read(), run = await f.begin(); f.after(async () => { await fs.writeFile(path.join(f.base, "Raw/来源.md"), "silent external source revision"); }); await assert.rejects(f.call(run, args(before, "# 新知识", { sourcePaths: ["Raw/来源.md"] })), /来源内容已变化/); assert.equal(f.store.getSession(f.taskId).operations[0].status, "uncertain"); assert.match(await f.read(), /新知识/); });

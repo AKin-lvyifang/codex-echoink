@@ -36,7 +36,13 @@ export async function openTaskMenu(plugin: CodexForObsidianPlugin, event: MouseE
         if (["conflict", "failed", "interrupted"].includes(inline.status)) callbacks.onResume = perform(() => resumeManagedTask(plugin, taskId));
       }
     } else if (task.busy) callbacks.onStop = perform(() => stopManagedTask(plugin, taskId));
-    else if (task.state === "interrupted") callbacks.onResume = perform(() => resumeManagedTask(plugin, taskId));
+    else if (task.state === "interrupted") {
+      const recovery = plugin.knowledgeSystemRecovery?.(taskId);
+      if (recovery) {
+        callbacks.resumeLabel = recovery.label;
+        callbacks.onResume = perform(() => plugin.getKnowledgeSystemService().recover(taskId, recovery.kind));
+      } else callbacks.onResume = perform(() => resumeManagedTask(plugin, taskId));
+    }
     const manageable = !task.busy && (!inline || ["confirmed", "revoked", "withdrawn", "modified"].includes(inline.status));
     if (manageable) {
       callbacks.onRename = perform(async () => {

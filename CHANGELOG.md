@@ -1,5 +1,45 @@
 # Changelog
 
+## 2.10.1 - 2026-12-15
+<!-- release-type: fix -->
+### 2.10.1 · 修复短链接识别错误和知识梳理卡住的问题
+
+### 中文
+
+类型：修复
+
+#### 更新内容
+
+- 整理知识时，旧笔记里的来源链接如果只写了文件名，EchoInk 以前可能认不出来，导致整理中断。现在，只要能确定链接指向哪份资料，就能继续整理。
+- 梳理知识体系时，如果还有任务在维护同一张知识地图，EchoInk 会告诉你要先完成哪项任务。原方案失效时，可以重新生成方案，避免点「继续」后又在同一处中断。
+
+#### 如何使用
+
+看到维护提示，点「查看维护任务」。完成相关任务后，回到梳理会话点「继续」。如果提示原方案已失效，点「重新梳理」，在新会话里确认新方案。
+
+#### 下载与升级
+
+在 Obsidian 的第三方插件页检查更新。手动升级时，从本页下载 `main.js`、`manifest.json` 和 `styles.css`，替换插件目录里的同名文件，保留 `data.json`。需要 Obsidian 1.11.4 或更新版本。
+
+### English
+
+**2.10.1 · Fixes for short source links and stalled knowledge organization**
+
+Type: Fixes
+
+#### What's new
+
+- EchoInk could stop updating an older note if a source link contained only the file name. It now recognizes the link when it can identify the source unambiguously.
+- When another task is updating the same knowledge map, EchoInk now tells you which task to finish first. If the proposal is out of date, you can generate a new one instead of repeatedly resuming a task that cannot finish.
+
+#### How to use
+
+Select “View maintenance” and finish the listed tasks. Return to the original conversation and select “Continue”. If the proposal is out of date, select “Reorganize” and confirm the new proposal in the new conversation.
+
+#### Download and upgrade
+
+Check for updates in Obsidian’s Community plugins settings. To upgrade manually, download `main.js`, `manifest.json` and `styles.css` from this release and replace those files in the plugin folder. Keep `data.json`. Requires Obsidian 1.11.4 or later.
+
 ## 2.10.0 - 2026-12-13
 <!-- release-type: feat -->
 ### 2.10.0 · 工作台新增 Life 模式

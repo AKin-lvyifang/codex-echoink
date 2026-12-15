@@ -6,7 +6,7 @@ export interface ConversationTaskLifecycle {
   ownsConversation(conversationId: string): boolean;
   beginTurn(conversationId: string): Promise<void>;
   settle(conversationId: string, outcome: QueuedTurnOutcome): Promise<void>;
-  resume(conversationId: string): Promise<"model" | "restored">;
+  resume(conversationId: string, signal?: AbortSignal): Promise<"model" | "restored">;
   stop(conversationId: string): Promise<void>;
   detach(conversationId: string): Promise<void>;
 }

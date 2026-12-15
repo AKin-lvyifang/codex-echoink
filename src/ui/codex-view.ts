@@ -602,7 +602,11 @@ export class CodexView extends ItemView {
     this.renderSmartJudgmentNotice();
     const element = this.taskInterruptionEl, entry = this.currentTaskEntry();
     if (!element) return;
-    if (this.currentInlineTask()) { element.hidden = true; return; }
+    // The organization card owns both the explanation and the recovery action.
+    if (this.currentInlineTask() || (entry && this.plugin.knowledgeSystemRecovery?.(entry.conversationId))) {
+      element.hidden = true;
+      return;
+    }
     const activities = this.taskMaintenanceActivities ?? [], activity = entry ? maintenanceActivityForTask(entry, activities) : undefined;
     const interrupted = !!entry && taskState(taskEntryWithMaintenance(entry, activities)) === "interrupted";
     element.hidden = !interrupted || !this.taskDetailLoaded || !!this.taskEditor || this.taskDerivationInProgress;
