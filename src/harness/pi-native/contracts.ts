@@ -287,7 +287,7 @@ export interface PiKnowledgeRuntimePort {
   readonly referenceVerificationMode?: "annotate-delivered-snapshots";
   shouldPreflightChat?(conversationId: string): boolean;
   /** Local-only speculation; no excerpts leave the device until /turn approves. */
-  collectChatCandidates?(input: Readonly<{ conversationId: string; question: string; signal?: AbortSignal }>): Promise<import("../../knowledge-base/chat-knowledge-candidates").ChatKnowledgeCandidatesResult | null>;
+  collectChatCandidates?(input: Readonly<{ conversationId: string; question: string; recent?: readonly string[]; signal?: AbortSignal }>): Promise<import("../../knowledge-base/chat-knowledge-candidates").ChatKnowledgeCandidatesResult | null>;
   maintenanceActivity?(event: Readonly<import("../../knowledge-base/maintenance-activity").MaintenanceActivityLifecycle>): Promise<void>;
   prepareMaintenanceStructure?(input: { initialization: boolean; assertActive(): void }): Promise<string>;
   assertMaintenanceSelection?(input: Readonly<{ conversationId: string; sourcePaths: readonly string[] }>): Promise<void>;

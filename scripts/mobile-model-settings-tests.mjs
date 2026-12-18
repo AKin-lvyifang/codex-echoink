@@ -109,6 +109,27 @@ await test("GET discovery uses shared URL/parser, metadata and unknown old model
   assert.equal(result.models[1].maxOutputTokens, 1024); assert.equal(result.models[1].reasoningEnabled, true);
   assert.deepEqual(plain(f.provider), before); assert.equal(f.counts().saves, 0);
 });
+await test("public HTTP discovery, connection test and chat preserve the endpoint and require a key", async () => {
+  const f = fixture({ request: async input => input.method === "GET" ? { status: 200, json: { data: [{ id: "one" }] } } : answer() });
+  const draft = f.config.createDraft(f.provider);
+  draft.baseUrl = "ftp://models.example/v1";
+  await assert.rejects(f.config.save(draft), /接口地址无效/u);
+  draft.baseUrl = "http://models.example:8080/v1/chat/completions";
+  draft.apiKey = "";
+  await assert.rejects(f.config.save(draft), /API Key/u);
+  assert.deepEqual(f.counts(), { saves: 0, calls: 0 });
+  draft.apiKey = f.provider.apiKey;
+  await f.config.fetchModels(draft);
+  await f.config.save(draft);
+  const saved = f.settings.apiProviders[0];
+  assert.equal(saved.baseUrl, "http://models.example:8080/v1");
+  assert.equal(await mobileGenerateText(saved, saved.models[0], async input => {
+    f.calls.push(input);
+    return answer();
+  }, "Fixture", "Only OK", 32, new AbortController().signal), "OK");
+  assert.deepEqual(f.calls.map(call => call.url), [`${saved.baseUrl}/models`, draft.baseUrl, draft.baseUrl]);
+  assert.ok(f.calls.every(call => call.headers.Authorization === `Bearer ${draft.apiKey}`));
+});
 await test("empty discovery is valid and does not modify configured models", async () => {
   const f = fixture({ request: async () => ({ status: 200, json: { data: [] } }) });
   assert.deepEqual(plain(await f.config.fetchModels(f.provider)), { models: [], incomplete: false }); assert.equal(f.provider.models.length, 2);

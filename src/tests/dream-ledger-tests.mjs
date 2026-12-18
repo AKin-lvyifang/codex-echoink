@@ -2,18 +2,16 @@ import { isDisposableTestRoot } from "../../scripts/disposable-test-root.mjs";
 import { desktopNodeTestBanner } from "../../scripts/desktop-node-test-host.mjs";
 import { spawnSync } from "node:child_process";
 import { mkdir, realpath } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import esbuild from "esbuild";
 
 const rootDir = fileURLToPath(new URL("../../", import.meta.url));
 const testRoot = process.env.ECHOINK_MEMORY_TEST_ROOT;
-if (!testRoot) throw new Error("Set ECHOINK_MEMORY_TEST_ROOT to the registered task directory under ~/EchoInk-TestVaults/90-任务临时");
-const allowedRoot = await realpath(path.join(os.homedir(), "EchoInk-TestVaults/90-任务临时"));
+if (!testRoot || !isDisposableTestRoot(testRoot)) throw new Error("Set ECHOINK_MEMORY_TEST_ROOT to a disposable EchoInk test directory");
+await mkdir(testRoot, { recursive: true });
 const outputRoot = await realpath(testRoot);
-const relative = path.relative(allowedRoot, outputRoot);
-if (!isDisposableTestRoot(outputRoot)) throw new Error("Memory test root must be a child of 90-任务临时");
+if (!isDisposableTestRoot(outputRoot)) throw new Error("Memory test root resolves outside the disposable test tree");
 if (await realpath(process.env.TMPDIR || "") !== outputRoot) throw new Error("TMPDIR must match ECHOINK_MEMORY_TEST_ROOT");
 const outputDir = path.join(outputRoot, "runtime-local-checks");
 const runtimeDependencyPlugin = { name: "runtime-test-dependencies", setup(build) {

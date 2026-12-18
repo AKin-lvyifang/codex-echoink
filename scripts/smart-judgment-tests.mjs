@@ -12,7 +12,7 @@ try {
   const outfile = path.join(directory, "test.mjs");
   await esbuild.build({
     stdin: { contents: knowledgePick
-      ? 'import {runChatKnowledgePickTests} from "./src/tests/chat-knowledge-pick"; import {runPiKnowledgePickRuntimeTests} from "./src/tests/pi-native/pi-native-conversation-runtime"; await runChatKnowledgePickTests(); await runPiKnowledgePickRuntimeTests();'
+      ? 'import {runChatKnowledgePickTests} from "./src/tests/chat-knowledge-pick"; import {runPiKnowledgePickRuntimeTests} from "./src/tests/pi-native/pi-native-conversation-runtime"; import {runWikiRecallTests} from "./scripts/external-memory/wiki.mjs"; await runChatKnowledgePickTests(); await runWikiRecallTests(); await runPiKnowledgePickRuntimeTests();'
       : 'import {runSmartJudgmentTests} from "./src/tests/smart-judgment"; await runSmartJudgmentTests();', resolveDir: root, loader: "ts" },
     bundle: true, platform: "node", format: "esm", target: "node22", outfile,
     alias: desktopNodeTestAliases, banner: { js: `${desktopNodeTestBanner.js}\nglobalThis.window = globalThis;` }, logLevel: "silent",

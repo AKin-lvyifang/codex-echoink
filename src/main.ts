@@ -209,6 +209,7 @@ import {
   ProductActivityGate
 } from "./plugin/api-provider-activation-service";
 import { EditorTranslationService } from "./plugin/editor-translation-service";
+import { createPersonalMemoryOptimization } from "./plugin/personal-memory-optimization";
 import {
   PersonalMemoryCorrectionService,
   type PersonalMemoryCorrectionRecord
@@ -2418,6 +2419,7 @@ export default class CodexForObsidianPlugin extends Plugin {
     title: string;
     content: string;
     recallWhen: string;
+    recallUnless?: string;
     reason: string;
     expectedRevision: number;
   }>) {
@@ -2555,6 +2557,14 @@ export default class CodexForObsidianPlugin extends Plugin {
   async externalizeMessageText(message: ChatMessage, fullText: string): Promise<void> { return this.getSettingsStore().externalizeMessageText(message, fullText); }
   async readRawMessageText(rawRef: string): Promise<string> { return this.getSettingsStore().readRawMessageText(rawRef); }
   getKnowledgeSurfaceService(): EchoInkKnowledgeSurfaceService | null { return this.knowledgeBase; }
+  readonly personalMemoryOptimization = createPersonalMemoryOptimization({
+    repository: () => this.piLocalData?.personalMemory,
+    canOptimize: () => this.settings.defaultPermission !== "read-only" && this.settings.defaultMode === "agent"
+      && this.settings.mcpServer?.memory !== false && this.settings.memory?.useLongTermMemory !== false && !this.piLocalData?.memoryUnavailable,
+    onCommitted: () => this.cognitiveSystem?.dreamStateStore.invalidate(),
+    generate: (system, user, signal) => this.generateLifestyleText(system, user, 800, signal)
+  });
+
   /** Local stores and the Vault journal are available without initializing a Provider. */
   getKnowledgeUpgradeLocalData(): Promise<PiLocalDataService> { return this.ensurePiLocalData(); }
   async readKnowledgeInitialActivities(): Promise<import("./knowledge-base/maintenance-activity").MaintenanceActivity[]> {

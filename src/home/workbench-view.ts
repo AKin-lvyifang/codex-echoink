@@ -44,7 +44,7 @@ import { expertModuleEnabled } from "../experts/module";
 import type { ParsedTodoRecord } from "./todo-markdown";
 import { createPluginEditionBadge } from "../settings/plugin-edition-badge";
 import { isProWorkbenchModule, renderWorkbenchModuleLock, workbenchHasPro } from "./workbench-module-lock";
-import { maintenanceActivityText, maintenanceTaskTitle, maintenanceTaskStatus, type KnowledgeActivitySource, type MaintenanceActivity } from "../knowledge-base/maintenance-activity";
+import { memoryOptimizationText, maintenanceActivityText, maintenanceTaskTitle, maintenanceTaskStatus, type KnowledgeActivitySource, type MaintenanceActivity } from "../knowledge-base/maintenance-activity";
 import type { MaintenanceUpgradeSurface } from "../knowledge-base/maintenance-upgrade-contract";
 import type { KnowledgeLinkingTask } from "../knowledge-base/knowledge-linking-types";
 import { knowledgeLinkingProgressText, knowledgeLinkingTaskGroup, renderMaintenanceProgressBar } from "../ui/codex-view/knowledge-linking-progress";
@@ -953,6 +953,17 @@ export class EchoInkWorkbenchView extends ItemView {
           : item.kind === "knowledge-owner" || item.kind === "owners" ? [{ label: this.t("指定负责人", "Assign owner"), key, run: owners, variant: "secondary" }]
           : [{ label: this.t("更换负责人", "Change owner"), key: `${key}:aside`, run: owners, variant: "tertiary" }, { label: this.t("续费 PRO", "Renew PRO"), key, run: () => this.plugin.openEchoInkAccountSettings("benefits"), variant: "primary" }],
         dismiss: { label: this.t("关闭此提醒", "Dismiss this reminder"), key: `setup-todo-dismiss:${item.key}`, run: dismissSetup(item.key, item.signature) }
+      });
+    }
+    const upgrade = this.plugin.getKnowledgeSurfaceService?.()?.upgrade;
+    const todo = upgrade?.memoryOptimizationTodo, key = "optimize-memory";
+    if (upgrade && todo && this.plugin.settings.setup?.setupTodoDismissed?.[key] !== todo.signature) {
+      items.push({
+        attr: ["data-setup-todo", key], icon: "library",
+        text: memoryOptimizationText(todo.wiki, todo.memory, false, english),
+        actions: [{ label: this.t("优化记忆", "Optimize memory"), key, variant: "secondary",
+          run: () => this.runAction(key, () => upgrade.optimizeMemory()) }],
+        dismiss: { label: this.t("关闭此提醒", "Dismiss this reminder"), key: `setup-todo-dismiss:${key}`, run: dismissSetup(key, todo.signature) },
       });
     }
     const cloud = workbenchCloudSyncState(this.plugin, !english)?.attention;

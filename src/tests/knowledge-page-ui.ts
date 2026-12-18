@@ -273,6 +273,15 @@ export async function runKnowledgePageUiTests(): Promise<void> {
   activitySnapshot = { primary: null, other: null, maintenance: [completedActivity] }; view.renderSecondary();
   assert.equal((view.field("secondary").textContent.match(/2 篇资料状态/gu) ?? []).length, 1, "completed counts are shown once");
   assertReviewCopy();
+  view.snapshot.upgrade = { ...upgrade, purpose: "optimize-memory", status: "interrupted" };
+  const optimization = { ...interruptedActivity, optimizing: true as const, stage: "decompose" as const, failures: [] };
+  activitySnapshot = { primary: optimization, other: null, maintenance: [optimization] };
+  view.renderSecondary();
+  assert.match(view.field("secondary").textContent, /优化记忆.*生成使用场景/u);
+  assert.doesNotMatch(view.field("secondary").textContent, /判断类型|Wiki 类型/u);
+  assert.equal(root.querySelector('[data-upgrade-action="resume"]')?.textContent, "继续优化");
+  assert.equal(root.querySelector('[data-upgrade-action="abandon"]')?.textContent, "结束优化");
+  activitySnapshot = { primary: null, other: null, maintenance: [completedActivity] };
   upgrade = { ...upgrade, status: "interrupted" }; view.snapshot.upgrade = upgrade; view.renderSecondary();
   root.querySelector<HTMLButtonElement>('[data-upgrade-action="abandon"]')!.click(); await tick();
   assert.equal(upgradeCalls.at(-1), "abandon");

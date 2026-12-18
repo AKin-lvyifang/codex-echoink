@@ -11,7 +11,7 @@ export interface MobileForgottenMemory { id: string; title: string; forgottenAt:
 export interface MobileMemoryCorrectionEvent extends DreamCorrectionEvent { before?: PersonalMemoryRecord; after?: PersonalMemoryRecord; canUndo: boolean }
 export interface MobileMemoryListSnapshot { corrections?: readonly MobileMemoryCorrectionEvent[]; revision: number; records: PersonalMemoryRecord[]; forgotten: MobileForgottenMemory[] }
 export interface MobileMemorySnapshot { corrections?: readonly MobileMemoryCorrectionEvent[]; revision: number; record: PersonalMemoryRecord }
-export interface MobileMemoryCorrection { title: string; content: string; recallWhen: string }
+export interface MobileMemoryCorrection { title: string; content: string; recallWhen: string; recallUnless?: string }
 export interface MobileMemoryCorrectionPreview extends MobileMemoryCorrection { id: string; revision: number; original: PersonalMemoryRecord }
 export interface MobileProfileSource { profileKey: string; id: string; title: string; content: string; basis: string; available: boolean }
 export interface MobileUserProfileSnapshot { revision: number; slots: readonly UserProfileSlotDefinition[]; items: UserProfileItem[]; sources: MobileProfileSource[] }

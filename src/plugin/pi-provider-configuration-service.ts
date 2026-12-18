@@ -608,7 +608,8 @@ function normalizeDraft(
     authMode: draft.authMode,
     baseUrl: normalizeApiProviderBaseUrl(
       draft.baseUrl,
-      draft.apiProtocol
+      draft.apiProtocol,
+      draft.providerId
     ),
     modelId,
     apiKey: draft.apiKey.trim(),

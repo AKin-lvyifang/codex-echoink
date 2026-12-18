@@ -1,3 +1,4 @@
+import { withPersonalMemoryFixture } from "./personal-memory-fixture";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import path from "node:path";
@@ -198,7 +199,7 @@ function preparePanelDocument(win: Window & typeof globalThis): void {
   });
 }
 
-function panelScenarios(win: Window & typeof globalThis, data: Awaited<ReturnType<typeof repositoryScenarios>>): void {
+async function panelScenarios(win: Window & typeof globalThis, data: Awaited<ReturnType<typeof repositoryScenarios>>): Promise<void> {
   preparePanelDocument(win);
   const host = win.document.createElement("div"); win.document.body.append(host);
   const calls: string[] = [], sources: MemorySource[] = [];
@@ -223,6 +224,25 @@ function panelScenarios(win: Window & typeof globalThis, data: Awaited<ReturnTyp
     assert.equal(memoryCorrectionReason("用户撤销 Dream 纠错", "en"), "You undid this correction");
     assert.equal(memoryCorrectionReason("用户自己的 Dream 项目说明", "zh-CN"), "用户自己的 Dream 项目说明", "user text is not rewritten");
     const star = data.snapshot.stars.find(item => item.id === data.plainId)!;
+    await withPersonalMemoryFixture(async f => {
+      const repository = f.repository;
+      const receipt = await repository.proposeExternalMemory({ agentName: "样例", content: "优先用表格 token=synthetic-value", evidence: "偏好表格 password=synthetic-pass" }, () => {});
+      const { proposal } = (await repository.externalProposalSnapshot(receipt.receiptId))!;
+      await repository.commitExternalProposal(proposal, (await repository.inspect()).revision, { action: "create", kind: "view",
+        title: "表格", recallWhen: "需要表格时", recallUnless: "" }, new AbortController().signal);
+      const page = await queryMemoryPage({ repository, conversations, enabled: true, tokenBudget: 2000, request: {} });
+      const port = createMemoryPagePort({ settings: {} } as never, async () => ({ personalMemory: repository }) as never, () => undefined);
+      let evidence!: Promise<string>;
+      actions.originalQuote = source => (evidence = port.originalQuote!(source));
+      draw({ mode: "detail", id: page.stars[0].id }, page);
+      await evidence;
+      assert.deepEqual(sections(), ["来源", "外部转述"]);
+      assert.match(host.textContent!, /外部 Agent · 样例（自报） · .*偏好表格 password=\[REDACTED_SECRET\]/u);
+      assert.doesNotMatch(host.textContent!, /synthetic-|依据原话/u);
+      assert.equal(host.querySelector(".memory-source-link"), null);
+      delete actions.originalQuote;
+      console.log("PASS T6 detail: masked source and evidence, no conversation link");
+    }, { watchExternalChanges: false });
     const trace: MemoryPageSnapshot = { ...data.snapshot, corrections: [{ id: "trace-test", checkKey: "pinned-test", phase: "change", source: star.source,
       beforeId: star.id, afterId: star.id, beforeRevision: star.revision, afterRevision: star.revision, action: "correct", at: data.snapshot.now, before: star, after: { ...star, pinned: true }, canUndo: true }] };
     const legacy = { ...data.snapshot, stars: data.snapshot.stars.map(item => item.id === star.id
@@ -301,7 +321,7 @@ export async function runMemoryPageTests(root: string, win: Window & typeof glob
   assertSources();
   await assertPageErrorsFollowLanguage();
   const data = await repositoryScenarios(root);
-  panelScenarios(win, data);
+  await panelScenarios(win, data);
   // A new task has no virtual-message environment yet. Its preparation must
   // still render immediately and hand its open note list to the formal run.
   const preparationHost = win.document.createElement("div");

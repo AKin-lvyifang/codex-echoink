@@ -36,6 +36,7 @@ export interface MaintenanceUpgradeSourceItem {
   addTargetPaths?: string[];
 }
 export interface MaintenanceUpgradeWikiItem {
+  missingUsage?: readonly import("./maintenance-wiki-usage").WikiUsageKey[];
   confirmType?: MaintenanceKnowledgeType;
   path: string;
   title: string;
@@ -48,6 +49,7 @@ export interface MaintenanceUpgradeCounts {
   sourceLinkCount: number;
   backlinkCount: number;
   wikiCount: number;
+  memoryCount?: number;
 }
 export interface KnowledgeRepairItem extends MaintenanceUpgradeWikiItem {
   after: string;
@@ -97,7 +99,7 @@ export interface MaintenanceUpgradePlan {
   repairExtras?: KnowledgeRepairExtras;
   checkupActions?: KnowledgeCheckupActionRow[];
   followups?: KnowledgeRepairFollowup[];
-  purpose?: "checkup";
+  purpose?: "checkup" | "optimize-memory";
   noteRepairs?: KnowledgeRepairItem[];
   version: 1;
   id: string;
@@ -136,6 +138,7 @@ export interface MaintenanceUpgradeWrite {
 }
 /** Stored only within the existing KnowledgeMaintenanceRecord. */
 export interface MaintenanceUpgradeState {
+  memoryCompleted?: number;
   repairOperations?: Record<string, { done: boolean }>;
   version: 1;
   plan: MaintenanceUpgradePlan;
@@ -168,14 +171,14 @@ export interface MaintenanceUpgradePreview {
 }
 export interface MaintenanceUpgradeSnapshot {
   checkupResults?: Array<KnowledgeCheckupActionRow & { status: "success" | "failed" | "pending"; message?: string }>;
-  purpose?: "checkup";
+  purpose?: "checkup" | "optimize-memory";
   status: "scanning" | "ready" | "running" | "interrupted" | "completed" | "failed";
   counts: MaintenanceUpgradeCounts;
   preview?: MaintenanceUpgradePreview;
   recordId?: string;
   taskId?: string;
   message?: string;
-  completed?: { sources: number; links: number; wiki: number };
+  completed?: { sources: number; links: number; wiki: number; memory?: number };
 }
 /** UI calls these actions; no caller can submit model-authored write contents. */
 export interface MaintenanceUpgradeSurface {
@@ -193,4 +196,5 @@ export interface MaintenanceUpgradeActivityCounts {
   linksCompleted: number;
   wikiTotal: number;
   wikiCompleted: number;
+  memoryCompleted?: number;
 }

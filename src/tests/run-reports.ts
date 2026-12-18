@@ -62,6 +62,10 @@ export async function runReportTests(document: Document): Promise<void> {
     const cleaned = JSON.stringify(redactReportValue(value, { secrets, vaultPath: "/Users/synthetic/Vault", homePath: "/Users/synthetic" }));
     for (const value of [secret, envSecret, header, "secret cookie", "nested bearer", "plain-key-with spaces", "client-secret", "unknown nested token", "raw-cookie", "raw-auth", "url-key", "token-with-space", "/Users/synthetic", "synthetic\\\\Vault"]) assert.ok(!cleaned.includes(value), value);
     assert.match(cleaned, /<vault>/u); assert.match(cleaned, /other=ok/u);
+    const url = String(redactReportValue("https://test.invalid/?token=first-value&lang=zh&password=last-value"));
+    assert.match(url, /&lang=zh&/u);
+    assert.doesNotMatch(url, /first-value|last-value/u);
+    assert.doesNotMatch(String(redactReportValue("Cookie: session=first-value&lang=private-value")), /first-value|private-value/u);
   });
   await test("snapshot detaches session state, freezes nested data and preserves only user description/contact", () => {
     const raw = report(); raw.entries = [{ text: "sk-syntheticabcdefghijklmnop" }]; raw.description = "sk-explicit-user-input"; raw.contact = "/Users/synthetic/contact";

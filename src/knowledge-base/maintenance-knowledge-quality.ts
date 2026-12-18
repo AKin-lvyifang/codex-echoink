@@ -1,3 +1,4 @@
+import { genericWikiAlias, isWikiUsageSentence, WIKI_USAGE_KEYS, WIKI_USAGE_LIMIT } from "./maintenance-wiki-usage";
 import { maintenanceQuoteLength, MAINTENANCE_EVIDENCE_MAX_QUOTES, MAINTENANCE_EVIDENCE_MAX_CHARS, MAINTENANCE_EVIDENCE_TOTAL_CHARS } from "./maintenance-copy-guard";
 import { assertMaintenanceWikiTags } from "./maintenance-tag-policy";
 import { isUnknownArray } from "../utils/unknown-array";
@@ -468,7 +469,7 @@ export function groundMaintenanceKnowledgeUnits(
       }
       groundedEvidence.push({ ...evidence, sourceRevision: source.revision, quote: source.content.slice(match.start, match.end), quoteLocation: { ...match, unit: "utf16", submittedQuote: evidence.quote } });
     }
-    groundedUnits.push({ ...unit, aliases: isUnknownArray(aliases) ? [...aliases] : [], points: isUnknownArray(unit.points) ? [...unit.points] : [], evidence: groundedEvidence });
+    groundedUnits.push({ ...unit, aliases: isUnknownArray(aliases) ? aliases.filter(alias => typeof alias !== "string" || !genericWikiAlias(alias)) : [], points: isUnknownArray(unit.points) ? [...unit.points] : [], evidence: groundedEvidence });
   }
   if (failureCount || unitFailureCount) throw quoteFailureError(failures, failureCount, unitFailures, unitFailureCount);
   return groundedUnits;
@@ -573,13 +574,19 @@ export function validateMaintenanceNewPage(content: string, units: readonly Main
   assertMaintenanceWikiTags(content);
   const errors: string[] = [];
   const fail = (fieldName: string, message: string) => errors.push(`field=${fieldName}: ${message}`);
-  for (const name of ["类型", "aliases", "类型待确认"]) {
+  for (const name of ["类型", "aliases", "类型待确认", ...WIKI_USAGE_KEYS]) {
     if (!plainKey(name)) fail(`${name}.key`, `New page ${name} field must use a plain YAML key；修复：删除字段名上的 anchor/tag。`);
+  }
+  for (const key of WIKI_USAGE_KEYS) {
+    const node = field(key);
+    if (!isScalar(node) || node.anchor || node.tag || !isWikiUsageSentence(node.value) || node.value.trim().length > WIKI_USAGE_LIMIT)
+      fail(key, `请用不超过${WIKI_USAGE_LIMIT}字的非空单行文字说明「${key}」。`);
   }
   const type = field("类型");
   if (!isScalar(type) || type.anchor || type.tag || !knownType(type.value) || type.value !== units[0].type) fail("类型", "New page 类型 must be one of seven types and match its primary unit；修复：使用主知识单元的七类类型。");
   if (!aliases) fail("aliases", "New page aliases must be a standard string list, including [] when empty；修复：显式非法值不可自动覆盖，请改为非空字符串数组。");
   else {
+    if (aliases.some(genericWikiAlias)) fail("aliases", "口语问法须包含具体对象，不能只写“怎么用”等通用问题。");
     const pageAliases = new Set(aliases.map(normalizedAlias));
     if (unitAliases.flat().some((alias) => !pageAliases.has(normalizedAlias(alias)))) fail("aliases", "New page aliases must preserve all knowledge unit aliases；修复：补齐本页所有已验证单元的别名。");
   }

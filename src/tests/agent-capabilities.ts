@@ -768,7 +768,7 @@ async function linkingWriteAndHandoffTests(root: string): Promise<void> {
   assert.equal(decomposition.status, "completed", decomposition.message);
   const planned = await maintenance.execute({ ...maintenanceInput, toolCallId: "maintain-plan", p1: { stage: "plan", writingPlan: [{ id: "concept-page", targetPath: "wiki/Concept.md", sourcePaths: ["raw/source.md"], expectedTarget: { kind: "missing" }, knowledge: { unitIds: ["concept"], decision: { kind: "new", reason: "独立知识点，没有已有同点候选。" } } }] } });
   assert.equal(planned.status, "completed", planned.message);
-  const written = await maintenance.execute({ ...maintenanceInput, toolCallId: "maintain", p1: { stage: "write", pageId: "concept-page", content: "---\n类型: 概念\naliases: []\n---\n# Concept\nA useful concept from the source.\n\n## Definition\nA useful concept from the source.\n" } });
+  const written = await maintenance.execute({ ...maintenanceInput, toolCallId: "maintain", p1: { stage: "write", pageId: "concept-page", content: "---\n类型: 概念\n何时需要: When defining this concept.\n何时不需要: When looking for a procedural guide.\naliases: []\n---\n# Concept\nA useful concept from the source.\n\n## Definition\nA useful concept from the source.\n" } });
   assert.equal(written.status, "completed", written.message);
   const p1Record = (await readPrivateMaintenanceRecords(options.privateKnowledgeRootPath, { vaultId: adapter.vaultId })).find(record => record.p1 && record.originConversationId === "origin-task")!;
   assert.ok(p1Record.pendingLinking); assert.equal(p1Record.originConversationId, "origin-task");

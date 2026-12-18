@@ -16,7 +16,7 @@ const api = await import(`data:text/javascript;base64,${Buffer.from(bundled.outp
 const raw = "Raw/Queue.md", inbox = "Inbox/Backup.md", old = "Wiki/Queue depth.md", created = "Wiki/Backup window.md";
 const rawBody = "The queue can hold a maximum of forty messages. Workers claim one entry every minute.\n";
 const inboxBody = "The backup runs during the quietest hour of the night. A single verification follows every copy.\n";
-const oldContent = "---\ntags: [preserve]\n---\n\n# Queue depth\n\nKeep this handwritten introduction.\n\n## Operations\n\nKeep this section intact.\n";
+const oldContent = `---\ntags: [preserve]\n何时需要: "Custom queue note"\n何时不需要: "Not backups"\n---\n\n# Queue depth\n\nKeep this handwritten introduction.\n\n## Operations\n\nKeep this section intact.\n`;
 
 function fixture() {
   const docs = new Map([[raw, rawBody], [inbox, inboxBody], [old, oldContent], ["Read only/Private.md", "# Keep out\n"]]);
@@ -80,15 +80,17 @@ function fixture() {
     if (args.source) {
       const queue = args.source.startsWith("The queue");
       return JSON.stringify({ summary: queue ? "Queue sizing constraints." : "Nightly backup schedule.",
-        units: [{ title: queue ? "Queue depth" : "Backup window", type: "概念", domain: "Operations", aliases: [],
+        units: [{ title: queue ? "Queue depth" : "Backup window", type: "概念", domain: "Operations", aliases: queue ? [] : ["Backup schedule", "When should backups run?", "怎么用"],
           points: [queue ? "Bounded buffer capacity" : "Choose a time of low demand"],
           quote: queue ? "The queue can hold a maximum of forty messages." : "The backup runs during the quietest hour of the night." }] });
     }
+    if (hooks.propose) return JSON.stringify(hooks.propose(args));
     return JSON.stringify({ pages: args.units.map(unit => {
       const queue = unit.title === "Queue depth";
       return { unitIds: [unit.id], title: unit.title, target: queue ? old : null,
         reason: queue ? "The existing note describes the same queue." : "There is no existing scheduling note.",
         body: queue ? "The operating limit is 40 entries, so use backpressure before saturation." : "Reserve off-peak time for replication and leave room for an integrity check.",
+        何时需要: "Scheduling nightly backups.", 何时不需要: "Choosing queue sizes.",
         lead: "Choose a low-demand period and budget time for validation." };
     }) });
   };
@@ -116,6 +118,11 @@ await test("new and updated Wiki, preserved source body, read-only skip and no p
   assert.match(first.docs.get(old), /Keep this handwritten introduction\./u);
   assert.match(first.docs.get(old), /Keep this section intact\./u);
   assert.match(first.docs.get(created), /echoink-source/u);
+  assert.match(first.docs.get(old), /何时需要: "Custom queue note"\n何时不需要: "Not backups"/u);
+  const added = first.docs.get(created);
+  assert.match(added, /何时需要: "Scheduling nightly backups\."/u);
+  assert.match(added, /何时不需要: "Choosing queue sizes\."/u);
+  assert.ok(added.includes("Backup schedule") && added.includes("When should backups run?") && !added.includes("怎么用"));
   assert.equal(api.rawMarkdownBody(first.docs.get(raw)), rawBody);
   assert.equal(api.rawMarkdownBody(first.docs.get(inbox)), inboxBody);
   assert.equal(first.docs.get("Read only/Private.md"), "# Keep out\n");
@@ -127,6 +134,39 @@ await test("new and updated Wiki, preserved source body, read-only skip and no p
   assert.equal(second.local.size, 0);
   assert.deepEqual((await second.service().select("", 0)).files, []);
   assert.equal(api.isInboxSourcePending(inbox, second.docs.get(inbox), { maintenance: new Map(), registry: {} }), false);
+});
+
+await test("mobile rejects missing or multiline usage before persisting a draft", async () => {
+  for (const value of [undefined, "", "first\nsecond"]) {
+    const f = fixture();
+    f.hooks.propose = args => ({ pages: [{ unitIds: [args.units[0].id], title: "Backups", target: null,
+      reason: "New topic", lead: "Backup policy", body: "Reserve time after midnight.", 何时需要: "Scheduling", 何时不需要: value }] });
+    assert.equal((await f.run(f.service(), [inbox])).status, "failed");
+    assert.deepEqual(f.writes, []);
+    assert.equal(f.requests.length, 2);
+  }
+});
+
+await test("mobile links a process to its mandatory rule within a batch", async () => {
+  const f = fixture();
+  f.hooks.propose = args => {
+    assert.ok(args.relationTypes.includes("约束") && args.relationTypes.includes("受约束"));
+    const rule = args.units.find(unit => unit.title === "Queue depth");
+    return { pages: args.units.map(unit => unit === rule ? {
+      unitIds: [unit.id], target: old, reason: "Same capacity limit", body: "Limit inserts to available capacity."
+    } : { unitIds: [unit.id], title: unit.title, target: null, reason: "Separate process",
+      lead: "Nightly replication procedure.", body: "Schedule replication after hours and respect the queue cap.",
+      何时需要: "Running backups", 何时不需要: "Changing limits",
+      related: { unitId: rule.id, type: "约束", reason: "Backup jobs must stay within the cap.", reverseReason: "The cap applies to nightly backups." } }) };
+  };
+  assert.equal((await f.run(f.service(), [raw, inbox])).status, "completed");
+  assert.match(f.docs.get(created), /- 约束：\[\[Wiki\/Queue depth.md\|Queue depth\]\] — Backup jobs must stay within the cap./u);
+  assert.match(f.docs.get(old), /- 受约束：\[\[Wiki\/Backup window.md\|Backup window\]\] — The cap applies to nightly backups./u);
+  const before = [f.docs.get(created), f.docs.get(old)], writes = [...f.writes];
+  assert.deepEqual(await f.run(f.service(), [raw, inbox]), { status: "noop" });
+  assert.deepEqual([f.docs.get(created), f.docs.get(old)], before);
+  assert.deepEqual(f.writes, writes);
+  assert.equal(f.requests.length, 3);
 });
 
 await test("a source edit during generation stops before any write", async () => {

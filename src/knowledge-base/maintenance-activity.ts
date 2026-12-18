@@ -37,6 +37,7 @@ export interface MaintenanceActivity {
   taskKind?: "upgrade";
   cancelled?: true;
   checkup?: true;
+  optimizing?: true;
   followupCount?: number;
   upgradeCounts?: Readonly<import("./maintenance-upgrade-contract").MaintenanceUpgradeActivityCounts>;
   id: string;
@@ -90,6 +91,17 @@ export interface MaintenanceActivityLifecycle {
   request?: string;
 }
 
+export function memoryOptimizationText(wiki: number, memory = 0, completed = false, english = false): string {
+  const subject = [
+    wiki && (english ? `${wiki} Wiki note${wiki === 1 ? "" : "s"}` : `${wiki} 页 Wiki`),
+    memory && (english ? `${memory} ${memory === 1 ? "memory" : "memories"}` : `${memory} 条记忆`),
+  ].filter(Boolean).join(english ? " and " : "、");
+  if (!subject) return english ? "No usage guidance needed" : "没有需要优化的记忆";
+  if (english) return `${completed ? "Added" : "Add"} usage guidance to ${subject}`;
+  const label = memory ? subject : subject + " ";
+  return completed ? `已为 ${label}补充使用场景` : `${label}可补充使用场景`;
+}
+
 export function newMaintenanceProgress(now: number, stage: MaintenanceActivityStage = "scan"): MaintenanceActivityProgress {
   return { version: 1, stage, status: "running", elapsedMs: {}, waitingReasons: [], updatedAt: now, failures: [], notified: [] };
 }
@@ -101,20 +113,22 @@ export function projectMaintenanceActivity(record: Readonly<KnowledgeMaintenance
     const upgrade = record.upgrade, progress = record.progress;
     const writes = Object.values(upgrade.writes), done = writes.filter(write => write.done);
     const sourceDone = done.filter(write => write.role === "source");
-    const counts = { sourceTotal: upgrade.plan.counts.sourceStatusCount, sourceCompleted: sourceDone.filter(write => upgrade.plan.sourceItems.find(item => item.path === write.path)?.addStatus !== undefined).length,
+    const counts = { ...(upgrade.memoryCompleted ? { memoryCompleted: upgrade.memoryCompleted } : {}),
+      sourceTotal: upgrade.plan.counts.sourceStatusCount, sourceCompleted: sourceDone.filter(write => upgrade.plan.sourceItems.find(item => item.path === write.path)?.addStatus !== undefined).length,
       linkTotal: upgrade.plan.counts.backlinkCount, linksCompleted: sourceDone.reduce((sum, write) => sum + (upgrade.plan.sourceItems.find(item => item.path === write.path)?.addTargetPaths?.length ?? 0), 0),
       wikiTotal: upgrade.plan.wikiItems.length + (upgrade.plan.noteRepairs?.length ?? 0), wikiCompleted: done.filter(write => write.role === "wiki").length };
     const cancelled = record.cancelled === true;
     const completed = upgrade.phase === "completed" && !cancelled, stage = progress?.stage ?? "scan", index = MAINTENANCE_ACTIVITY_STAGES.indexOf(stage);
-    const classified = Object.keys(upgrade.classifications).length;
-    const writeTotal = upgrade.plan.sourceItems.length + counts.wikiTotal;
-    return { kind: "maintenance", taskKind: "upgrade", ...(upgrade.plan.purpose === "checkup" ? { checkup: true as const, followupCount: upgrade.plan.followups?.length ?? 0 } : {}), id: record.recordId, originConversationId: record.originConversationId,
+    const optimizing = upgrade.plan.purpose === "optimize-memory";
+    const classified = optimizing ? writes.length : Object.keys(upgrade.classifications).length;
+    const writeTotal = upgrade.plan.sourceItems.length + counts.wikiTotal + (upgrade.plan.counts.memoryCount ?? 0);
+    return { kind: "maintenance", taskKind: "upgrade", ...(optimizing ? { optimizing: true as const } : {}), ...(upgrade.plan.purpose === "checkup" ? { checkup: true as const, followupCount: upgrade.plan.followups?.length ?? 0 } : {}), id: record.recordId, originConversationId: record.originConversationId,
       ...(cancelled ? { cancelled: true as const } : {}),
       sourceCount: upgrade.plan.counts.sourceCount, sourcePaths: upgrade.plan.sourceItems.map(item => item.path), upgradeCounts: counts,
       batch: { index: 1, total: 1 }, stage, status: cancelled ? "partial" : completed ? "completed" : progress?.status ?? "interrupted",
       steps: MAINTENANCE_ACTIVITY_STAGES.map((step, i) => {
         const total = step === "decompose" ? counts.wikiTotal : step === "write" ? writeTotal : 1;
-        const count = step === "decompose" ? classified : step === "write" ? done.length : completed || i < index ? 1 : 0;
+        const count = step === "decompose" ? classified : step === "write" ? done.length + (upgrade.memoryCompleted ?? 0) : completed || i < index ? 1 : 0;
         const settled = completed || i < index && (!cancelled || count >= total);
         return { stage: step, completed: count, total, state: settled ? "completed" : i === index && !cancelled ? "running" : "pending" };
       }),
@@ -192,7 +206,9 @@ export function parseMaintenanceInitialActivity(value: unknown): MaintenanceInit
     || Object.keys(progress).some(key => !["version", "stage", "status", "elapsedMs", "waitingReasons", "updatedAt", "currentPath", "completedAt", "failures", "notified", "batch"].includes(key))) throw new Error("Invalid maintenance activity");
   return structuredClone(initial);
 }
-export function maintenanceStageLabel(stage: MaintenanceActivityStage, english = false, taskKind?: "upgrade"): string {
+export function maintenanceStageLabel(stage: MaintenanceActivityStage, english = false, taskKind?: "upgrade", optimizing = false): string {
+  if (optimizing && stage === "decompose") return english ? "Generating usage guidance" : "生成使用场景";
+  if (optimizing && stage === "write") return english ? "Adding properties" : "补充属性";
   if (taskKind === "upgrade") return (english ? { scan: "Scanning", decompose: "Choosing types", plan: "Checking changes", write: "Adding properties and links", finalize: "Final checks" }
     : { scan: "扫描", decompose: "判断类型", plan: "核对变更", write: "补属性和链接", finalize: "收尾" })[stage];
   return (english ? { scan: "Scanning", decompose: "Extracting knowledge", plan: "Comparing knowledge", write: "Writing Wiki", finalize: "Finalizing" }
@@ -213,13 +229,14 @@ export function maintenanceTaskStateLabel(activity: Pick<MaintenanceActivity, "s
   return (english ? { running: "In progress", waiting: "Waiting for you", interrupted: "Not finished", completed: "Completed" }
     : { running: "进行中", waiting: "等你回应", interrupted: "没做完", completed: "已完成" })[maintenanceTaskStatus(activity)];
 }
-export function maintenanceTaskTitle(activity: Pick<MaintenanceActivity, "sourceCount" | "taskKind" | "checkup">, english = false): string {
+export function maintenanceTaskTitle(activity: Pick<MaintenanceActivity, "sourceCount" | "taskKind" | "checkup" | "optimizing">, english = false): string {
+  if (activity.optimizing) return english ? "Optimize memory" : "优化记忆";
   if (activity.checkup) return english ? "Repair knowledge" : "体检修复";
   if (activity.taskKind === "upgrade") return english ? "Upgrade existing knowledge" : "升级旧知识";
   if (activity.sourceCount === null) return english ? "Organize knowledge" : "整理知识库";
   return english ? `Organize knowledge (${activity.sourceCount} sources)` : `整理知识库（${activity.sourceCount} 篇资料）`;
 }
-export function maintenanceCompletionText(activity: Pick<MaintenanceActivity, "sourceCount" | "pageCounts"> & Partial<Pick<MaintenanceActivity, "upgradeCounts" | "checkup" | "followupCount" | "skippedSourceCount" | "cancelled">>, english = false): string {
+export function maintenanceCompletionText(activity: Pick<MaintenanceActivity, "sourceCount" | "pageCounts"> & Partial<Pick<MaintenanceActivity, "upgradeCounts" | "optimizing" | "checkup" | "followupCount" | "skippedSourceCount" | "cancelled">>, english = false): string {
   if (activity.checkup) {
     const count = activity.upgradeCounts?.wikiCompleted ?? 0;
     if (!count && activity.followupCount) return english ? `${activity.followupCount} items to continue` : `${activity.followupCount} 项待继续`;
@@ -227,6 +244,7 @@ export function maintenanceCompletionText(activity: Pick<MaintenanceActivity, "s
   }
   if (activity.upgradeCounts) {
     const counts = activity.upgradeCounts;
+    if (activity.optimizing) return memoryOptimizationText(counts.wikiCompleted, counts.memoryCompleted, true, english);
     return [
       counts.sourceCompleted ? english ? `Added status for ${counts.sourceCompleted} sources` : `已补好 ${counts.sourceCompleted} 篇资料状态` : "",
       counts.linksCompleted ? english ? `Added ${counts.linksCompleted} links` : `已补好 ${counts.linksCompleted} 条链接` : "",
@@ -247,12 +265,15 @@ export function maintenanceCompletionText(activity: Pick<MaintenanceActivity, "s
     : `整理完 ${sourceCount} 篇资料，生成 ${pageCounts.written} 页 Wiki（新建 ${pageCounts.created} 页，更新 ${pageCounts.updated} 页）`;
 }
 export function cancelledUpgradeSummary(activity: Readonly<MaintenanceActivity>, english = false): string {
+  if (activity.optimizing) return `${english ? "Optimization ended" : "已结束优化"} · ${maintenanceCompletionText(activity, english)}`;
   return `${english ? "Upgrade ended" : "已结束升级"} · ${maintenanceCompletionText(activity, english)}`;
 }
-export function maintenanceStepText(step: Readonly<MaintenanceActivityStep>, english = false, taskKind?: "upgrade"): string {
+export function maintenanceStepText(step: Readonly<MaintenanceActivityStep>, english = false, taskKind?: "upgrade", optimizing = false): string {
   if (taskKind === "upgrade") {
+    if (optimizing && step.total !== null && ["decompose", "write"].includes(step.stage)) return `${step.completed}/${step.total}`;
+    if (optimizing && step.stage === "finalize") return english ? "Checking usage guidance" : "核对使用场景";
     if (step.stage === "finalize") return english ? "Checking upgraded properties" : "正在核对升级结果";
-    if (step.total === null || !["decompose", "write"].includes(step.stage)) return maintenanceStageLabel(step.stage, english, taskKind);
+    if (step.total === null || !["decompose", "write"].includes(step.stage)) return maintenanceStageLabel(step.stage, english, taskKind, optimizing);
     const remaining = Math.max(0, step.total - step.completed);
     return english ? `${step.completed} ${step.stage === "decompose" ? "pages classified" : "items updated"}, ${remaining} left (${step.total} total)`
       : `${step.stage === "decompose" ? "已判断" : "已补好"} ${step.completed} ${step.stage === "decompose" ? "页" : "项"}，还剩 ${remaining} ${step.stage === "decompose" ? "页" : "项"}（共 ${step.total} ${step.stage === "decompose" ? "页" : "项"}）`;
@@ -296,17 +317,17 @@ export function maintenanceActivityText(activity: Readonly<MaintenanceActivity>,
   if (activity.cancelled) return cancelledUpgradeSummary(activity, english);
   if (activity.status === "completed") return maintenanceCompletionText(activity, english);
   const status = maintenanceTaskStateLabel(activity, english), step = activity.steps.find(step => step.stage === activity.stage);
-  const progress = step ? maintenanceStepText(step, english, activity.taskKind) : maintenanceStageLabel(activity.stage, english, activity.taskKind);
+  const progress = step ? maintenanceStepText(step, english, activity.taskKind, activity.optimizing) : maintenanceStageLabel(activity.stage, english, activity.taskKind, activity.optimizing);
   const eta = activity.status === "running" && activity.etaMs !== null ? (english ? ` · about ${Math.max(1, Math.ceil(activity.etaMs / 60_000))} min left` : ` · 约剩${Math.max(1, Math.ceil(activity.etaMs / 60_000))}分钟`) : "";
   const reason = maintenanceTaskStatus(activity) === "interrupted" ? ` · ${activity.failures[0] ? activity.taskKind === "upgrade" ? activity.failures[0].message : maintenanceFailureText(activity.failures[0].message, activity.currentPath, english) : english ? "Stopped; saved work is preserved." : "这次整理已停下，已写好的内容会保留。"}` : "";
   const stepNumber = MAINTENANCE_ACTIVITY_STAGES.indexOf(activity.stage) + 1;
   const batch = activity.batch.total > 1 ? english ? `Batch ${activity.batch.index}/${activity.batch.total} · ` : `第 ${activity.batch.index} 批（共 ${activity.batch.total} 批）· ` : "";
   const position = batch + (english ? `Step ${stepNumber}/5` : `第 ${stepNumber} 步（共 5 步）`);
-  const stage = maintenanceStageLabel(activity.stage, english, activity.taskKind);
+  const stage = maintenanceStageLabel(activity.stage, english, activity.taskKind, activity.optimizing);
   return `${position} · ${status} · ${stage}${progress === stage ? "" : ` · ${progress}`}${eta}${reason}`;
 }
 export function maintenanceStatusBarText(activity: Readonly<MaintenanceActivity>, english = false): string {
-  if (activity.taskKind === "upgrade") return `EchoInk ${maintenanceTaskTitle(activity, english)}：${maintenanceTaskStateLabel(activity, english)} · ${maintenanceStageLabel(activity.stage, english, "upgrade")}`;
+  if (activity.taskKind === "upgrade") return `EchoInk ${maintenanceTaskTitle(activity, english)}：${maintenanceTaskStateLabel(activity, english)} · ${maintenanceStageLabel(activity.stage, english, "upgrade", activity.optimizing)}`;
   const step = activity.steps.find(step => step.stage === activity.stage);
   const count = step?.total !== null && step?.total !== undefined && ["decompose", "write"].includes(activity.stage)
     ? ` ${step.completed}/${step.total}${english ? activity.stage === "decompose" ? " sources" : " pages" : activity.stage === "decompose" ? " 篇" : " 页"}` : "";

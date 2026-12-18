@@ -14,7 +14,7 @@ function unit(source: MaintenanceKnowledgeSource, changes: Partial<MaintenanceKn
 }
 
 function page(type: string = "概念", metadata = "aliases: []", body = "# 间隔复习\n\n根据掌握情况安排下一次复习。\n\n## 我自己的组织方式\n\n这里解释做法与适用条件。\n"): string {
-  return `---\n类型: ${type}\n${metadata}\n---\n${body}`;
+  return `---\n类型: ${type}\n何时需要: 需要核对此知识点的定义时。\n何时不需要: 询问无关概念时。\n${metadata}\n---\n${body}`;
 }
 
 export function runMaintenanceKnowledgeQualityTests(): void {
@@ -86,6 +86,12 @@ export function runMaintenanceKnowledgeQualityTests(): void {
     validateMaintenanceNewPage(page(type), [unit(first, { type })]);
     validateMaintenanceNewPage(page(type, 'aliases:\n  - "可检索别名"\n类型待确认: true'), [unit(first, { type, typePendingConfirmation: true })]);
   }
+  for (const key of ["何时需要", "何时不需要"]) {
+    for (const replacement of ["", "false", "[]", '"   "', '"第一行\\n第二行"', "字".repeat(81)]) {
+      assert.throws(() => validateMaintenanceNewPage(page().replace(new RegExp(`^${key}: .+$`, "mu"), `${key}: ${replacement}`), [valid]), new RegExp(key));
+    }
+  }
+  assert.throws(() => validateMaintenanceNewPage(page("概念", 'aliases: ["怎么用？"]'), [valid]), /具体对象/u);
   validateMaintenanceNewPage(page("概念", 'aliases: ["别名一", 别名二]'), [valid]);
   const aliasedUnits = [unit(first, { aliases: ["Spaced Repetition", "间隔效应", "间隔效应"] }), unit(first, { id: "unit-2", aliases: ["spaced repetition", "复习间隔"] })];
   validateMaintenanceNewPage(page("概念", 'aliases: ["spaced repetition", "间隔效应", "复习间隔"]'), aliasedUnits);

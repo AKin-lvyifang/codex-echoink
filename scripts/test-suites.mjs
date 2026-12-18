@@ -101,6 +101,7 @@ export const local = [
   "scripts/knowledge-system-tests.mjs",
   "scripts/manifest-contract-tests.mjs",
   "scripts/mcp-server-settings-tests.mjs",
+  "scripts/dashboard-page-tests.mjs",
   "scripts/mcp-vault-tests.mjs",
   "scripts/membership-gate-tests.mjs",
   "scripts/memory-source-tests.mjs",

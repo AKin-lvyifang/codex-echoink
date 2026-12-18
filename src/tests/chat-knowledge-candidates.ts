@@ -142,9 +142,9 @@ export async function runChatKnowledgeCandidatesTests(): Promise<void> {
     } finally { release(); }
   });
 
-  await run("default 25 notes and maximum 30 stop without reading page tails", async () => {
+  await run("direct matches leave five slots for Wiki neighbours without reading page tails", async () => {
     const hits = Array.from({ length: 50 }, (_, index) => hit(`notes/${index}.md`));
-    for (const [maxCandidates, expected] of [[undefined, 25], [100, 30]] as const) {
+    for (const [maxCandidates, expected] of [[undefined, 25], [100, 25]] as const) {
       const source = fakeIndex([page(hits, "unneeded")]);
       const result = await collect(source.index, { maxCandidates });
       assert.equal(result.candidates.length, expected);

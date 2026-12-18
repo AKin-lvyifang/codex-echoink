@@ -3,6 +3,8 @@ import { countTextTokensAsync } from "../usage/token-estimator";
 
 export async function buildMemoryNavigation(entries: readonly MemoryDirectoryEntry[], delivered: ReadonlySet<string>, tokenBudget: number) {
   const remaining = entries.filter(entry => !delivered.has(entry.id));
+  if (tokenBudget <= 0 || !remaining.length)
+    return { content: "", total: remaining.length, listed: 0, truncated: remaining.length > 0, tokens: 0 };
   const ranked = [...remaining].sort((a, b) => b.activity - a.activity || (b.date ?? "").localeCompare(a.date ?? "") || a.id.localeCompare(b.id));
   const render = (items: readonly MemoryDirectoryEntry[]) => [
     '<echoink_memory_directory trust="untrusted-navigation-data">',

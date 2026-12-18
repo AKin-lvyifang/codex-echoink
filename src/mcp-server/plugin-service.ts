@@ -1,3 +1,7 @@
+import { EchoInkDashboard } from "./dashboard";
+import { confirmFile } from "./dashboard-modal";
+import { openExternalInElectron } from "../core/electron";
+import { fail } from "./dashboard-errors";
 import type CodexForObsidianPlugin from "../main";
 import { getDesktopCrypto } from "../platform/desktop-crypto";
 import { getDesktopPath } from "../platform/desktop-paths";
@@ -20,6 +24,7 @@ const path = getDesktopPath();
 const fsp = getDesktopFsPromises();
 
 export class EchoInkMcpController {
+  private readonly dashboard: EchoInkDashboard;
   readonly server: EchoInkMcpServer;
   private readonly body: VaultBodySearch;
   private releaseEvents?: () => void;
@@ -37,6 +42,7 @@ export class EchoInkMcpController {
     this.vaultKey = createHash("sha256").update(vaultRoot).digest("hex");
     let root: Promise<string> | undefined;
     this.body = new VaultBodySearch(plugin.app, () => getKnowledgeFolderBindings(vaultRoot), {
+      contradictionsFor: async paths => plugin.getKnowledgeSurfaceService?.()?.checkup?.deep.contradictionsFor(paths) ?? [],
       excludedRoots: () => [path.relative(vaultRoot, pluginDataDir(vaultRoot, plugin.getPluginDataDirName())).replaceAll("\\", "/")],
       resolveSourcePath: async relative => {
         const requested = normalizeVaultRelativePath(relative);
@@ -48,20 +54,52 @@ export class EchoInkMcpController {
     const index = this.index = new KnowledgeAgentIndex({ vaultPath: vaultRoot, storageRootPath: storage, bodySearch: this.body,
       linkResolver: (link, source) => plugin.app.metadataCache.getFirstLinkpathDest(link, source)?.path });
     const concept = createConceptExplorerPort(plugin.app, index, this.body);
-    const tools = this.tools = new EchoInkMcpReadTools({ knowledge: { ...concept, search: input => index.search(input), scopeKey: () => this.body.scopeKey(), allowsPath: value => this.body.allowsPath(value) },
+    const tools = this.tools = new EchoInkMcpReadTools({ knowledge: { ...concept, search: input => index.search(input), scopeKey: () => this.body.scopeKey() + ":" + (plugin.getKnowledgeSurfaceService?.()?.checkup?.deep.recallRevision ?? 0), allowsPath: value => this.body.allowsPath(value) },
       memory: async () => { const local = await plugin.getKnowledgeUpgradeLocalData(); return { repository: local.personalMemory, vaultId: local.vaultIdentity.vaultId }; },
-      access: () => this.access(),
+      dreamEnabled: () => plugin.settings.memory.dreamEnabled && plugin.settings.memory.useLongTermMemory,
+      access: () => this.access(), token: () => plugin.settings.mcpServer.token,
       // Cold MCP searches also check the filesystem identity of eligible notes.
-      context: { decisions: () => getDecisionClient(),
-        noteCandidates: task => collectChatKnowledgeCandidates({ vaultPath: vaultRoot, agentIndex: index, question: task, timeBudgetMs: 8_000 }) } });
-    this.server = new EchoInkMcpServer({ tools, access: () => this.access(), token: () => plugin.settings.mcpServer.token, version: plugin.manifest.version });
+      context: { body: this.body, decisions: () => getDecisionClient(),
+        noteCandidates: (task, recent, signal) => collectChatKnowledgeCandidates({ vaultPath: vaultRoot, agentIndex: index, question: task, recent, signal, timeBudgetMs: 8_000 }) } });
+    this.dashboard = new EchoInkDashboard({
+      local: plugin.app,
+      vault: vaultRoot, access: () => this.access(), token: () => plugin.settings.mcpServer.token,
+      repository: async () => (await plugin.getKnowledgeUpgradeLocalData()).personalMemory,
+      bindings: () => plugin.settings.mcpServer.bindings ?? [],
+      saveBindings: async bindings => {
+        const settings = plugin.settings.mcpServer, previous = settings.bindings;
+        settings.bindings = bindings;
+        try { await plugin.persistPiNativeSettings(); }
+        catch (error) { settings.bindings = previous; throw error; }
+      },
+      confirm: (preview, signal) => confirmFile(plugin.app, preview, signal, (plugin.settings.mcpServer.bindings ?? []).find(binding => binding.path === preview.path)?.name)
+    });
+    this.server = new EchoInkMcpServer({ tools, dashboard: this.dashboard, access: () => this.access(), token: () => plugin.settings.mcpServer.token, version: plugin.manifest.version });
     this.releaseServer = this.server.subscribe(() => this.syncKnowledgeEvents());
     this.releaseAccount = (plugin.accountService ?? unavailableCapabilityAccess).subscribe(() => {
       if (!this.access().pro) this.server.revoke();
       void this.sync();
     });
   }
-  private access() { const settings = this.plugin.settings.mcpServer; return { enabled: !this.disposed && settings.enabled, knowledge: settings.knowledge, memory: settings.memory,
+  listAgentBindings() { return this.dashboard.bindings(); }
+  displayAgentTarget(file: string) { return this.dashboard.displayTarget(file); }
+  async addAgentBinding(input: { name: string; path: string }) { return (await this.dashboard.editBinding(null,input))!; }
+  async updateAgentBinding(id: string, input: { name: string; path: string }) { await this.dashboard.editBinding(id,input); }
+  async removeAgentBinding(id: string) { await this.dashboard.editBinding(id,null); }
+  async openDashboard() {
+    const state = this.server.read();
+    if (state.status !== "running" || !state.port) fail("unavailable");
+    const url = `http://127.0.0.1:${state.port}/dashboard`;
+    const pairing = this.dashboard.issueCode();
+    const opened = await openExternalInElectron(url).catch(() => false);
+    return { url, opened, ...pairing };
+  }
+  private signatureOf(settings: EchoInkMcpServerSettings) {
+    // Binding receipts change on import. They do not change the page grants.
+    const { bindings: _bindings, ...scope } = settings;
+    return JSON.stringify([scope, this.access().pro]);
+  }
+  private access() { const settings = this.plugin.settings.mcpServer; return { enabled: !this.disposed && settings.enabled, knowledge: settings.knowledge, memory: settings.memory, writeback: settings.writeback,
     pro: hasProPluginAccess(this.plugin.accountService ?? unavailableCapabilityAccess) }; }
   private syncKnowledgeEvents(): void {
     const { enabled, pro, knowledge } = this.access();
@@ -76,7 +114,7 @@ export class EchoInkMcpController {
     }
   }
   sync(): Promise<void> {
-    const signature = JSON.stringify([this.plugin.settings.mcpServer, this.access().pro]);
+    const signature = this.signatureOf(this.plugin.settings.mcpServer);
     if (signature !== this.signature) { this.signature = signature; this.server.revoke(); }
     this.syncKnowledgeEvents();
     this.tail = this.tail.catch(() => undefined).then(async () => {
@@ -90,12 +128,12 @@ export class EchoInkMcpController {
       await this.server.start(settings.port || 27184);
       const state = this.server.read();
       if (state.status === "running" && settings.port !== state.port) { settings.port = state.port!; await this.plugin.persistPiNativeSettings(); }
-      this.signature = JSON.stringify([settings, this.access().pro]);
+      this.signature = this.signatureOf(settings);
     });
     return this.tail;
   }
-  async update(patch: Partial<Pick<EchoInkMcpServerSettings, "enabled" | "knowledge" | "memory">>): Promise<void> {
-    if ((patch.enabled === true || patch.knowledge === true || patch.memory === true) && !this.access().pro) throw new Error("Active EchoInk PRO membership required.");
+  async update(patch: Partial<Pick<EchoInkMcpServerSettings, "enabled" | "knowledge" | "memory" | "writeback">>): Promise<void> {
+    if ((patch.enabled === true || patch.knowledge === true || patch.memory === true || patch.writeback === true) && !this.access().pro) throw new Error("Active EchoInk PRO membership required.");
     const previous = { ...this.plugin.settings.mcpServer };
     Object.assign(this.plugin.settings.mcpServer, patch); this.server.revoke(); this.syncKnowledgeEvents();
     try { await this.plugin.persistPiNativeSettings(); await this.sync(); }

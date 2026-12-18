@@ -8,10 +8,13 @@ export interface KnowledgeSourceSpan {
   columnEnd?: number;
 }
 
-export function sliceKnowledgeSourceSpan(lines: readonly string[], span: KnowledgeSourceSpan): string {
+export function sliceKnowledgeSourceSpan(lines: readonly string[], span: KnowledgeSourceSpan, maskSourceLine?: (line: string) => string): string {
   const { lineStart, lineEnd, columnStart, columnEnd } = span;
   if (!Number.isSafeInteger(lineStart) || !Number.isSafeInteger(lineEnd) || lineStart < 1 || lineEnd < lineStart || lineEnd > lines.length) throw new TypeError("knowledge_source_span_invalid");
   const selected = lines.slice(lineStart - 1, lineEnd);
+  if (maskSourceLine) {
+    for (let i = 0; i < selected.length; i++) selected[i] = maskSourceLine(selected[i]);
+  }
   if (columnStart !== undefined || columnEnd !== undefined) {
     if (!Number.isSafeInteger(columnStart) || !Number.isSafeInteger(columnEnd) || columnStart! < 0 || columnEnd! < 0
       || columnStart! > selected[0].length || columnEnd! > selected.at(-1)!.length

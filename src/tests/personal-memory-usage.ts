@@ -1,0 +1,167 @@
+import assert from "node:assert/strict";
+import { readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { DreamStateStore } from "../harness/memory/dream-state";
+import { createPersonalMemoryOptimization } from "../plugin/personal-memory-optimization";
+import { PersonalMemoryRecallHarness } from "../harness/memory/personal-memory-recall-harness";
+import { parseCanonicalMemoryRecord } from "../harness/memory/personal-memory-core";
+import { withPersonalMemoryFixture, type PersonalMemoryFixture } from "./personal-memory-fixture";
+
+async function create(f: PersonalMemoryFixture, title: string, pinned = false, recallUnless?: string) {
+  return (await f.repository.write({ operation: "create", kind: "fact", title, basis: "explicit", pinned, recallUnless,
+    content: `${title}选靠窗\n要提前确认`, recallWhen: `安排${title}时` },
+  f.runtime({ userEntryId: title, explicitlyAuthorized: true }))).record!;
+}
+
+export async function runMemoryUsageScenarios() {
+  let pause = new AbortController(), transactions = 0, calls = 0;
+  await withPersonalMemoryFixture(async f => {
+    const a = await create(f, "青湖直飞"), b = await create(f, "固定行程", true);
+    const ready = await create(f, "自行出行", false, "代他人预订时");
+    const legacy = await new PersonalMemoryRecallHarness(f.repository)
+      .prepareTurnContext({ ...f.runtime(), query: a.title, tokenBudget: 6000 });
+    assert.ok(legacy.recall!.candidates.some(item => item.id === a.id));
+    const base = f.repository.layout;
+    await new DreamStateStore(base.root).update(state => ({ ...state, processedMemorySources: [{
+      memoryId: a.id, memoryRevision: a.revision, associationRevision: a.revision, processedAt: f.now()
+    }] }));
+    const originals = new Map<string, string>();
+    for (const [i, record] of [a, b].entries()) {
+      const file = path.join(base.root, record.file);
+      const raw = await readFile(file, "utf8");
+      const header = raw.slice(0, raw.indexOf("\n---\n") + 1).replace(/^---\n/u, "\uFEFF---\r\n# 保留注释\r\ncustom: \"手改\"\n");
+      const content = header + "---\r\n \t\r\n  " + record.content.replace("\n", i ? "\n" : "\r\n") + "  \r\n\n\t";
+      assert.deepEqual(parseCanonicalMemoryRecord(content, record.file), record);
+      await writeFile(file, content);
+      originals.set(file, content);
+    }
+    const before = await readFile(path.join(base.root, ready.file));
+    let repo = await f.reopen();
+    const optimization = createPersonalMemoryOptimization({ repository: () => repo, canOptimize: () => true,
+      generate: async (_system, input) => {
+        calls++;
+        const row = JSON.parse(input);
+        assert.equal(Object.keys(row).sort().join(","), "content,recallWhen,title");
+        if (calls === 1) pause.abort();
+        return JSON.stringify({ recallUnless: row.title === b.title ? "" : "代他人预订时" });
+      }
+    });
+    assert.equal(optimization.pending(), 2);
+    await assert.rejects(optimization.run("first", pause.signal), { name: "AbortError" });
+    assert.equal(calls, 1);
+    assert.equal(transactions, 0);
+    repo = await f.reopen();
+    pause = new AbortController();
+    await assert.rejects(optimization.run("first", pause.signal), { name: "AbortError" });
+    assert.equal(calls, 1);
+    assert.equal(transactions, 1);
+    repo = await f.reopen();
+    assert.equal(optimization.pending(), 1);
+    pause = new AbortController();
+    await Promise.all([optimization.run("first", pause.signal), optimization.run("first", pause.signal)]);
+    assert.equal(optimization.pending(), 0);
+    assert.equal(calls, 2);
+    assert.equal(transactions, 2);
+    repo = await f.reopen();
+    const audit = await readFile(base.audit);
+    await optimization.run("next", pause.signal);
+    assert.equal(calls, 2);
+    assert.equal(transactions, 2);
+    assert.deepEqual(await readFile(base.audit), audit);
+    assert.deepEqual(await readFile(path.join(base.root, ready.file)), before);
+    const manifest = JSON.parse(await readFile(base.manifest, "utf8"));
+    const index = JSON.parse(await readFile(base.searchIndex, "utf8"));
+    const ledger = await new DreamStateStore(base.root).read();
+    const [receipt] = ledger.processedMemorySources;
+    assert.equal(ledger.processedMemorySources.length, 1, "do not mark outstanding records processed");
+    assert.equal(receipt.memoryRevision, (await repo.read(a.id, f.runtime())).record.revision);
+    assert.equal(receipt.associationRevision, receipt.memoryRevision);
+    assert.equal(manifest.revision, index.revision);
+    for (const record of [a, b]) {
+      const file = path.join(base.root, record.file);
+      const raw = await readFile(file, "utf8");
+      const now = parseCanonicalMemoryRecord(raw, record.file);
+      const expected = record === a ? "代他人预订时" : "";
+      assert.equal(now.recallUnless, expected);
+      assert.equal(now.pinnedAt, record.pinnedAt);
+      assert.ok(now.revision > record.revision);
+      const restored = raw.replace(/^recall_unless: .*\r?\n/mu, "").replace(/^revision: \d+/mu, `revision: ${record.revision}`);
+      assert.deepEqual(Buffer.from(restored), Buffer.from(originals.get(file)!));
+      for (const rows of [manifest.records, index.catalog])
+        assert.equal(rows.find((row: { id: string }) => row.id === record.id).recallUnless, expected);
+    }
+    let directory = false;
+    const context = await new PersonalMemoryRecallHarness(repo, { decisions: {
+      judgeMemory: async request => {
+        directory = request.memories.some(item => item.id === a.id && item.recallUnless === "代他人预订时")
+          && !request.memories.some(item => item.id === b.id);
+        return { selected: [a.id], probabilities: { [a.id]: 1, [ready.id]: 0 } };
+      }
+    } }).prepareTurnContext({ ...f.runtime(), query: a.title, decisionTurnId: "test", tokenBudget: 6000 });
+    assert.ok(directory);
+    assert.equal(context.recall!.candidates.find(item => item.id === a.id)!.recallUnless, "代他人预订时");
+    assert.equal((await repo.search({ query: "代他人预订时" }, f.runtime())).items.length, 0);
+    const fixed = (await repo.supersedeFromUserCorrection({ targetId: a.id, title: a.title, content: "只坐走道",
+      recallWhen: a.recallWhen, reason: "手动纠错", expectedRevision: manifest.revision })).record!;
+    assert.equal(fixed.recallUnless, "代他人预订时");
+    const changed = (await repo.write({ operation: "supersede", targetId: fixed.id, title: fixed.title, content: "改坐前排",
+      recallUnless: "仅代订时", basis: "explicit", reason: "修正" }, f.runtime())).record!;
+    assert.equal((await (await f.reopen()).read(changed.id, f.runtime())).record.recallUnless, "仅代订时");
+    console.log("PASS legacy recall, desktop save/correction, pinnedAt, index and selection directory, no positive match from exclusion");
+    console.log("PASS 2 mixed-line/BOM memories byte-identical outside revision + recall_unless, pauses after generation and write, 2 calls / 2 commits, next run 0 / 0");
+  }, { watchExternalChanges: false, failTransactionAfterChange(operation, count) {
+    if (operation === "memory-usage" && count === 1 && ++transactions === 1) pause.abort();
+    return false;
+  } });
+
+  await withPersonalMemoryFixture(async f => {
+    const a = await create(f, "接机");
+    const file = path.join(f.repository.layout.root, a.file);
+    const original = await readFile(file, "utf8");
+    const manual = original.replace("要提前确认", "已改成专车");
+    const run = createPersonalMemoryOptimization({ repository: () => f.repository, canOptimize: () => true,
+      generate: async () => { await writeFile(file, manual); return '{"recallUnless":"其他行程"}'; } });
+    await assert.rejects(run.run("conflict", new AbortController().signal), /已有修改/u);
+    assert.equal(await readFile(file, "utf8"), manual);
+    for (const invalid of [original.replace("revision:", "revision: 2\nrevision:"), original.replace("revision:", "bad: not-json\nrevision:")]) {
+      await writeFile(file, invalid);
+      await assert.rejects(run.run("bad", new AbortController().signal));
+      assert.equal(await readFile(file, "utf8"), invalid);
+    }
+    console.log("PASS concurrent edit, duplicate and malformed header preserved");
+  }, { watchExternalChanges: false });
+
+  let crash = true;
+  await withPersonalMemoryFixture(async f => {
+    const row = await create(f, "餐厅");
+    let repository = f.repository, generated = 0;
+    const service = createPersonalMemoryOptimization({ repository: () => repository, canOptimize: () => true,
+      generate: async () => { generated++; return '{"recallUnless":"非餐饮场景"}'; } });
+    const signal = new AbortController().signal;
+    await assert.rejects(service.run("crash", signal));
+    repository = await f.reopen();
+    await service.run("crash", signal);
+    assert.equal(generated, 1);
+    assert.equal((await repository.read(row.id, f.runtime())).record.recallUnless, "非餐饮场景");
+    console.log("PASS crash inside write transaction, rollback and resume reused the paid result");
+  }, { watchExternalChanges: false, failTransactionAfterChange(operation, count) {
+    if (crash && operation === "memory-usage" && count === 2) { crash = false; return true; }
+    return false;
+  } });
+
+  await withPersonalMemoryFixture(async f => {
+    const row = await create(f, "权限核对");
+    const file = path.join(f.repository.layout.root, row.file);
+    const original = await readFile(file, "utf8");
+    let writable = false, calls = 0;
+    const service = createPersonalMemoryOptimization({ repository: () => f.repository, canOptimize: () => writable,
+      generate: async () => { calls++; writable = false; return '{"recallUnless":"代办"}'; } });
+    assert.equal(service.pending(), 0);
+    await service.run("wiki-only", new AbortController().signal);
+    assert.equal(calls, 0);
+    writable = true;
+    await assert.rejects(service.run("revoked", new AbortController().signal), /权限/u);
+    assert.equal(await readFile(file, "utf8"), original);
+    console.log("PASS disabled memory does not block Wiki-only work, mid-generation revocation leaves memory intact");
+  }, { watchExternalChanges: false });
+}

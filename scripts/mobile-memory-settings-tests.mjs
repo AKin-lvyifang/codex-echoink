@@ -356,6 +356,33 @@ if (crossEndRoot) {
       const mobile = await f.mobile.service.list(); assert.equal(mobile.records.length, 1); assert.equal(mobile.revision, inspection.revision);
     });
   });
+  await test("filesystem: mobile preserves accepted external sources, pending proposals and internal inbox isolation", async () => {
+    await diskFixture(async f => {
+      const desktop = f.desktop(), initial = await desktop.inspect();
+      const proposal = { agentName: "Agent 移动测试", content: "需要表格，口播除外", evidence: "外部转述" };
+      const receipt = await desktop.proposeExternalMemory(proposal, () => {});
+      const { proposal: row } = await desktop.externalProposalSnapshot(receipt.receiptId);
+      await desktop.commitExternalProposal(row, initial.revision, { action: "create", kind: "view", title: "表格",
+        recallWhen: "撰写方案时", recallUnless: "口播除外" }, new AbortController().signal);
+      await desktop.proposeExternalMemory({ ...proposal, content: "尚未采纳" }, () => {});
+      const file = `${managed}/.runtime/external-memory-proposals.json`, before = await f.adapter.read(file);
+      const mobile = await f.mobile.service.list();
+      assert.equal(mobile.records.length, 2);
+      const record = mobile.records.find(item => item.source.startsWith("external-agent:"));
+      assert.ok(record && record.source.includes(row.receiptId));
+      assert.equal(record.recallUnless, "口播除外");
+      assert.equal(record.contentOrigin, "quotation");
+      await f.mobile.service.setPinned(record.id, true, mobile.revision);
+      const reopened = f.desktop();
+      const pinned = (await reopened.inspect()).records.find(item => item.id === record.id);
+      assert.equal(pinned.source, record.source);
+      assert.equal(pinned.recallUnless, record.recallUnless);
+      assert.ok(pinned.pinnedAt);
+      assert.equal(await f.adapter.read(file), before);
+      assert.equal((await reopened.listExternalMemoryProposals()).filter(item => item.status === "pending").length, 1);
+      assert.equal(f.mobile.calls(), 0);
+    });
+  });
   await test("filesystem: interrupted mobile journal blocks cached/cold desktop and preserves later foreign bytes", async () => {
     await diskFixture(async f => {
       const desktop = f.desktop(); await desktop.inspect(); const before = await f.mobile.service.readProfile(), rename = f.adapter.rename, write = f.adapter.write; let crashed = false;

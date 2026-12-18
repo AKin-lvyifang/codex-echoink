@@ -6,7 +6,8 @@ import type { KnowledgeFolderBindings } from "../knowledge-base/folder-bindings"
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { App } from "obsidian";
 import { Type } from "typebox";
-import { PERSONAL_MEMORY_KINDS, PERSONAL_MEMORY_SCHEMA, type PersonalMemoryKind, type PersonalMemoryRecord } from "../harness/memory/personal-memory-contracts";
+import { recallUnlessFields } from "../harness/memory/personal-memory-core";
+import { inheritedPinnedAt, PERSONAL_MEMORY_KINDS, PERSONAL_MEMORY_SCHEMA, type PersonalMemoryKind, type PersonalMemoryRecord } from "../harness/memory/personal-memory-contracts";
 import { PersonalMemoryAccessError } from "../harness/memory/personal-memory-error";
 import { validateMobileMemoryWriteEnums } from "./memory-contracts";
 import { MobileStore, newId } from "./store";
@@ -40,7 +41,7 @@ export function searchMemories(records: readonly PersonalMemoryRecord[], query: 
 }
 export function memoryRuntimeView(record: PersonalMemoryRecord, now = Date.now()) {
   return { id: record.id, kind: record.kind, title: record.title, content: record.content, basis: record.basis,
-    recallWhen: record.recallWhen, date: record.date, ...memoryTemporalContext(record, now) };
+    recallWhen: record.recallWhen, ...recallUnlessFields(record.recallUnless), date: record.date, ...memoryTemporalContext(record, now) };
 }
 
 function checkStopped(signal?: AbortSignal) { if (signal?.aborted) throw new Error("已停止，未开始此操作。"); }
@@ -163,9 +164,9 @@ export function mobileTools(app: App, store: MobileStore, selectedNote: () => st
     }, {
       name: "memory_write", label: "保存记忆", description: "忠实保存用户明确陈述或当前对话中可观察的长期信息。禁止把引用、文档知识、假设、工具输出或模型猜测写成用户事实。先搜索避免重复；修正旧记忆时提供 targetId。不能删除记忆。用户本轮明确要求固定或取消固定时，传operation=pin/unpin、targetId和逐字evidenceQuote；其余字段用于新增或修正。", parameters: Type.Object({
         operation: Type.Optional(Type.Union([Type.Literal("pin"), Type.Literal("unpin")])), evidenceQuote: Type.Optional(Type.String()),
-        kind: Type.Optional(Type.Union(PERSONAL_MEMORY_KINDS.map(kind => Type.Literal(kind)))), title: Type.Optional(Type.String({ minLength: 1 })), content: Type.Optional(Type.String({ minLength: 1 })), recallWhen: Type.Optional(Type.String()), basis: Type.Optional(Type.Union([Type.Literal("explicit"), Type.Literal("observed")])), targetId: Type.Optional(Type.String())
+        kind: Type.Optional(Type.Union(PERSONAL_MEMORY_KINDS.map(kind => Type.Literal(kind)))), title: Type.Optional(Type.String({ minLength: 1 })), content: Type.Optional(Type.String({ minLength: 1 })), recallWhen: Type.Optional(Type.String()), recallUnless: Type.Optional(Type.String({ maxLength: 500, description: "何时不用这条记忆。用一句话写容易混淆的例外，拿不准留空。" })), basis: Type.Optional(Type.Union([Type.Literal("explicit"), Type.Literal("observed")])), targetId: Type.Optional(Type.String())
       }),
-      async execute(toolCallId, args: { operation?: "pin" | "unpin"; evidenceQuote?: string; targetId?: string; kind: PersonalMemoryKind; content: string; title: string; recallWhen: string; basis: "explicit" | "observed" }, signal) {
+      async execute(toolCallId, args: { operation?: "pin" | "unpin"; evidenceQuote?: string; targetId?: string; kind: PersonalMemoryKind; content: string; title: string; recallWhen: string; recallUnless?: string; basis: "explicit" | "observed" }, signal) {
         enabled("memory_write", signal);
         if (args.operation === undefined) validateMobileMemoryWriteEnums(args.kind, args.basis);
         else if (args.operation !== "pin" && args.operation !== "unpin") {
@@ -216,10 +217,11 @@ export function mobileTools(app: App, store: MobileStore, selectedNote: () => st
           const old = args.targetId ? latest.memories.find(r => r.id === args.targetId) : undefined;
           if (args.targetId && !old) throw new Error("要修正的记忆不存在。");
           if (execution && old && (!expectedBefore || old.revision !== expectedBefore.revision || mobileMemoryWriteHash(old) !== expectedBefore.hash)) throw new Error("记忆版本已变化，请重新读取后再修改。");
-          const duplicate = latest.memories.find(r => r.content === args.content && r.kind === args.kind && r.status === "current");
+          const duplicate = latest.memories.find(r => r.content === args.content && r.kind === args.kind && r.status === "current"
+            && !(r.id === old?.id && args.recallUnless !== undefined && args.recallUnless.trim() !== r.recallUnless));
           const target = duplicate?.id ?? old?.id ?? recordId;
           if (execution) assertMobileWriteNotReplayed(task, execution, "memory_write", toolCallId, semanticKey, target);
-          record = duplicate ?? { schema: PERSONAL_MEMORY_SCHEMA, id: old?.id ?? recordId, pinned: old?.pinned, kind: args.kind, status: "current", date: new Date().toISOString(), source: `mobile:${sessionId}:${toolCallId}`, basis: args.basis, contentOrigin: args.basis === "explicit" ? "user_statement" : "current_instruction", title: args.title, content: args.content, recallWhen: args.recallWhen, revision: (old?.revision ?? 0) + 1, file: store.statePath };
+          record = duplicate ?? { schema: PERSONAL_MEMORY_SCHEMA, id: old?.id ?? recordId, pinned: old?.pinned, pinnedAt: inheritedPinnedAt(old), kind: args.kind, status: "current", date: new Date().toISOString(), source: `mobile:${sessionId}:${toolCallId}`, basis: args.basis, contentOrigin: args.basis === "explicit" ? "user_statement" : "current_instruction", title: args.title, content: args.content, recallWhen: args.recallWhen, ...recallUnlessFields(args.recallUnless ?? old?.recallUnless), revision: (old?.revision ?? 0) + 1, file: store.statePath };
           if (!duplicate) latest.memories = [record, ...latest.memories.filter(r => r.id !== record!.id)];
           if (execution) {
             const previous = duplicate ?? old, now = Date.now();

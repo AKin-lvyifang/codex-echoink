@@ -6,6 +6,7 @@ import { createSettingsSection, showSettingsInlineConfirmation } from "./setting
 import { createPluginEditionBadge } from "./plugin-edition-badge";
 import { applyAmicroButton } from "./amicro-buttons";
 import { failureText } from "../core/error-copy";
+import { renderMcpAgentBindings } from "./mcp-agent-bindings";
 
 /** The MCP resource page contains both incoming EchoInk sharing and outgoing client connections. */
 export function renderMcpServerSettings(host: HTMLElement, plugin: CodexForObsidianPlugin, onProBenefits: () => void): () => void {
@@ -33,7 +34,7 @@ export function renderMcpServerSettings(host: HTMLElement, plugin: CodexForObsid
   trigger.insertBefore(required, chevron);
   const content = card.createDiv({ cls: "echoink-module-drawer-content" });
   const grants = content.createDiv({ cls: "echoink-mcp-server-grants" });
-  const permission = (key: "knowledge" | "memory", title: string) => {
+  const permission = (key: "knowledge" | "memory" | "writeback", title: string) => {
     const label = grants.createEl("label", { cls: "echoink-mcp-server-grant" });
     label.createSpan({ text: title });
     const check = createOriginCheck(label, { attr: { "aria-label": title } });
@@ -42,9 +43,10 @@ export function renderMcpServerSettings(host: HTMLElement, plugin: CodexForObsid
   };
   const knowledge = permission("knowledge", english ? "Knowledge" : "知识库");
   const memory = permission("memory", english ? "Personal memory and profile" : "个人记忆与画像");
+  const writeback = permission("writeback", english ? "Allow memory proposals for review" : "允许提交记忆，整理后才生效");
   content.createEl("p", { cls: "settings-note echoink-mcp-server-disclosure", text: english
-    ? "Shared data enters the external Agent and its model provider’s records. EchoInk cannot control their retention. Revoking access only stops future reads; it cannot recall data already sent."
-    : "资料会进入外部 Agent 及其模型服务的记录，EchoInk 无法控制对方保存。撤销授权只能阻止以后读取，已发送的内容无法收回。" });
+    ? "Shared data enters the external Agent and its model provider’s records. EchoInk cannot control their retention. Revoking access stops future requests. It cannot recall data already sent."
+    : "资料会进入外部 Agent 及其模型服务的记录，EchoInk 无法控制对方保存。撤销授权只能阻止后续请求，已发送的内容无法收回。" });
   const error = content.createDiv({ cls: "settings-state is-error", attr: { role: "status" } });
   const setup = content.createEl("textarea", { cls: "echoink-mcp-server-setup", attr: { readonly: "", rows: "4", spellcheck: "false", "aria-label": english ? "Personal setup text (contains your token)" : "个人接入文字（含令牌）" } });
   const actions = content.createDiv({ cls: "echoink-mcp-server-actions" });
@@ -52,6 +54,7 @@ export function renderMcpServerSettings(host: HTMLElement, plugin: CodexForObsid
   applyAmicroButton(rotate, { variant: "icon", motion: "rotate", icon: "refresh-cw" });
   const copyButton = createOriginButton(actions, { text: english ? "Copy setup text" : "复制接入文字", cls: "button mod-cta" });
   applyAmicroButton(copyButton, { variant: "primary", motion: "complete", icon: "copy" });
+  const disposeAgents = renderMcpAgentBindings(content, controller, english);
   let expanded = plugin.settings.mcpServer.enabled, pending = false, disposed = false;
   let localError = "";
   const refresh = () => {
@@ -62,6 +65,8 @@ export function renderMcpServerSettings(host: HTMLElement, plugin: CodexForObsid
     toggle.disabled = pending;
     knowledge.checked = settings.knowledge; memory.checked = settings.memory;
     knowledge.disabled = memory.disabled = pending || !qualified;
+    writeback.checked = settings.writeback;
+    writeback.disabled = pending || !qualified || !settings.memory;
     summary.setText(!qualified ? "" : state.status === "running" ? `127.0.0.1:${state.port}`
       : state.status === "starting" ? (english ? "Starting…" : "正在启动…") : settings.enabled ? (english ? "Not running" : "未运行") : (english ? "Off" : "未启用"));
     summary.hidden = !summary.textContent;
@@ -87,5 +92,5 @@ export function renderMcpServerSettings(host: HTMLElement, plugin: CodexForObsid
   copyButton.onclick = () => run(async () => { const text = controller.server.setupText(); if (!text) return; await host.ownerDocument.defaultView!.navigator.clipboard.writeText(text); new Notice(english ? "Setup text copied." : "接入文字已复制。"); });
   const releaseServer = controller.server.subscribe(refresh), releaseAccess = access.subscribe(refresh);
   refresh();
-  return () => { disposed = true; releaseServer(); releaseAccess(); disposeOriginControls(card); };
+  return () => { disposed = true; releaseServer(); releaseAccess(); disposeAgents(); disposeOriginControls(card); };
 }

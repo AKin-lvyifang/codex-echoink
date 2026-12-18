@@ -5,8 +5,8 @@ import { appendMaintenanceBlock, appendMaintenanceManagedBlock, createMaintenanc
 import type { MaintenanceWritingItem } from "./maintenance-p1-contract";
 import type { MaintenanceKnowledgeType, MaintenanceKnowledgeUnit, MaintenanceRelatedEntry, MaintenanceUnitCandidates } from "./maintenance-p2-contract";
 import { MAINTENANCE_KNOWLEDGE_TYPES } from "./maintenance-knowledge-types";
-export const MAINTENANCE_RELATION_TYPES = ["上位", "下位", "原因", "结果", "对比", "应用", "方法"] as const;
-export const MAINTENANCE_REVERSE_RELATION = { 上位: "下位", 下位: "上位", 原因: "结果", 结果: "原因", 对比: "对比", 应用: "方法", 方法: "应用" } as const;
+export const MAINTENANCE_RELATION_TYPES = ["上位", "下位", "原因", "结果", "对比", "应用", "方法", "约束", "受约束"] as const;
+export const MAINTENANCE_REVERSE_RELATION = { 上位: "下位", 下位: "上位", 原因: "结果", 结果: "原因", 对比: "对比", 应用: "方法", 方法: "应用", 约束: "受约束", 受约束: "约束" } as const;
 import { assertMaintenanceShortTarget } from "./maintenance-title";
 
 /** Current unambiguous, valid visible properties win field by field. */
@@ -52,7 +52,7 @@ export function validateMaintenanceP2Plan(plan: readonly MaintenanceWritingItem[
     }
     for (const relation of fields.related ?? []) if (!relation || typeof relation.targetPath !== "string" || relation.targetPath === item.targetPath || typeof relation.reason !== "string" || !relation.reason.trim() || /[\r\n[\]<>]/u.test(relation.reason)) throw new Error("相关条目需有效目标与单行关系说明，不能是自链或指令。");
     for (const relation of fields.related ?? []) if (typeof relation.reverseReason !== "string" || !relation.reverseReason.trim() || /[\r\n[\]<>]/u.test(relation.reverseReason)) throw new Error("所有相关条目必须声明reverseReason，须为非空单行关系说明，不能含[]<>。");
-    for (const relation of fields.related ?? []) if (!MAINTENANCE_RELATION_TYPES.includes(relation.type as never)) throw new Error("新相关条目必须声明上位/下位、原因/结果、对比、应用/方法之一。旧自由文本保留。");
+    for (const relation of fields.related ?? []) if (!MAINTENANCE_RELATION_TYPES.includes(relation.type as never)) throw new Error("新相关条目必须声明上位/下位、原因/结果、对比、应用/方法、约束/受约束之一。旧自由文本保留。");
   } catch(error) { errors.push(`writingPlan[${index}]: ${error instanceof Error ? error.message : String(error)}`); } }
   for (const unit of units) if (!used.has(unit.id)) errors.push(`知识点未安排：${unit.id}`);
   for (const candidate of candidates) for (const other of candidate.batchUnitIds) {
@@ -80,6 +80,25 @@ export function maintenancePlanRelations(plan: readonly MaintenanceWritingItem[]
 }
 
 const BEGIN = "<!-- echoink-related:BEGIN -->", END = "<!-- echoink-related:END -->";
+/** Only the single managed block in the related section counts. Legacy rows stay untyped. */
+export function readMaintenanceRelatedBlock(text: string) {
+  const start = text.indexOf(BEGIN), end = text.indexOf(END);
+  if (start < 0 && end < 0) return null;
+  const section = createMaintenanceSectionSnapshot(text).regions.find(region => region.kind === "related");
+  if (!section || start < section.contentStart || end < start || end + END.length > section.end || text.indexOf(BEGIN, start + BEGIN.length) >= 0 || text.indexOf(END, end + END.length) >= 0)
+    throw new Error("相关条目受管块不在独立相关区或标记损坏，保留当前内容。");
+  const entries: (MaintenanceRelatedEntry & { line: string })[] = [];
+  for (const line of text.slice(start + BEGIN.length, end).split(/\r?\n/u)) {
+    if (!line.trim()) continue;
+    const match = line.match(/^- (?:([^：[\]\r\n]+)：)?\[\[([^\]|\r\n]+)(?:\|[^\]\r\n]*)?\]\] — (.+)$/u);
+    const type = MAINTENANCE_RELATION_TYPES.find(type => type === match?.[1]);
+    if (!match || (match[1] && !type) || !match[3].trim() || entries.some(entry => entry.targetPath === match[2]))
+      throw new Error("相关条目受管块含无法识别的手写内容，保留当前内容。");
+    entries.push({ targetPath: match[2], reason: match[3], ...(type ? { type } : {}), line });
+  }
+  return { start, end, entries };
+}
+
 /** Program-managed relationship block is inserted only after ordinary link defer. */
 export function applyMaintenanceRelatedEntries(content: string, relations: readonly MaintenanceRelatedEntry[], baseline?: string): string {
   const snapshot = createMaintenanceSectionSnapshot(content), related = snapshot.regions.find(region => region.kind === "related");
@@ -101,17 +120,9 @@ export function applyMaintenanceRelatedEntries(content: string, relations: reado
   }
   const retained = new Map<string, string>();
   const readBlock = (text: string) => {
-    const sections = createMaintenanceSectionSnapshot(text), section = sections.regions.find(region => region.kind === "related");
-    const start = text.indexOf(BEGIN), end = text.indexOf(END);
-    if (start < 0 && end < 0) return null;
-    if (!section || start < section.contentStart || end < start || end + END.length > section.end || text.indexOf(BEGIN, start + BEGIN.length) >= 0 || text.indexOf(END, end + END.length) >= 0) throw new Error("相关条目受管块不在独立相关区或标记损坏，保留当前内容。");
-    for (const line of text.slice(start + BEGIN.length, end).split(/\r?\n/u)) {
-      if (!line.trim()) continue;
-      const match = line.match(/^- (?:(?:上位|下位|原因|结果|对比|应用|方法)：)?\[\[([^\]|\r\n]+)(?:\|[^\]\r\n]*)?\]\] — (.+)$/u);
-      if (!match) throw new Error("相关条目受管块含无法识别的手写内容，保留当前内容。");
-      retained.set(match[1], line);
-    }
-    return { start, end };
+    const block = readMaintenanceRelatedBlock(text);
+    for (const entry of block?.entries ?? []) retained.set(entry.targetPath, entry.line);
+    return block;
   };
   if (baseline !== undefined) readBlock(baseline);
   const range = readBlock(content);

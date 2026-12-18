@@ -425,8 +425,8 @@ export class MobileMemoryRepository {
       files.set(marker, json({ schema: "echoink.mobile-memory-import.v1", sourcePath: store.statePath, sourceHash: sha256Hex(source), mapping }));
     });
   }
-  newRecord(input: { kind: PersonalMemoryKind; title: string; content: string; recallWhen: string; basis: PersonalMemoryRecord["basis"]; source: string; revision: number; contentOrigin?: PersonalMemoryRecord["contentOrigin"]; pinned?: boolean }): PersonalMemoryRecord {
+  newRecord(input: { kind: PersonalMemoryKind; title: string; content: string; recallWhen: string; recallUnless?: string; basis: PersonalMemoryRecord["basis"]; source: string; revision: number; contentOrigin?: PersonalMemoryRecord["contentOrigin"]; pinned?: boolean; pinnedAt?: number }): PersonalMemoryRecord {
     const id = `mem_${crypto.randomUUID().replaceAll("-", "")}`;
-    return parseCanonicalMemoryRecord(serializeCanonicalMemoryRecord({ schema: PERSONAL_MEMORY_SCHEMA, id, status: "current", date: new Date(this.now()).toISOString().slice(0, 10), file: canonicalMemoryPath(input.kind, id), ...input }), canonicalMemoryPath(input.kind, id));
+    return parseCanonicalMemoryRecord(serializeCanonicalMemoryRecord({ schema: PERSONAL_MEMORY_SCHEMA, id, status: "current", date: new Date(this.now()).toISOString().slice(0, 10), file: canonicalMemoryPath(input.kind, id), ...input, ...(input.pinned ? { pinnedAt: input.pinnedAt ?? this.now() } : {}) }), canonicalMemoryPath(input.kind, id));
   }
 }

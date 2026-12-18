@@ -1,5 +1,57 @@
 # Changelog
 
+## 2.10.2 - 2026-12-18
+<!-- release-type: feat -->
+### 2.10.2 · 外挂记忆，换个 AI 也记得你的偏好
+
+![EchoInk 2.10.2 外挂记忆，换个 AI 也懂你](https://raw.githubusercontent.com/AKin-lvyifang/codex-echoink/2.10.2/assets/releases/echoink-agent-2.10.2-release.png)
+
+### 中文
+
+类型：新功能
+
+#### 更新内容
+
+- **换个 AI，少交代一遍。** 比如你习惯「周报先写结论，方案对比用表格」。现在可以把 EchoInk 里的合作守则、画像和固定记忆导入同一台电脑上的 Codex、Claude Code 等助手。下次开新会话，它们就能读到这些偏好。
+- **谁在用哪份记忆，一眼能看清。** 在本机的「外挂记忆」状态页，可以查看哪些助手需要更新、最近取用了哪些资料。导入、更新或移除时，EchoInk 会让你在 Obsidian 里逐个文件确认，只改自己添加的那一段。
+- **其他助手也能提议记住新偏好。** 提议先进入「外部提交」，待整理时可以撤销。整理时会比对已有记忆，重复的关联到原条目，可能冲突的留给你核对。
+- **查资料时多找一步。** 比如你问报销流程，EchoInk 还能沿知识库里的关联找到费用上限，并提供原文供你核对。向外部助手提供资料时，会遮盖识别出的密钥和本机绝对路径。
+- **修复自定义模型接口地址校验。** 现在可以填写公网 `http://` 地址。HTTP 会明文传输 API Key 和请求内容，设置时会提示风险，建议优先用 HTTPS。
+
+#### 如何使用
+
+1. 在电脑端打开「EchoInk 设置 → 能力 → MCP → EchoInk MCP 服务」（需 PRO 或 Max），开启服务并勾选「个人记忆与画像」。首次接入时，点「复制接入文字」，只发给你信任的本机助手，里面含有访问令牌。
+2. 在「已接入的 Agent」里点「+」，选择助手实际使用的全局说明文件。点「打开状态页」，输入一次性配对码，选「导入本机」，回到 Obsidian 确认。再开一个新会话试试。
+3. 开启记忆共享后，默认允许提交记忆提议。只想让助手读取时，取消勾选「允许提交记忆，整理后才生效」。关闭共享不会清除已导入的内容，需要时可在状态页逐个移除。
+
+#### 下载与升级
+
+在 Obsidian 的第三方插件页检查更新。手动升级时，从本页下载 `main.js`、`manifest.json` 和 `styles.css`，替换插件目录里的同名文件，保留 `data.json`。需要 Obsidian 1.11.4 或更新版本。
+
+### English
+
+**2.10.2 · Bring your preferences to other AI assistants with EchoInk memory**
+
+Type: New
+
+#### What's new
+
+- **Explain your preferences once.** Like your weekly reports to open with the conclusion and your comparisons in a table? Import your collaboration guidelines, profile and pinned memories into assistants like Codex and Claude Code on the same computer. They can use those preferences in new sessions.
+- **See which assistants need an update.** The local memory dashboard shows what each assistant has recently accessed. When you import, update or remove memory, EchoInk asks you to confirm each file in Obsidian and changes only its own section.
+- **Let assistants suggest new memories.** You can withdraw pending suggestions in the dashboard. During review, EchoInk links duplicates to existing memories and flags possible conflicts for you to check.
+- **Find related rules alongside the answer.** When you ask how to claim expenses, EchoInk can follow links in your knowledge base to find spending limits and show the original passages. It masks detected credentials and absolute local paths in material shared with assistants.
+- **Fixed custom model endpoint validation.** Public `http://` addresses are now accepted. Settings warn that HTTP transmits your API key and requests in plain text. Use HTTPS when available.
+
+#### How to use
+
+1. On desktop, go to **EchoInk settings → Capabilities → MCP → EchoInk MCP server** (PRO or Max). Enable the server and select **Personal memory and profile**. For a new connection, use **Copy setup text** and share it only with a trusted local assistant. It contains an access token.
+2. Under **Connected Agents**, select **+** and choose the global instructions file the assistant actually loads. Select **Open status page**, enter the one-time pairing code and select **导入本机** (Import locally). Confirm in Obsidian and start a new session.
+3. Memory proposals are enabled by default when sharing memory. For read-only access, clear **Allow memory proposals for review**. Turning off sharing leaves imported copies in place. You can remove them individually on the dashboard.
+
+#### Download and upgrade
+
+Check for updates in Obsidian’s Community plugins settings. To upgrade manually, download `main.js`, `manifest.json` and `styles.css` from this release and replace those files in the plugin folder. Keep `data.json`. Requires Obsidian 1.11.4 or later.
+
 ## 2.10.1 - 2026-12-15
 <!-- release-type: fix -->
 ### 2.10.1 · 修复短链接识别错误和知识梳理卡住的问题

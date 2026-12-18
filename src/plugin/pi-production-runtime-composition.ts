@@ -10,7 +10,9 @@ import { settingsForRunningXiaoechoModel } from "./xiaoecho-running-provider";
 import { DEFAULT_DECISION_THRESHOLDS, getDecisionClient } from "../membership/decision-client";
 import { MEMORY_RECALL_RECEIPT_ENTRY_TYPE, type MemoryRecallReceipt } from "../harness/memory/memory-recall-receipt";
 import { collectChatKnowledgeCandidates } from "../knowledge-base/chat-knowledge-candidates";
-import { pickChatKnowledge } from "../knowledge-base/chat-knowledge-pick";
+import { currentCandidates } from "../knowledge-base/wiki-recall";
+import { constraintSources, withDeliveredSources } from "../knowledge-base/knowledge-selection";
+import { pickChatKnowledge, localChatKnowledge } from "../knowledge-base/chat-knowledge-pick";
 import { knowledgeWikiWriteIssue, knowledgeWriteContextPrompt, requestsKnowledgeWrite } from "../knowledge-base/knowledge-write-context";
 import { knowledgeRoleStatus } from "../knowledge-base/root-paths";
 import { createKnowledgeSystemTools, knowledgeSystemInlineExtension, KNOWLEDGE_SYSTEM_TOOLS } from "../harness/pi-native/pi-knowledge-system-tools";
@@ -213,6 +215,7 @@ import {
 import {
   KnowledgeRetriever,
   KNOWLEDGE_NO_EVIDENCE_RESOURCE,
+  uniqueExplicitKnowledgePaths,
   formatKnowledgeReferencesForPrompt
 } from "../knowledge-base/query";
 import type { KnowledgeReference, KnowledgeRetrievalResult } from "../knowledge-base/types";
@@ -349,7 +352,7 @@ export interface PiProductionPluginHost {
   prepareExpertRuntime?(agentId: string, conversationId: string, text: string, verified?: ResolvedExpertPackage): Promise<{ prompt: string; assertAvailable(): void }>;
   /** 智能判断：专家的技能清单（只有名称和说明）。 */
   expertDecisionSkills?(agentId: string): Promise<readonly { id: string; name: string; description: string }[]>;
-  getKnowledgeSurfaceService?(): { activity: import("./knowledge-activity-service").KnowledgeActivityService } | null;
+  getKnowledgeSurfaceService?(): { activity: import("./knowledge-activity-service").KnowledgeActivityService; checkup?: import("./knowledge-checkup-service").KnowledgeCheckupService } | null;
   verifyPdfTaskDelivery?(request: Readonly<PdfTaskRequest> | string, noNewSourcePaths: readonly string[]): Promise<void>;
   englishDiary?: { api: import("../english-diary/types").EnglishDiaryApi } | null;
   createEnglishDiaryTaskGenerator?(): import("../english-diary/types").DiaryGenerator;
@@ -635,6 +638,7 @@ export async function createPiProductionRuntimeBundle(
     vaultPath: vaultRootPath,
     storageRootPath: privateKnowledgeRootPath,
     bodySearch: new VaultBodySearch(plugin.app, () => getKnowledgeFolderBindings(vaultRootPath), {
+      contradictionsFor: async paths => plugin.getKnowledgeSurfaceService?.()?.checkup?.deep.contradictionsFor(paths) ?? [],
       excludedRoots: () => [path.relative(vaultRootPath, personalMemory.layout.root).replaceAll("\\", "/")],
       resolveSourcePath: createDesktopKnowledgeSourcePathResolver(vaultAdapter),
       onJournalSearch: async () => {
@@ -964,7 +968,7 @@ export function createProductionPiKnowledgeRuntime(input: Readonly<{
       if (getPiKnowledgeLinkingBatch(request.conversationId)
         || input.isConversationKnowledgeAllowed && !await input.isConversationKnowledgeAllowed(request.conversationId, false)) return null;
       return await collectChatKnowledgeCandidates({ vaultPath: input.vaultRootPath, agentIndex: input.knowledgeAgentIndex,
-        question: request.question, signal: request.signal });
+        question: request.question, recent: request.recent, signal: request.signal });
     },
     async prepareMaintenanceStructure(initialization) {
       const result = await input.prepareStructure?.(initialization) ?? "";
@@ -1094,23 +1098,39 @@ export function createProductionPiKnowledgeRuntime(input: Readonly<{
       });
       const startedAt = Date.now();
       const client = getDecisionClient();
+      const body = input.knowledgeAgentIndex.bodySearch;
+      const access = {
+        body, question: request.question, referenceBuilder: retriever.referenceBuilder, signal: request.signal,
+        allowsPath: (path: string) => (!body || body.allowsPath(path)) && chatRecallCandidateAllowed(input.vaultRootPath, path),
+        canShare: async () => !input.isConversationKnowledgeAllowed || await input.isConversationKnowledgeAllowed(request.conversationId, false)
+      };
       const picked = request.knowledgePickApproved && request.decisionTurnId && request.candidates && client
-        ? await pickChatKnowledge({ question: request.question, decisionTurnId: request.decisionTurnId, conversationId: request.conversationId, recent: request.recent,
-          candidates: request.candidates, client, referenceBuilder: retriever.referenceBuilder, signal: request.signal,
-          allowsPath: relativePath => (!input.knowledgeAgentIndex.bodySearch || input.knowledgeAgentIndex.bodySearch.allowsPath(relativePath))
-            && chatRecallCandidateAllowed(input.vaultRootPath, relativePath),
+        ? await pickChatKnowledge({ ...access, decisionTurnId: request.decisionTurnId, conversationId: request.conversationId, recent: request.recent,
+          candidates: request.candidates, client,
           onStage: () => request.onStage?.("selecting_knowledge") ?? Promise.resolve() })
         : null;
       if (request.signal?.aborted) throw Object.assign(new Error("Chat Knowledge retrieval aborted"), { name: "AbortError" });
-      const result = picked ?? await retriever.retrieve({
-        signal: request.signal,
-        question: request.question,
-        explicitPaths: request.explicitPaths,
-        includeUnrefined: request.includeUnrefined || request.explicitPaths.some((relative) => knowledgePathRole(input.vaultRootPath, relative) === "raw" || knowledgePathRole(input.vaultRootPath, relative) === "inbox") || (input.knowledgeAgentIndex && getKnowledgeFolderBindings(input.vaultRootPath) && !getKnowledgeFolderBindings(input.vaultRootPath)!.roles.wiki.enabled && !getKnowledgeFolderBindings(input.vaultRootPath)!.roles.projects.enabled ? true : false),
-        limit: 6
-      }, { allowsCandidate: relativePath => chatRecallCandidateAllowed(input.vaultRootPath, relativePath) });
-      let deliveredReferences = [...result.references];
+      // Withdrawing a folder from recall excludes automatic hits. A file named
+      // explicitly still has to pass the live Vault read policy at every step.
+      const explicitPaths = picked ? [] : uniqueExplicitKnowledgePaths(request.explicitPaths);
+      const allowsSource = (path: string) => explicitPaths.includes(path)
+        ? !body || body.allowsPath(path) : access.allowsPath(path);
+      const result = picked ?? await localChatKnowledge({ ...access, explicitPaths, allowsPath: allowsSource,
+        result: await retriever.retrieve({
+          signal: request.signal,
+          question: request.question,
+          explicitPaths,
+          includeUnrefined: request.includeUnrefined || request.explicitPaths.some((relative) => knowledgePathRole(input.vaultRootPath, relative) === "raw" || knowledgePathRole(input.vaultRootPath, relative) === "inbox") || (input.knowledgeAgentIndex && getKnowledgeFolderBindings(input.vaultRootPath) && !getKnowledgeFolderBindings(input.vaultRootPath)!.roles.wiki.enabled && !getKnowledgeFolderBindings(input.vaultRootPath)!.roles.projects.enabled ? true : false),
+          limit: 6
+        }, { chatRecall: true, allowsCandidate: access.allowsPath }) });
+      const { current: evidence } = await currentCandidates(result.evidence ?? [], body, allowsSource, request.signal);
+      const permitted = new Set(evidence.map(item => item.hit.vaultRelativePath));
+      const sources = constraintSources(evidence);
+      let deliveredReferences = withDeliveredSources([...result.references].filter(ref => allowsSource(ref.vaultRelativePath)
+        && (!result.evidence || permitted.has(ref.vaultRelativePath))), sources);
       const candidateText = (references: readonly KnowledgeReference[]) => formatKnowledgeReferencesForPrompt(references, [
+        ...(!picked ? ["未精选。请核对这些本地候选与问题的相关性。"] : []),
+        ...(result.incompleteWiki || references.length < result.references.length ? ["部分 Wiki 关系或来源不完整。"] : []),
         "当前普通对话与用户个人 Knowledge 相关。以下是有界本地预检读取的真实 Vault 依据，不一定充分或完整。",
         `扫描覆盖：${JSON.stringify(result.coverage ?? null)}`,
         "优先使用已交付并核验的个人 Knowledge 原文；其内容覆盖当前问题时可直接作为依据。路径和关联项是线索，只为与当前问题有关的缺口补搜或补读；来源的 hasMore 不要求读完整篇。",
@@ -1120,12 +1140,16 @@ export function createProductionPiKnowledgeRuntime(input: Readonly<{
       ]);
       if (result.status === "ready") deliveredReferences = fitKnowledgeNavigation(deliveredReferences,
         references => Buffer.byteLength(candidateText(references), "utf8") <= VAULT_READ_TOOL_RESULT_LIMIT_BYTES);
-      // Selected notes remain in probability order. Remove whole trailing notes,
+      // Direct hits precede their constraints. Remove whole trailing notes,
       // so the model's text, reference list and displayed count stay identical.
-      if (picked) while (deliveredReferences.length && Buffer.byteLength(candidateText(deliveredReferences), "utf8") > VAULT_READ_TOOL_RESULT_LIMIT_BYTES) deliveredReferences.pop();
-      const status = picked && !deliveredReferences.length ? "no_evidence" : result.status;
+      while (deliveredReferences.length && Buffer.byteLength(candidateText(deliveredReferences), "utf8") > VAULT_READ_TOOL_RESULT_LIMIT_BYTES) {
+        deliveredReferences.pop();
+        deliveredReferences = withDeliveredSources(deliveredReferences, sources);
+      }
+      const status = !deliveredReferences.length ? "no_evidence" : result.status;
       const providerResource = status === "no_evidence"
         ? [
+            ...(result.incompleteWiki ? ["部分 Wiki 关系或来源不完整。"] : []),
             "当前普通对话与用户个人 Knowledge 可能相关，但有界本地预检没有找到可引用依据。",
             "必要时可用 knowledge_search 换词搜索；搜索仅是线索，可使用已交付正文；需要新依据时用 knowledge_read 读取。",
             "若结论依赖会变化的现实事实，只能使用当前已授权的只读外部工具核验；没有可用工具或证据时明确说明未联网核验。",
@@ -1140,6 +1164,10 @@ export function createProductionPiKnowledgeRuntime(input: Readonly<{
         sizeLimitBytes: VAULT_READ_TOOL_RESULT_LIMIT_BYTES,
         egress
       });
+      if (!await access.canShare() || evidence.some(({ checks }) => checks?.some(check => !allowsSource(check.vaultRelativePath)))) {
+        return Object.freeze({ status: "no_evidence" as const, references: Object.freeze([]), providerResourceText: "",
+          retrieval: Object.freeze({ ...retrievalObservation(result, Date.now() - startedAt), returned: 0 }) });
+      }
       return Object.freeze({
         status,
         references: status === "ready" && !secured.truncated
@@ -1147,7 +1175,7 @@ export function createProductionPiKnowledgeRuntime(input: Readonly<{
           : Object.freeze([]),
         providerResourceText: secured.text,
         retrieval: Object.freeze({ ...retrievalObservation(result, Date.now() - startedAt),
-          ...(picked ? { returned: secured.truncated ? 0 : deliveredReferences.length } : {}) })
+          returned: secured.truncated ? 0 : deliveredReferences.length })
       });
     },
     async verifyAskReferences(request) {
@@ -3895,7 +3923,8 @@ function resolveProvider(
   try {
     baseUrl = normalizeApiProviderBaseUrl(
       provider.baseUrl,
-      provider.apiProtocol
+      provider.apiProtocol,
+      productProviderId
     );
   } catch {
     throw new PiProductionConfigurationError(

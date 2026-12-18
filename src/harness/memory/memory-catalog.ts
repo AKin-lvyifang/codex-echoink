@@ -1,3 +1,4 @@
+import { redactDecisionText } from "../../security/local-secrets";
 import { countTextTokensAsync } from "../usage/token-estimator";
 import type { MemoryDirectoryEntry } from "./memory-directory-selector";
 
@@ -10,9 +11,10 @@ export function memoryDirectoryAllows(record: { status: string; pinned?: boolean
 }
 
 export function directoryData(entry: MemoryDirectoryEntry): Record<string, unknown> {
-  return { id: entry.id, title: entry.title,
-    ...(entry.recallWhen.trim().normalize("NFKC").toLowerCase() === entry.title.trim().normalize("NFKC").toLowerCase() ? {} : { recallWhen: entry.recallWhen }),
-    ...(entry.summary === undefined ? {} : { summary: entry.summary }), ...(entry.kind ? { kind: entry.kind } : {}), ...(entry.date ? { date: entry.date } : {}) };
+  return { id: entry.id, title: redactDecisionText(entry.title),
+    ...(entry.recallWhen.trim().normalize("NFKC").toLowerCase() === entry.title.trim().normalize("NFKC").toLowerCase() ? {} : { recallWhen: redactDecisionText(entry.recallWhen) }),
+    ...(entry.recallUnless ? { recallUnless: redactDecisionText(entry.recallUnless) } : {}),
+    ...(entry.summary === undefined ? {} : { summary: redactDecisionText(entry.summary) }), ...(entry.kind ? { kind: entry.kind } : {}), ...(entry.date ? { date: entry.date } : {}) };
 }
 
 const byId = (a: MemoryDirectoryEntry, b: MemoryDirectoryEntry) => a.id.localeCompare(b.id);

@@ -24,7 +24,7 @@ function linkingSource() {
   let listener = (_task: KnowledgeLinkingTask | null) => {};
   return { ready: Promise.resolve(), subscribe(fn: typeof listener) { listener = fn; fn(null); return () => { listener = () => {}; }; }, emit(task: KnowledgeLinkingTask) { listener(structuredClone(task)); } };
 }
-const page = (title: string) => `---\n类型: 概念\naliases: []\n---\n# ${title}\n${title}的独立定义。\n\n## 要点\n说明适用边界与使用方式。\n`;
+const page = (title: string) => `---\n类型: 概念\n何时需要: 需要核对此知识点的定义时。\n何时不需要: 询问无关概念时。\naliases: []\n---\n# ${title}\n${title}的独立定义。\n\n## 要点\n说明适用边界与使用方式。\n`;
 
 export async function runMaintenanceActivityTests(root: string): Promise<void> {
   assertMaintenanceUserPresentation();

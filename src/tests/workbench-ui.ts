@@ -247,6 +247,7 @@ export async function runWorkbenchUiTests(): Promise<void> {
       snapshot = { ...snapshot, todayTodos: [] };
     }
   };
+  let optimizeCount = 0, pendingMemories = 0;
   const host = {
     manifest: { version: "2.9.0" },
     releaseUpdate: new ReleaseUpdateController(async () => ({ releases: [{ tag: "2.9.1" }, { tag: "2.9.0", body: "更新内容" }] })),
@@ -262,7 +263,10 @@ export async function runWorkbenchUiTests(): Promise<void> {
     accountService: { checkCapability: () => pro, checkInSession: () => null, subscribe: () => () => {} },
     getConversationRunService: () => ({ pendingInteractions: pending, runs: new Map(), subscribe(listener: ConversationRunSubscriber) { subscribers.add(listener); return () => { subscribers.delete(listener); }; } }),
     getKnowledgeActivitySource: () => activitySource,
-    getKnowledgeSurfaceService: () => ({ getUpgradeSnapshot: async () => ({ status: "running", taskId: upgradeTaskId }), stopUpgrade: async () => { calls.push(["stop-upgrade", upgradeTaskId]); } }),
+    getKnowledgeSurfaceService: () => ({ upgrade: {
+      memoryOptimizationTodo: optimizeCount || pendingMemories ? { wiki: optimizeCount, memory: pendingMemories, signature: "wiki-usage" } : null,
+      optimizeMemory: async () => { calls.push(["optimize-memory", optimizeCount]); optimizeCount = 0; },
+    }, getUpgradeSnapshot: async () => ({ status: "running", taskId: upgradeTaskId }), stopUpgrade: async () => { calls.push(["stop-upgrade", upgradeTaskId]); } }),
     async listPiConversations() { rawTaskReads++; return rawTaskEntries ?? tasks; },
     async listAgentTaskEntries(_includeDeleted?: boolean, source?: Promise<readonly TaskEntry[]>) {
       taskReads++;
@@ -456,6 +460,19 @@ export async function runWorkbenchUiTests(): Promise<void> {
     assert.deepEqual(todoTexts(), ["未连接模型服务"], "dismissing one item keeps the others");
     await click("setup-todo-dismiss:model");
     assert.equal(reminder.hidden, true, "an empty reminders list leaves no space"); await view.refresh(); assert.equal(reminder.hidden, true);
+    pendingMemories = 3;
+    await view.refresh();
+    assert.deepEqual(todoTexts(), ["3 条记忆可补充使用场景"]);
+    optimizeCount = 2;
+    await view.refresh();
+    assert.deepEqual(todoTexts(), ["2 页 Wiki、3 条记忆可补充使用场景"]);
+    pendingMemories = 0;
+    await view.refresh();
+    assert.deepEqual(todoTexts(), ["2 页 Wiki 可补充使用场景"]);
+    assert.equal(button("optimize-memory").textContent?.trim(), "优化记忆");
+    await click("optimize-memory");
+    assert.deepEqual(calls.filter(item => item[0] === "optimize-memory"), [["optimize-memory", 2]]);
+    assert.equal(reminder.hidden, true, "one click starts the job and removes the setup reminder");
     for (const [phase, group] of [["scanning", "running"], ["judging", "running"], ["writing", "running"], ["queued", "running"], ["awaiting-confirmation", "waiting"], ["partial", "interrupted"], ["failed", "interrupted"], ["interrupted", "interrupted"], ["completed", null], ["cancelled", null]] as const) {
       const linking: KnowledgeLinkingTask = { schemaVersion: 1, id: "system-linking", mode: "manual", phase, judgment: "aliases", bindingSignature: "test", createdAt: 1, updatedAt: 2, processed: 9, total: 20, proposals: [], patches: [], results: [] };
       activitySnapshot = { primary: null, other: null, maintenance: [], linking };

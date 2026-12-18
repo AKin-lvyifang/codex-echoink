@@ -23,7 +23,9 @@ export function parseCanonicalMemoryManifest(raw: string): CanonicalMemoryManife
       || !isPersonalMemoryKind(record.kind)
       || !["current", "superseded", "closed"].includes(record.status) || !isPersonalMemoryBasis(record.basis)
       || !Number.isSafeInteger(record.revision) || record.revision < 1 || typeof record.title !== "string" || typeof record.source !== "string" || typeof record.date !== "string"
+      || record.recallUnless !== undefined && !validRecallUnless(record.recallUnless)
       || record.pinned !== undefined && typeof record.pinned !== "boolean"
+      || record.pinnedAt !== undefined && (!Number.isSafeInteger(record.pinnedAt) || record.pinnedAt < 0)
       || record.contentHash !== undefined && !/^[a-f0-9]{64}$/u.test(record.contentHash))
     || new Set(value.records.map(record => record.id)).size !== value.records.length
     || value.tombstones.some(row => !row || typeof row.recordId !== "string" || typeof row.backupFile !== "string"
@@ -59,6 +61,16 @@ export function normalizeRelatedIds(value: unknown, self?: string): readonly str
   return value.length ? Object.freeze((value as string[]).slice()) : undefined;
 }
 export class CanonicalMemoryFormatError extends Error { constructor(readonly code: "invalid_request", message: string) { super(message); } }
+export function validRecallUnless(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 500 && !/[\r\n]/u.test(value) && !hasDisallowedControlCharacters(value);
+}
+
+export function recallUnlessFields(value: unknown): { recallUnless?: string } {
+  if (value === undefined) return {};
+  if (!validRecallUnless(value)) throw new CanonicalMemoryFormatError("invalid_request", "Invalid recall_unless");
+  return { recallUnless: value.trim() };
+}
+
 export function serializeCanonicalMemoryRecord(record: Readonly<PersonalMemoryRecord>, previousText?: string): string {
   const fields: Array<readonly [string, string | number | boolean | readonly string[] | undefined]> = [
     ["schema", record.schema],
@@ -66,12 +78,14 @@ export function serializeCanonicalMemoryRecord(record: Readonly<PersonalMemoryRe
     ["kind", record.kind],
     ["status", record.status],
     ["pinned", record.pinned],
+    ["pinned_at", record.pinnedAt],
     ["date", record.date],
     ["source", record.source],
     ["basis", record.basis],
     ["content_origin", record.contentOrigin],
     ["title", record.title],
     ["recall_when", record.recallWhen],
+    ["recall_unless", recallUnlessFields(record.recallUnless).recallUnless],
     ["scope", record.scope],
     ["as_of", record.asOf],
     ["supersedes", record.supersedes],
@@ -95,16 +109,47 @@ export function serializeCanonicalMemoryRecord(record: Readonly<PersonalMemoryRe
   ].join("\n");
 }
 
+/** Patch canonical JSON scalars only. Never trim, split or re-serialize the body. */
+export function patchMemoryHeader(text: string, revision: number, patch: { recallUnless?: string; related?: readonly string[] }) {
+  const opening = /^\uFEFF?---(\r?\n)/u.exec(text);
+  if (!opening) throw new CanonicalMemoryFormatError("invalid_request", "Missing memory header");
+  const eol = opening[1];
+  let cursor = opening[0].length, header = opening[0], foundRevision = false;
+  while (cursor < text.length) {
+    const end = text.indexOf("\n", cursor);
+    if (end < 0) break;
+    const raw = text.slice(cursor, end + 1);
+    const line = raw.replace(/\r?\n$/u, "");
+    if (line === "---") {
+      if (!foundRevision) break;
+      if (patch.recallUnless !== undefined) header += `recall_unless: ${JSON.stringify(patch.recallUnless)}${eol}`;
+      if ("related" in patch && patch.related?.length) header += `related: ${JSON.stringify(patch.related)}${eol}`;
+      return header + text.slice(cursor);
+    }
+    const key = line.split(":", 1)[0].trim();
+    if (key === "revision") {
+      header += raw.replace(/^(\s*revision\s*:\s*)\d+/u, (_, prefix: string) => prefix + revision);
+      foundRevision = true;
+    } else if (key === "recall_unless" && patch.recallUnless !== undefined) {
+      throw new CanonicalMemoryFormatError("invalid_request", "Existing recall_unless must be preserved");
+    } else if (key !== "related" || !("related" in patch)) header += raw;
+    cursor = end + 1;
+  }
+  throw new CanonicalMemoryFormatError("invalid_request", "Missing memory revision or closing marker");
+}
+
 export function parseCanonicalMemoryRecord(text: string, file: string): PersonalMemoryRecord {
-  const lines = text.split(/\r?\n/u);
+  const lines = text.replace(/^\uFEFF/u, "").split(/\r?\n/u);
   if (lines[0] !== "---") throw new CanonicalMemoryFormatError("invalid_request", `Memory ${file} has no frontmatter`);
   const end = lines.indexOf("---", 1);
   if (end < 0) throw new CanonicalMemoryFormatError("invalid_request", `Memory ${file} frontmatter is incomplete`);
   const fields = new Map<string, unknown>();
   for (const line of lines.slice(1, end)) {
+    if (!line.trim() || line.trimStart().startsWith("#")) continue;
     const separator = line.indexOf(":");
     if (separator <= 0) throw new CanonicalMemoryFormatError("invalid_request", `Memory ${file} frontmatter line is invalid`);
     const key = line.slice(0, separator).trim();
+    if (fields.has(key)) throw new CanonicalMemoryFormatError("invalid_request", `Memory ${file} has duplicate fields`);
     const raw = line.slice(separator + 1).trim();
     try {
       fields.set(key, JSON.parse(raw));
@@ -113,6 +158,9 @@ export function parseCanonicalMemoryRecord(text: string, file: string): Personal
     }
   }
   if (fields.has("pinned") && typeof fields.get("pinned") !== "boolean") throw new CanonicalMemoryFormatError("invalid_request", `Memory ${file} pinned must be boolean`);
+  const pinnedAt = fields.get("pinned_at");
+  if (fields.has("pinned_at") && (!Number.isSafeInteger(pinnedAt) || Number(pinnedAt) < 0))
+    throw new CanonicalMemoryFormatError("invalid_request", `Memory ${file} pinned_at must be a nonnegative timestamp`);
   const kind = fields.get("kind");
   const status = fields.get("status");
   const basis = fields.get("basis");
@@ -130,6 +178,7 @@ export function parseCanonicalMemoryRecord(text: string, file: string): Personal
     status,
     ...(normalizeRelatedIds(fields.get("related"), fields.get("id") as string) ? { related: normalizeRelatedIds(fields.get("related"), fields.get("id") as string) } : {}),
     ...(fields.has("pinned") ? { pinned: fields.get("pinned") as boolean } : {}),
+    ...(typeof pinnedAt === "number" ? { pinnedAt } : {}),
     date: validateDate(requiredField(fields, "date"), "date"),
     source: cleanRequired(requiredField(fields, "source"), "source", 2_000),
     basis,
@@ -138,6 +187,7 @@ export function parseCanonicalMemoryRecord(text: string, file: string): Personal
     recallWhen: optionalField(fields, "recall_when")
       ? cleanRequired(optionalField(fields, "recall_when")!, "recall_when", 500)
       : title,
+    ...recallUnlessFields(fields.get("recall_unless")),
     content: cleanRequired(content, "content", MAX_RECORD_CONTENT_CHARS),
     ...(optionalField(fields, "scope") ? { scope: cleanRequired(optionalField(fields, "scope")!, "scope", 240) } : {}),
     ...(optionalField(fields, "as_of") ? { asOf: validateDate(optionalField(fields, "as_of")!, "as_of") } : {}),

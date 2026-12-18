@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://echoink.cn">
-    <img width="1024" alt="EchoInk 2.10.0 工作台新增 Life 模式" src="assets/releases/echoink-agent-2.10.0-release.png">
+    <img width="1024" alt="EchoInk 2.10.2 外挂记忆，换个 AI 也记得你的偏好" src="assets/releases/echoink-agent-2.10.2-release.png">
   </a>
 </p>
 
@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://obsidian.md/plugins?id=codex-echoink"><img src="https://img.shields.io/badge/dynamic/json?logo=obsidian&color=7C3AED&label=downloads&query=%24%5B%22codex-echoink%22%5D.downloads&url=https%3A%2F%2Fraw.githubusercontent.com%2Fobsidianmd%2Fobsidian-releases%2Fmaster%2Fcommunity-plugin-stats.json&style=flat-square" alt="Obsidian 社区插件下载量"></a>
-  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.1"><img src="https://img.shields.io/badge/version-2.10.1-0EA5E9?style=flat-square" alt="版本 2.10.1"></a>
+  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.2"><img src="https://img.shields.io/badge/version-2.10.2-0EA5E9?style=flat-square" alt="版本 2.10.2"></a>
   <img src="https://img.shields.io/badge/platform-Desktop%20%2B%20Mobile%20Beta-16A34A?style=flat-square" alt="桌面端与移动端 Beta">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20base%20%2B%20Commercial%20PRO-475569?style=flat-square" alt="MIT 基础版 + 商业许可 PRO，范围见 LICENSE"></a>
 </p>
@@ -35,7 +35,7 @@
 | 📅 **日记、待办和账单** | 一句话加待办或记账，按日历看安排和花销。也能从日记整理出待办和账目。 |
 | 🤖 **一支 AI 小团队** | 总助规划派活、角色 Agent 执行，关键决定由你确认。 |
 | ✏️ **从资料生成成品** | 从已有资料生成笔记、Canvas 和手绘图。 |
-| 🔌 **笔记就是 Agent 的个人上下文** | 本机 MCP 服务让你常用的其他 Agent 读取你授权的知识和记忆，无缝接上。 |
+| 🔌 **笔记就是 Agent 的个人上下文** | 让同一台电脑上的不同 AI 助手用上你的偏好和笔记，换个助手也不用从头交代。 |
 
 笔记留在你的 Vault。可以自备模型 API Key，也可以用 AI 点数调用内置模型。
 
@@ -96,7 +96,7 @@
 | 记忆星图 | 电脑端查看画像、记忆与来源，从「设置 → 记忆」打开；可修正、固定或恢复记忆 | ✅ | ✅ |
 | Skill（内置与自建） | 内置基础 Skill、自建 Skill 和基础复盘 | ✅ | ✅ |
 | 官方方法论 Skill 与知识复盘增强版 | 7 个官方方法论 Skill 与知识复盘增强版按需联网下载 | ❌ | ✅ |
-| EchoInk MCP 服务 | 电脑端向同机外部 Agent 只读共享获准的知识、画像和记忆，可一次获取任务相关内容；默认关闭 | ❌ | ✅ |
+| EchoInk MCP 服务 | 电脑端可向本机助手共享获准的知识与记忆，在状态页管理常驻内容和记忆提议。服务默认关闭 | ❌ | ✅ |
 
 ### 📅 每天的生活
 
@@ -141,7 +141,7 @@
 - **AI 请求发给你选择的模型服务**，只带该请求所需的内容：用自己的 API Key 时直连该服务，选择小echo 时经 echoink.cn 转发并扣除 AI 点数。
 - **会联网到 echoink.cn 的功能**：账号登录与 PRO 授权、云同步、小echo、智能判断、主动生成日记人格、资讯、PRO Skill 下载、专家浏览与下载、投稿与审核回执、聘请上报和收录状态检查、可选的天气、工作台签到与礼物领取、你登录后主动上报的问题报告，以及检查更新和版本说明。PRO 需要 EchoInk 账号，用自备模型的对话和知识库不需要。
 - **可选的第三方服务**：联网搜索（Tavily 或 DeepSeek，默认关闭）和 MinerU PDF 解析，账号与费用各自另计。
-- **电脑端可以访问 Vault 外的文件**，范围取决于你选择的权限；也会运行你配置的本机 MCP 命令。
+- **电脑端可以访问 Vault 外的文件**，范围取决于你选择的权限；也会运行你配置的本机 MCP 命令。外挂记忆可在你逐个确认后更新所选助手的全局说明文件。
 - **统计与公开展示**：EchoInk 不做插件端遥测。桌面 GitHub Star 提示的选择仅保存在本机。聘请成功后由官网按账号为该专家计数，目录公开显示汇总人数。
 
 完整内容见[隐私与数据说明](PRIVACY_CN.md)。
@@ -170,7 +170,7 @@
 
 ## 最近更新
 
-**2.10.1**（2026-12-15）修复知识整理认不出旧来源短链接、知识梳理卡住或反复中断的问题。完整记录见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/AKin-lvyifang/codex-echoink/releases)。
+**2.10.2**（2026-12-18）新增外挂记忆，让不同 AI 助手沿用你的偏好。自定义模型支持公网 HTTP。完整记录见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/AKin-lvyifang/codex-echoink/releases)。
 
 ## 许可
 

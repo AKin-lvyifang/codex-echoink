@@ -12,7 +12,7 @@ export const CAUSE = {
   providerAuthMobile: ["API Key 无效或未填写。请在 设置 → 模型服务 中重新填写，并点击“测试并保存”。", "The API key is invalid or missing. Re-enter it in Settings → Model services and tap Test and save."],
   providerLoginExpired: ["该模型服务的登录状态已失效。请在 设置 → 模型服务 中重新登录。", "Sign-in for this model service has expired. Sign in again in Settings → Model services."],
   providerNotFound: ["模型或接口地址不存在。请在 设置 → 模型服务 中检查 Model ID 和接口地址。", "The model or endpoint does not exist. Check the Model ID and endpoint in Settings → Model services."],
-  providerUrlInvalid: ["接口地址无效。请使用 HTTPS 地址；HTTP 仅支持本机或局域网地址（如 http://192.168.1.10:8080/v1）。请在 设置 → 模型服务 中修改。", "The endpoint is invalid. Use HTTPS; plain HTTP is supported only for this computer or the local network (e.g. http://192.168.1.10:8080/v1). Change it in Settings → Model services."],
+  providerUrlInvalid: ["接口地址无效。请在 设置 → 模型服务 中填写有效的 HTTP 或 HTTPS 地址。", "The endpoint is invalid. Enter a valid HTTP or HTTPS URL in Settings → Model services."],
   providerNetwork: ["无法连接模型服务。请检查网络或代理设置后重试。", "Could not reach the model service. Check your network or proxy settings and try again."],
   providerTimeout: ["模型服务响应超时。请稍后重试。", "The model service timed out. Try again later."],
   providerRateLimit: ["模型服务请求过于频繁或额度已用尽。请稍后重试，或在模型服务后台检查额度。", "Too many requests, or the model service quota is used up. Try again later, or check the quota with your model service."],

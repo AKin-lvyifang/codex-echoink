@@ -7,6 +7,8 @@ const path = getDesktopPath();
 export interface KnowledgeApplicability {
   subjects?: string[];
   applicableTime?: string;
+  recallWhen?: string;
+  skipWhen?: string;
   documentKind?: string;
 }
 

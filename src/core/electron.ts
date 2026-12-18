@@ -19,6 +19,7 @@ export interface ElectronDialog {
     title?: string;
     defaultPath?: string;
     properties?: string[];
+    filters?: Array<{ name: string; extensions: string[] }>;
   }): Promise<ElectronOpenDialogResult>;
 }
 

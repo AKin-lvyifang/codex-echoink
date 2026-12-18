@@ -285,13 +285,23 @@ function assertProviderBaseUrlNetworkPolicy(): void {
     "http://172.32.0.1/v1",
     "http://api.example.com/v1",
     "http://local/v1",
-    "http://evil.local.example.com/v1",
+    "http://evil.local.example.com/v1"
+  ]) {
+    assert.equal(normalizeApiProviderBaseUrl(url, "openai-completions"), url, url);
+    assert.equal(isLocalNetworkApiProviderUrl(url), false, url);
+    assert.equal(apiProviderRequestUrl(url, "openai-completions"), `${url}/chat/completions`);
+  }
+  for (const url of [
+    "http://api.example.com/v1#fragment",
     "http://192.168.1.20:8080/v1?x=1",
     "http://user:pass@192.168.1.20/v1",
     "ftp://192.168.1.20/v1"
   ]) {
     assert.throws(() => normalizeApiProviderBaseUrl(url, "openai-completions"), /provider_url_invalid/u, url);
-    if (!/[?@]/u.test(url)) assert.equal(isLocalNetworkApiProviderUrl(url), false, url);
+  }
+  assert.throws(() => normalizeApiProviderBaseUrl("http://", "openai-completions"));
+  for (const id of ["ollama", "xiaoecho", "openai-codex"] as const) {
+    assert.throws(() => normalizeApiProviderBaseUrl("http://api.example.com/v1", getApiProviderPreset(id).apiProtocol, id), /provider_url_invalid/u);
   }
   assert.equal(isLocalNetworkApiProviderUrl("https://192.168.1.20/v1"), false);
   assert.equal(normalizeApiProviderBaseUrl("https://api.example.com/v1/", "openai-completions"), "https://api.example.com/v1");
@@ -8693,6 +8703,7 @@ async function assertProviderModelDiscoveryRequestContract(): Promise<void> {
     providerModelFetchForUrl("https://cloud.example/v1", cloudFetch, localFetch),
     cloudFetch
   );
+  assert.equal(providerModelFetchForUrl("http://cloud.example/v1", cloudFetch, localFetch), cloudFetch);
   assert.equal(
     providerModelFetchForUrl("http://127.0.0.1:11434/v1", cloudFetch, localFetch),
     localFetch
@@ -10065,8 +10076,12 @@ async function assertFreshCustomModelDiscoveryLifecycle(): Promise<void> {
   assert.equal(discover.disabled, true);
   assert.equal(calls.length, 0);
 
+  endpoint.value = "http://current-custom.example/v1";
+  endpoint.fireEvent("input");
+  assert.match(endpoint.parentElement!.textContent, /API key in plain text/u);
   endpoint.value = "https://current-custom.example/v1";
-  endpoint.oninput?.(new Event("input"));
+  endpoint.fireEvent("input");
+  assert.doesNotMatch(endpoint.parentElement!.textContent, /plain text/u);
   assert.equal(discover.disabled, true);
   apiKey.value = "fixture-current-custom-key";
   apiKey.oninput?.(new Event("input"));
@@ -10124,6 +10139,12 @@ async function assertFreshCustomModelDiscoveryLifecycle(): Promise<void> {
   assert.ok(manualReasoning);
   assert.equal(manualReasoning.checked, true);
   assert.equal(manualReasoning.disabled, false);
+  const invalid = providerModalElementByFocusKey(modal, "endpoint")!;
+  invalid.value = "http://";
+  invalid.fireEvent("input");
+  providerModalElementByFocusKey(modal, "model-discover")!.click();
+  assert.equal(calls.length, 1, "invalid URLs must not reach model discovery");
+  assert.match(modal.contentEl.textContent, /The endpoint is invalid.*HTTP or HTTPS/u);
   modal.close();
 }
 

@@ -26,7 +26,7 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const pref = { profileVersion: "p1-fixture", state: "default" as const, revision: `sha256:${"a".repeat(64)}` };
 const source = "raw/source.md", inbox = "inbox/idea.md";
 const original = "---\n# Keep this comment\ntags: [fixture]\naliases: [native]\nother: 0021\n---\n# Synthetic source\nSpaced repetition strengthens recall.\n  Keep spaces.\n\n";
-const newPage = "---\n类型: 概念\naliases: [Spaced repetition]\n---\n# 间隔复习\n间隔复习是分散时间进行复习的方法。\n\n## 方法\n逐步延长间隔。\n\n## 相关条目\n\n";
+const newPage = "---\n类型: 概念\n何时需要: 需要核对此知识点的定义时。\n何时不需要: 询问无关概念时。\naliases: [Spaced repetition]\n---\n# 间隔复习\n间隔复习是分散时间进行复习的方法。\n\n## 方法\n逐步延长间隔。\n\n## 相关条目\n\n";
 
 export async function runKnowledgeMaintainP1Tests(root: string): Promise<void> {
   await runRDa4ae1MaintenanceTests(path.join(root, "r-da4ae1"));

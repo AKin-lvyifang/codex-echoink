@@ -1,3 +1,4 @@
+import { WikiPageCache, type ContradictionsFor } from "./wiki-recall-page";
 import { isActiveKnowledgeWiki, knowledgeWikiPropertiesFromMetadata } from "./knowledge-wiki-policy";
 import { readNativeJournalSettings } from "../home/native-journal";
 import { parseJournalDate } from "../home/journal-format";
@@ -18,6 +19,9 @@ type JournalSearchSettings = { folder: string; format: string; formatHistory: re
 export type VaultSearchEventEntry = Readonly<{ path: string; children?: readonly VaultSearchEventEntry[] }>;
 
 export interface KnowledgeBodySearchPort {
+  readonly wikiPages?: WikiPageCache;
+  readonly contradictionsFor?: ContradictionsFor;
+  allowsWiki?(path: string): boolean;
   allowsPath(path: string): boolean;
   scopeKey(): string;
   invalidate(path?: string, entry?: VaultSearchEventEntry): boolean | void;
@@ -32,9 +36,14 @@ export function knowledgeSearchPathKind(relativePath: string, bindings?: Knowled
     || parts.some(part => !part || part.startsWith(".")) || !MARKDOWN_SOURCE.test(relativePath)
     || isPrivateNoteSourcePath(relativePath, excludedRoots)) return null;
   // Disabled bindings still own their paths. Never reclassify them as notes.
-  const matches = bindings ? KNOWLEDGE_ROOT_ROLES.flatMap(role => bindings.roles[role].readPaths
-    .filter(root => relativePath === root || relativePath.startsWith(`${root}/`)).map(root => ({ role, root }))) : [];
-  matches.sort((a, b) => b.root.length - a.root.length || (a.role === "raw" ? -1 : b.role === "raw" ? 1 : a.role.localeCompare(b.role)));
+  // This check runs for every document and on every Wiki dependency recheck. Allocate only actual matches.
+  const matches: { role: typeof KNOWLEDGE_ROOT_ROLES[number]; root: string }[] = [];
+  if (bindings) for (const role of KNOWLEDGE_ROOT_ROLES) {
+    for (const root of bindings.roles[role].readPaths) {
+      if (relativePath === root || relativePath.startsWith(`${root}/`)) matches.push({ role, root });
+    }
+  }
+  if (matches.length > 1) matches.sort((a, b) => b.root.length - a.root.length || (a.role === "raw" ? -1 : b.role === "raw" ? 1 : a.role.localeCompare(b.role)));
   let role = matches[0]?.role ?? (!bindings ? knowledgeRootRole(relativePath) : null);
   if (role === "inbox" && bindings && (!bindings.roles.inbox.enabled || bindings.roles.inbox.searchEnabled === false)) {
     const shared = matches.find(match => match.root === matches[0].root && match.role !== "inbox" && match.role !== "templates" && match.role !== "assets"
@@ -71,6 +80,11 @@ export function bindVaultBodySearchEvents(app: App, target: Pick<KnowledgeBodySe
 
 /** Public Vault API adapter with a bounded, ephemeral search index. */
 export class VaultBodySearch implements KnowledgeBodySearchPort {
+  readonly wikiPages = new WikiPageCache((name, from) => this.app.metadataCache?.getFirstLinkpathDest?.(name, from)?.path);
+  get contradictionsFor() { return this.options.contradictionsFor; }
+  allowsWiki(path: string): boolean {
+    return path !== this.bindings()?.onboardingGuidePath && knowledgeSearchPathKind(path, this.bindings(), this.excludedRoots(), () => this.journal()) === "wiki";
+  }
   private generation = 1;
   private disposed = false;
   private indexedScope?: string;
@@ -78,7 +92,7 @@ export class VaultBodySearch implements KnowledgeBodySearchPort {
   private readonly activeReads = new Map<string, Set<{ invalidated: boolean }>>();
   private readonly memory = new BodySearchMemoryIndex();
   constructor(private readonly app: App, private readonly bindings: () => KnowledgeFolderBindings | null | undefined,
-    private readonly options: Readonly<{ excludedRoots?: () => readonly string[]; resolveSourcePath?: (path: string) => Promise<string>; onJournalSearch?: () => void | Promise<void>; journalSettings?: () => ReturnType<typeof readNativeJournalSettings> }> = {}) {}
+    private readonly options: Readonly<{ contradictionsFor?: ContradictionsFor; excludedRoots?: () => readonly string[]; resolveSourcePath?: (path: string) => Promise<string>; onJournalSearch?: () => void | Promise<void>; journalSettings?: () => ReturnType<typeof readNativeJournalSettings> }> = {}) {}
   invalidate(path?: string, entry?: VaultSearchEventEntry): boolean {
     if (this.disposed) return false;
     const normalized = path?.replace(/\\/gu, "/").replace(/\/+$/u, "");
@@ -98,14 +112,14 @@ export class VaultBodySearch implements KnowledgeBodySearchPort {
   }
   dispose(): void {
     if (this.disposed) return;
-    this.disposed = true; this.generation += 1; this.memory.dispose();
+    this.disposed = true; this.generation += 1; this.memory.dispose(); this.wikiPages.clear();
     this.observedPaths.clear(); this.activeReads.clear();
   }
   private assertOpen(): void { if (this.disposed) throw Object.assign(new Error("Knowledge search disposed"), { code: "disposed" }); }
   private ensureScope(): string {
     this.assertOpen();
     const signature = this.scopeKey();
-    if (signature !== this.indexedScope) { this.indexedScope = signature; this.generation += 1; this.memory.clear(); }
+    if (signature !== this.indexedScope) { this.indexedScope = signature; this.generation += 1; this.memory.clear(); this.wikiPages.clear(); }
     return signature;
   }
   private excludedRoots(): readonly string[] {
@@ -163,7 +177,7 @@ export class VaultBodySearch implements KnowledgeBodySearchPort {
     this.allowed(filePath);
     const file = this.app.vault.getAbstractFileByPath(filePath);
     if (!(file instanceof TFile)) throw Object.assign(new Error("Source not found"), { code: "not_found" });
-    this.allowed(file.path);
+    if (file.path !== filePath) this.allowed(file.path);
     return file;
   }
   private async sourcePath(filePath: string): Promise<string> {
@@ -178,6 +192,8 @@ export class VaultBodySearch implements KnowledgeBodySearchPort {
     const file = this.file(input.vaultRelativePath);
     const canonicalPath = this.options.resolveSourcePath ? await this.sourcePath(file.path) : file.path;
     input.check?.();
+    if (canonicalPath !== file.path && this.allowsWiki(file.path) && !this.allowsWiki(canonicalPath))
+      throw Object.assign(new Error("Wiki target outside binding"), { code: "invalid_path" });
     const version = JSON.stringify([file.stat.mtime, file.stat.size, file.basename]);
     const reading = { invalidated: false };
     const readers = this.activeReads.get(input.vaultRelativePath) ?? new Set();

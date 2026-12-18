@@ -912,6 +912,39 @@ await test("current-config migration preserves data and does not read ancient de
   assert.equal(await mobilePluginDataRoot(financeOnly.adapter, currentRoot, "codex-echoink", "custom", manifestDir), currentRoot);
   assert.equal(financeOnly.files.get(`${currentRoot}/lifestyle.json`), "new-finance-preserved");
 });
+await test("mobile pin time persists through correction and clears on unpin", async () => {
+  const state = await setup("openai-completions", async () => assert.fail("Unexpected model request"));
+  const services = new MobileServices({ app: state.app, settings: state.config, store: state.store, runtime: state.runtime,
+    navigation: {}, registerEvent() {}, async saveSettings() {}, async showPage() {} }, "plugin/mobile");
+  try {
+    await services.initialize();
+    const memory = services.memory;
+    const plan = await memory.prepareToolMemory({ ...memoryArgs, recallUnless: "逐字转录时" }, "task", "run", "call");
+    const saved = await memory.commitToolMemory(plan, () => {});
+    assert.equal((await memory.read(saved.id)).record.recallUnless, "逐字转录时");
+    const pinned = await memory.setPinned(saved.id, true, saved.revision);
+    assert.ok(Number.isSafeInteger(pinned.record.pinnedAt));
+    const updated = await memory.applyCorrection(await memory.previewCorrection(saved.id,
+      { ...memoryArgs, content: "先说结论，再给一个例子。" }, pinned.revision));
+    assert.equal(updated.record.pinnedAt, pinned.record.pinnedAt);
+    assert.equal((await memory.read(updated.record.id)).record.recallUnless, "逐字转录时");
+    const unpinned = await memory.setPinned(updated.record.id, false, updated.revision);
+    assert.equal(unpinned.record.pinnedAt, undefined);
+    assert.equal(unpinned.record.recallUnless, "逐字转录时");
+    const revise = await memory.prepareToolMemory({ ...memoryArgs, targetId: updated.record.id,
+      content: updated.record.content, recallUnless: "全文翻译时" }, "task", "run", "revise");
+    const revised = await memory.commitToolMemory(revise, () => {});
+    assert.equal((await memory.read(revised.id)).record.recallUnless, "全文翻译时");
+    console.log("OK mobile recallUnless roundtrip, pin, manual correction and tool replacement");
+    const legacy = await memory.prepareToolMemory({ ...memoryArgs, content: "偏好使用旧版摘要。" }, "task", "run", "legacy");
+    const old = await memory.commitToolMemory({ ...legacy, record: { ...legacy.record, pinned: true, date: "2020-06-07" } }, () => {});
+    assert.equal(old.pinnedAt, undefined);
+    const fixed = await memory.applyCorrection(await memory.previewCorrection(old.id,
+      { ...memoryArgs, content: "偏好使用新版摘要。" }, old.revision));
+    assert.equal(fixed.record.pinnedAt, Date.parse("2020-06-07"));
+  } finally { state.runtime.dispose(); await services.dispose(); }
+});
+
 await test("mobile default preferences match the complete desktop runtime value and preserve custom content", async () => {
   const desktopBuild = await esbuild.build({ banner: desktopNodeTestBanner, alias: desktopNodeTestAliases,
     stdin: { contents: 'export { ECHOINK_DEFAULT_KNOWLEDGE_MAINTENANCE_PREFERENCES as default } from "./src/knowledge-base/knowledge-maintenance-preferences";', resolveDir: process.cwd(), loader: "ts" },

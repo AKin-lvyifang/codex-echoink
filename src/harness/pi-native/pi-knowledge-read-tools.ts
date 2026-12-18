@@ -561,7 +561,8 @@ export function searchToolResult(
 
 export function readToolResult(
   snapshot: Readonly<KnowledgeAgentReadResult>,
-  input: Readonly<KnowledgeReadToolArguments>
+  input: Readonly<KnowledgeReadToolArguments>,
+  maskSourceLine?: (line: string) => string
 ): Readonly<KnowledgeReadToolResult> {
   const lines = snapshot.content.split(/\r\n|\n|\r/u);
   const anchorLocation = input.anchor === undefined ? undefined : locateKnowledgeAnchor(snapshot.vaultRelativePath, snapshot.contentRevision, lines, input.anchor);
@@ -576,7 +577,7 @@ export function readToolResult(
   const requestedSpan = { lineStart, lineEnd: requestedEnd, ...(input.columnStart === undefined && input.columnEnd === undefined ? {} : { columnStart: input.columnStart ?? 0, columnEnd: input.columnEnd ?? lines[requestedEnd - 1].length }) };
   const span = boundKnowledgeSourceSpan(lines, requestedSpan);
   const lineEnd = span.lineEnd;
-  const excerpt = sliceKnowledgeSourceSpan(lines, span);
+  const excerpt = sliceKnowledgeSourceSpan(lines, span, maskSourceLine);
   const partialLastLine = span.columnEnd !== undefined && span.columnEnd < lines[lineEnd - 1].length;
   const hasMore = partialLastLine || lineEnd < (located?.lineEnd ?? lines.length);
   const reference: PiKnowledgeReference = Object.freeze({

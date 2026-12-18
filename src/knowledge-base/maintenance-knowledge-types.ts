@@ -56,7 +56,7 @@ export function maintenanceKnowledgeTypePrompt(): string {
   return [
     "## 七类知识与默认写作模板",
     "每个知识单元只选一个最贴近的主类型：" + MAINTENANCE_KNOWLEDGE_TYPES.join("、") + "。类型拿不准时仍选最近的一类，并设 typePendingConfirmation: true；新页 YAML 同时写 类型待确认: true，不新增第八类。",
-    "新页 YAML 必须有 类型（上述七类之一）与 aliases（标准字符串列表，无别名时为 []）。正文包含一个 H1 标题、紧随其后的非空导语和有内容的小节。",
+    "新页 YAML 必须有 类型（上述七类之一）、何时需要、何时不需要与 aliases（保留专名并加含具体对象的口语问法，标准字符串列表）。正文包含一个 H1 标题、紧随其后的非空导语和有内容的小节。",
     "以下模板用于组织材料，可按用户偏好改小节标题、调整顺序；没有材料的小节直接省略，不为凑模板编造信息。来源与相关条目按正式协议补充，原句存在与版本校验不能证明语义支持。",
     MAINTENANCE_QUOTE_HARD_RULE,
     ...MAINTENANCE_KNOWLEDGE_TYPES.map((type) => [

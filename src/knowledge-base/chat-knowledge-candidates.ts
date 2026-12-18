@@ -1,6 +1,7 @@
-import { redactEchoInkLocalSecretsV1 } from "../security/local-secrets";
+import { recentTopic, redactDecisionText } from "../security/local-secrets";
+import { prepareWikiRecall, type RecallVersion, type WikiRecallLabels } from "./wiki-recall";
 import { knowledgeRecallCandidateAllowed } from "./folder-organization";
-import type { KnowledgeAgentIndex, KnowledgeAgentSearchHit } from "./knowledge-agent-index";
+import type { KnowledgeAgentIndex, KnowledgeAgentSearchHit, KnowledgeAgentSearchResult } from "./knowledge-agent-index";
 import { getKnowledgeFolderBindings } from "./root-paths";
 import type { KnowledgeCandidateSearch, KnowledgeCandidateStopReason } from "./search/contracts";
 
@@ -11,6 +12,15 @@ export interface ChatKnowledgeCandidateNote {
 }
 
 export interface ChatKnowledgeCandidate {
+  wiki?: WikiRecallLabels;
+  /** Local forward edges only, including shared and already directly matched targets. */
+  constraints?: { targetPath: string; reason: string }[];
+  /** A verified Wiki lead, redacted before any column limit is applied. */
+  safeLead?: string;
+  /** A rejected candidate with clipped Wiki guidance cannot establish a complete miss. */
+  decisionTruncated?: boolean;
+  checks?: RecallVersion[];
+  bounds?: { start: number; end: number };
   /** The only fields intended for the knowledge-selection request. */
   note: ChatKnowledgeCandidateNote;
   /** Original search evidence, including its revision and navigation metadata. */
@@ -21,9 +31,12 @@ export interface CollectChatKnowledgeCandidatesInput {
   vaultPath: string;
   agentIndex: Pick<KnowledgeAgentIndex, "search" | "bodySearch">;
   question: string;
+  recent?: readonly string[];
   signal?: AbortSignal;
-  /** Defaults to 25 unique notes; capped at the server's 30-note limit. */
+  /** Up to 25 direct notes. Reserve five of the 30 slots for related Wiki pages. */
   maxCandidates?: number;
+  /** Offline paired replay can isolate enriched attributes from the relationship step. */
+  expandRelations?: boolean;
   /** Defaults to 250 inspected hits, including filtered and duplicate hits. */
   maxScannedHits?: number;
   /** Defaults to 50 pages for older ports; production uses one ranking. */
@@ -36,25 +49,28 @@ export interface CollectChatKnowledgeCandidatesInput {
 
 export interface ChatKnowledgeCandidatesResult {
   candidates: ChatKnowledgeCandidate[];
+  incompleteWiki?: boolean;
   /** Hits actually inspected; an uninspected page tail is not counted. */
+  coverage?: KnowledgeAgentSearchResult["coverage"];
   scannedHits: number;
   pages: number;
   /** scan_budget also covers an unusable or repeated continuation cursor. */
   stopReason: KnowledgeCandidateStopReason;
 }
 
-/** Collect ordinary-chat candidates without reading or building references. */
+/** Collect direct matches and one verified Wiki hop, without publishing references. */
 export async function collectChatKnowledgeCandidates(
   input: CollectChatKnowledgeCandidatesInput
 ): Promise<ChatKnowledgeCandidatesResult> {
   const startedAt = performance.now();
-  const maxCandidates = Math.min(30, countBudget(input.maxCandidates, 25));
+  const maxCandidates = Math.min(25, countBudget(input.maxCandidates, 25));
   const maxScannedHits = countBudget(input.maxScannedHits, 250);
   const maxPages = countBudget(input.maxPages, 50);
   const timeBudgetMs = countBudget(input.timeBudgetMs, 600);
   const candidates: ChatKnowledgeCandidate[] = [];
   const paths = new Set<string>();
   const cursors = new Set<string>();
+  let coverage: KnowledgeAgentSearchResult["coverage"];
   let scannedHits = 0;
   let pages = 0;
   let cursor: string | undefined;
@@ -69,14 +85,19 @@ export async function collectChatKnowledgeCandidates(
     }
     candidates.forEach((candidate, index) => { candidate.note.id = `n${index}`; });
   };
-  const result = (stopReason: ChatKnowledgeCandidatesResult["stopReason"]): ChatKnowledgeCandidatesResult => {
+  const result = async (stopReason: ChatKnowledgeCandidatesResult["stopReason"]): Promise<ChatKnowledgeCandidatesResult> => {
     checkAbort(input.signal);
     pruneWithdrawn();
-    return { candidates, scannedHits, pages, stopReason };
+    const prepared = await prepareWikiRecall({ candidates, body: input.agentIndex.bodySearch,
+      question: input.question, signal: input.signal, allowed, expand: input.expandRelations });
+    checkAbort(input.signal);
+    return { candidates: prepared.candidates, scannedHits, pages, stopReason,
+      ...(prepared.incomplete ? { incompleteWiki: true } : {}), ...(coverage ? { coverage } : {}) };
   };
 
   checkAbort(input.signal);
   const query = input.question.trim();
+  const topic = recentTopic(input.recent?.at(-1) ?? "");
   if (!query) return result("exhausted");
   if (!maxCandidates) return result("candidate_limit");
   if (!maxScannedHits || !maxPages) return result("scan_budget");
@@ -102,12 +123,14 @@ export async function collectChatKnowledgeCandidates(
     // Omit kinds and workflow policies to preserve ordinary-chat search scope.
     const page = await input.agentIndex.search({
       query,
+      ...(topic && topic !== query ? { queries: [query, topic] } : {}),
       limit: Math.min(50, maxScannedHits - scannedHits),
       signal: controller.signal,
       candidateSearch,
       ...(cursor ? { cursor } : {})
     });
     pages++;
+    if (page.coverage && (!coverage || coverage.complete)) coverage = page.coverage;
     checkAbort(input.signal);
     // Production body search collects from one complete ranking. Older isolated
     // ports can ignore the internal flag and retain their paginated contract.
@@ -132,7 +155,7 @@ export async function collectChatKnowledgeCandidates(
           id: `n${candidates.length}`,
           // Redact the complete field first: secrets can cross a clipping point.
           title: noteText(hit.title, 120),
-          excerpt: noteText(hit.excerpt ?? "", 200)
+          excerpt: decisionExcerpt(hit)
         },
         hit
       });
@@ -166,8 +189,19 @@ function countBudget(value: number | undefined, fallback: number): number {
 }
 
 function noteText(value: string, limit: number): string {
-  const clipped = redactEchoInkLocalSecretsV1(value).slice(0, limit);
+  const clipped = redactDecisionText(value).slice(0, limit);
   return /[\uD800-\uDBFF]$/u.test(clipped) ? clipped.slice(0, -1) : clipped;
+}
+
+/** Keep the original hit position even if the matched word is itself sensitive. */
+function decisionExcerpt(hit: KnowledgeAgentSearchHit): string {
+  const raw = hit.maskedExcerpt ?? hit.excerpt ?? "";
+  if (!hit.match) return noteText(raw, 200);
+  const safe = hit.maskedExcerpt ?? redactDecisionText(raw, true);
+  const { start: offset, end } = hit.match;
+  let start = Math.max(0, Math.min(safe.length - 200, offset - Math.max(0, Math.floor((200 - (end - offset)) / 2))));
+  if (/[\uDC00-\uDFFF]/u.test(safe[start])) start++;
+  return noteText(safe.slice(start, start + 200), 200);
 }
 
 function checkAbort(signal?: AbortSignal): void {

@@ -1,3 +1,5 @@
+import { readMaintenanceFrontmatter } from "./maintenance-source-frontmatter";
+import { readWikiUsage } from "./maintenance-wiki-usage";
 import { isActiveKnowledgeWiki, isGeneralKnowledgeWiki, knowledgeWikiProperties, type KnowledgeWikiProperties } from "./knowledge-wiki-policy";
 import { extractKnowledgeLinks, extractKnowledgeApplicability, resolveKnowledgeLink, type KnowledgeLink, type KnowledgeApplicability, type KnowledgeLinkResolver, type KnowledgeRelation, type KnowledgeRelationPage } from "./knowledge-relations";
 import { locateKnowledgeAnchor } from "./search/markdown-navigation";
@@ -64,6 +66,8 @@ export interface KnowledgeAgentRawSource {
 }
 
 export interface KnowledgeAgentSearchHit extends KnowledgeApplicability {
+  maskedExcerpt?: string;
+  match?: import("./search/contracts").BodySearchHit["match"];
   linkCues?: readonly import("./search/contracts").KnowledgeLinkCue[];
   related?: KnowledgeRelationPage;
   matchSources?: readonly import("./search/contracts").BodySearchMatchSource[];
@@ -88,6 +92,7 @@ export interface KnowledgeAgentSearchHit extends KnowledgeApplicability {
 }
 
 export interface KnowledgeAgentSearchRequest {
+  chatRecall?: boolean;
   /** Internal candidate collection; absent for existing tool/retrieval searches. */
   candidateSearch?: import("./search/contracts").KnowledgeCandidateSearch;
   /** Omitted only when mode=recent. */
@@ -168,7 +173,7 @@ interface StoredKnowledgeEntry {
   rawSources: StoredRawSource[];
   links?: KnowledgeLink[];
   applicability?: KnowledgeApplicability;
-  relationSchema?: 2;
+  relationSchema?: 2 | 3;
   wikiPolicy?: KnowledgeWikiProperties;
   maintenanceDomainMap?: boolean;
 }
@@ -639,7 +644,7 @@ export class KnowledgeAgentIndex {
         if (scannedCount % 16 === 0) await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
         if (knowledgePathRole(vaultRoot, file.vaultRelativePath) !== kind) continue;
         const oldEntry = previous.entries[file.vaultRelativePath];
-        if (oldEntry?.relationSchema === 2 && (kind !== "wiki" || oldEntry.wikiPolicy !== undefined && oldEntry.maintenanceDomainMap !== undefined)
+        if (oldEntry?.relationSchema && (kind !== "wiki" || oldEntry.relationSchema === 3 && oldEntry.wikiPolicy !== undefined && oldEntry.maintenanceDomainMap !== undefined)
           && (kind !== "raw" || !isRawMarkdownPath(file.vaultRelativePath) || oldEntry.originalBodyRevision !== undefined)
           && oldEntry.kind === kind && (previous.bindingRevision ?? 0) === (getKnowledgeFolderBindings(vaultRoot)?.revision ?? 0) && metadataMatches(oldEntry, file.stat)) {
           reused.set(file.vaultRelativePath, oldEntry);
@@ -789,6 +794,11 @@ async function buildCandidateEntry(
   const rawRevisions = bytes && kind === "raw" && isRawMarkdownPath(file.vaultRelativePath)
     ? rawContentRevisions(bytes, file.vaultRelativePath) : undefined;
   const { title, aliases } = readKnowledgeLinkingDocument(file.vaultRelativePath, text, "");
+  const wiki = kind === "wiki" ? readMaintenanceFrontmatter(text) : null;
+  const usage = wiki ? readWikiUsage(wiki.read) : {};
+  const applicability = extractKnowledgeApplicability(text);
+  if (usage.何时需要) applicability.recallWhen = usage.何时需要;
+  if (usage.何时不需要) applicability.skipWhen = usage.何时不需要;
   return {
     entryId: stableEntryId(file.vaultRelativePath),
     vaultRelativePath: file.vaultRelativePath,
@@ -803,10 +813,10 @@ async function buildCandidateEntry(
     pathTokens: tokenCounts(file.vaultRelativePath),
     titleTokens: tokenCounts([title, ...aliases].join("\n")),
     bodyTokens: isText ? tokenCounts(text) : {},
-    relationSchema: 2,
-    ...(kind === "wiki" ? { wikiPolicy: knowledgeWikiProperties(text), maintenanceDomainMap: text.includes("<!-- echoink-domain-map:BEGIN") } : {}),
+    relationSchema: 3,
+    ...(wiki ? { wikiPolicy: knowledgeWikiProperties(text, wiki.read), maintenanceDomainMap: text.includes("<!-- echoink-domain-map:BEGIN") } : {}),
     links: extractKnowledgeLinks(text),
-    applicability: extractKnowledgeApplicability(text),
+    applicability,
     rawLinks: kind === "raw"
       ? []
       : extractRawSourceLinks(text, file.vaultRelativePath, vaultRoot)
@@ -1257,8 +1267,8 @@ function normalizeStoredEntry(value: unknown, vaultRoot = ""): StoredKnowledgeEn
       titleTokens: normalizeTokenRecord(record.titleTokens),
       bodyTokens: normalizeTokenRecord(record.bodyTokens),
       rawSources,
-      ...(record.relationSchema === 2 && Array.isArray(record.links) ? {
-        relationSchema: 2 as const,
+      ...((record.relationSchema === 2 || record.relationSchema === 3) && Array.isArray(record.links) ? {
+        relationSchema: record.relationSchema,
         links: record.links.filter((link) => link && typeof link.target === "string" && typeof link.original === "string" && typeof link.context === "string" && Number.isSafeInteger(link.line) && link.line > 0),
         applicability: record.applicability && typeof record.applicability === "object" ? record.applicability : {}
       } : {})

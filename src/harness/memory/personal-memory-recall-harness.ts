@@ -21,7 +21,7 @@ import {
 } from "./memory-directory-selector";
 
 export type PersonalMemoryRecallCandidate = Pick<PersonalMemorySearchItem,
-  "id" | "kind" | "title" | "recallWhen" | "summary" | "date" | "scope" | "score" | "daysAgo" | "due" | "overdue" | "recallReason" | "relatedFrom"
+  "id" | "kind" | "title" | "recallWhen" | "recallUnless" | "summary" | "date" | "scope" | "score" | "daysAgo" | "due" | "overdue" | "recallReason" | "relatedFrom"
   | "basis" | "contentOrigin" | "status" | "asOf" | "supersedes" | "supersededRecord" | "sourceSummary" | "revision" | "file"
 > & Readonly<{
   /** Secondary fact that decisively pulled this Memory into the candidates. */
@@ -186,7 +186,7 @@ export class PersonalMemoryRecallHarness {
           if (!captured) {
             localMatch = candidates.some(candidate => candidate.score > 0);
             catalog = candidates.map(candidate => ({ id: candidate.id, title: candidate.title,
-              recallWhen: candidate.recallWhen, summary: candidate.summary, kind: candidate.kind, date: candidate.date,
+              recallWhen: candidate.recallWhen, recallUnless: candidate.recallUnless, summary: candidate.summary, kind: candidate.kind, date: candidate.date,
               activity: candidate.activity ?? 0, score: candidate.score, secondaryMatch: !!candidate.secondaryMatches?.length, related: candidate.related })).sort((a, b) => a.id.localeCompare(b.id));
             captured = true;
           }
@@ -221,6 +221,11 @@ export class PersonalMemoryRecallHarness {
         const invalidProbabilities = judged && !sent.every(entry => typeof judged!.probabilities?.[entry.id] === "number"
           && Number.isFinite(judged!.probabilities[entry.id]) && judged!.probabilities[entry.id] >= 0 && judged!.probabilities[entry.id] <= 1);
         if (invalidProbabilities) judged = null;
+        // Apply the global order before the repository allocates the token budget (including across batches).
+        if (judged) {
+          const { probabilities } = judged;
+          judged.selected.sort((a, b) => probabilities[b] - probabilities[a] || a.localeCompare(b));
+        }
         const diagnostic = decisions.diagnostic?.(input.decisionTurnId!);
         attempts.push({ catalogCount: catalog.length, sentCount: sent.length, sentIds, ...(sent.length < catalog.length ? { prefilterReason: "protocol_limit" } : {}), route: "decisions", status: judged ? "selected" : "fallback", selectedIds: judged?.selected ?? [],
           ...(diagnostic?.threshold === undefined ? {} : { threshold: diagnostic.threshold }),
@@ -298,9 +303,12 @@ export class PersonalMemoryRecallHarness {
       tokenBudget
     );
     const delivered = new Set([...candidates.map(candidate => candidate.id), ...(fixed.core ?? []).map(core => core.id)]);
-    const fixedTokens = await estimateTokenValueAsync({ user: fixed.user, core: fixed.core, recall: finalInjectionText(candidates, search.total) });
-    const navigation = this.options.includeNavigation !== false && !input.preview && !input.skipDirectory ? await buildMemoryNavigation(search.directory ?? [], delivered,
-      Math.max(0, (input.availableInputTokens ?? this.options.directory?.modelInputBudget ?? 0) - fixedTokens - 128)) : undefined;
+    const wantsNavigation = this.options.includeNavigation !== false && !input.preview && !input.skipDirectory;
+    const available = (input.availableInputTokens ?? this.options.directory?.modelInputBudget ?? 0) - 128;
+    const fixedTokens = wantsNavigation && available > 0
+      ? await estimateTokenValueAsync({ user: fixed.user, core: fixed.core, recall: finalInjectionText(candidates, search.total) }) : 0;
+    const navigation = wantsNavigation
+      ? await buildMemoryNavigation(search.directory ?? [], delivered, Math.max(0, available - fixedTokens)) : undefined;
     const remaining = search.remaining;
     const exhaustive = search.exhausted;
     const receiptRoute: MemoryRecallReceipt["route"] = directorySelection?.status === "selected"
@@ -537,6 +545,7 @@ function toRecallCandidate(
     kind: item.kind,
     title: item.title,
     recallWhen: item.recallWhen,
+    ...(item.recallUnless ? { recallUnless: item.recallUnless } : {}),
     summary: item.summary,
     date: item.date,
     ...(item.recallReason ? { recallReason: item.recallReason } : {}),
@@ -605,7 +614,8 @@ async function buildBoundedRecallQuery(
 }
 
 async function fitSegment(prefix: string, segment: string, maxTokens: number): Promise<string> {
-  if (await estimateTokenValueAsync(`${prefix}${segment}`) <= maxTokens) return segment;
+  // Byte-level BPE cannot consume more tokens than UTF-8 bytes (at most three per UTF-16 unit).
+  if ((prefix.length + segment.length) * 3 <= maxTokens || await estimateTokenValueAsync(`${prefix}${segment}`) <= maxTokens) return segment;
   let low = 0;
   let high = segment.length;
   while (low < high) {

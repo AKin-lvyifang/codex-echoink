@@ -60,6 +60,7 @@ export interface MemoryCorrectionModalRecord {
 }
 
 export interface MemoryCorrectionModalPreview {
+  readonly recallUnless?: string;
   readonly title: string;
   readonly content: string;
   readonly recallWhen: string;

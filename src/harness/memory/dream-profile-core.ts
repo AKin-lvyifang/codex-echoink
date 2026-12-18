@@ -1,9 +1,10 @@
+import { parseExternalMemorySource } from "./external-memory";
 import { USER_PROFILE_SLOTS, USER_PROFILE_ITEM_HARD_MAX_CHARS, profileSlotDefinition, type UserProfileSection } from "./user-profile-core";
 import type { PersonalMemoryRecord } from "./personal-memory-contracts";
 import { parseModelJson } from "../../core/model-json";
 export interface DreamUserProfileCandidate { section: UserProfileSection; profileKey: string; text: string }
 export function userProfileMemoryEligible(record: PersonalMemoryRecord): boolean {
-  if (record.pinned) return false;
+  if (record.pinned || parseExternalMemorySource(record.source)) return false;
   return record.basis === "explicit" ? ["fact", "view", "decision"].includes(record.kind) : record.basis === "observed" && record.kind === "view";
 }
 /** Existing desktop selection rule: first valid closed slot, never truncate text. */
@@ -24,7 +25,7 @@ export function buildUserProfileDreamPrompt(record: PersonalMemoryRecord): { sys
     "只提取稳定的用户身份、偏好和协作方式，不把临时任务、引用、假设或模型猜测作为用户事实。",
     `无可靠变化输出no_change；否则只输出JSON {"userProfileItems":[{"section":"identity|preference|collaboration","profileKey":"封闭key","text":"不超过${USER_PROFILE_ITEM_HARD_MAX_CHARS}字"}]}，最多1项。`,
     `只选择：${USER_PROFILE_SLOTS.map(slot => `${slot.section}:${slot.profileKey}`).join("、")}`].join("\n"),
-    user: JSON.stringify({ memory: { kind: record.kind, basis: record.basis, title: record.title, recallWhen: record.recallWhen, content: record.content.slice(0, 2000) } }) };
+    user: JSON.stringify({ memory: { kind: record.kind, basis: record.basis, title: record.title, recallWhen: record.recallWhen, recallUnless: record.recallUnless, content: record.content.slice(0, 2000) } }) };
 }
 export function parseUserProfileDreamCandidates(text: string): DreamUserProfileCandidate[] {
   if (text.trim() === "no_change") return [];

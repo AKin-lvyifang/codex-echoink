@@ -197,7 +197,20 @@ export async function runMobileSettingsScenarios(api, win) {
    await test('model form parameters and return preserve the exact connection draft',async()=>{
     await plugin.showPage('providers');await click(root,'添加模型服务');await click(root,'DeepSeek');
     assert.equal(button(root,'测试并保存').disabled,true,'preset metadata is not a fetched model list');await click(root,'参数');await click(root,'返回');assert.equal(button(root,'测试并保存').disabled,true,'opening parameters is not manual model admission');await click(root,'取消');await click(root,'自定义服务');
-    field(win,root,'连接名称','M7 UI 合成服务');field(win,root,'API Key','synthetic-never-real');field(win,root,'接口地址','https://models.invalid/v1');
+    field(win,root,'连接名称','M7 UI 合成服务');field(win,root,'API Key','synthetic-never-real');
+    const count = requests.length;
+    field(win,root,'接口地址','http://');
+    await click(root,'获取模型');
+    assert.match(root.textContent, /接口地址无效.*HTTP 或 HTTPS/u);
+    assert.equal(requests.length, count);
+    for (const [url, warn] of [
+      ['http://models.invalid/v1', true], ['http://localhost:8080', false],
+      ['http://192.168.1.20/v1', false], ['http://203.0.113.5/v1', true],
+      ['https://models.invalid/v1', false], ['http://models.invalid/v1', true]
+    ]) {
+      const endpoint = field(win,root,'接口地址',url);
+      assert.equal(endpoint.parentElement.textContent.includes('明文传输'), warn, url);
+    }
     const before=field(win,root,'API Key','synthetic-never-real');await click(root,'参数');
     assert.ok(root.textContent.includes('手动添加 Model ID'),'empty custom service offers manual model, without fabricated metadata');await click(root,'返回');
     const after=[...root.querySelectorAll('[aria-label="API Key"]')].find(visible);assert.equal(after,before);assert.equal(after.value,'synthetic-never-real');assert.equal(settings.apiProviders.length,1);
@@ -207,7 +220,7 @@ export async function runMobileSettingsScenarios(api, win) {
     const checkbox=[...root.querySelectorAll('input[type="checkbox"]')].find(n=>visible(n)&&n.closest('label')?.textContent.includes('Verified model'));assert.ok(checkbox,'fetched model checkbox');if(!checkbox.checked){checkbox.checked=true;checkbox.dispatchEvent(new win.Event('change',{bubbles:true}));}
     await click(root,'测试并保存');await until(()=>settings.apiProviders.length===2,'service saved');
     assert.equal(settings.apiProviders.find(p=>p.name==='M7 UI 合成服务').models[0].id,'verified-model');assert.ok(requests.includes('GET')&&requests.includes('POST'));
-    assert.ok(saved.at(-1).apiProviders.some(p=>p.name==='M7 UI 合成服务'));
+    assert.equal(saved.at(-1).apiProviders.find(p=>p.name==='M7 UI 合成服务').baseUrl, 'http://models.invalid/v1');
     await until(()=>buttons(root).some(node=>node.querySelector('.ip-settings-name,.pd-settings-name')?.textContent==='M7 UI 合成服务'),'successful save returns to service list');
    });
    await test('English appearance names remain available in the narrow/wide settings shell',async()=>{

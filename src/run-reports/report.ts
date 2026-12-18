@@ -47,7 +47,12 @@ export function redactReportText(value: string, context: RedactionContext = {}):
     for (const variant of [...new Set(variants)].sort((a, b) => b.length - a.length)) if (variant) text = text.split(variant).join(replacement);
   }
   text = text.replace(/([?&](?:[^=&#\s]*(?:key|token|secret|password)|authorization|cookie)=)[^&#\s"'<>]*/giu, `$1${REDACTED_SECRET}`);
-  text = redactEchoInkLocalSecretsV1(text);
+  // Only a standalone URL has unambiguous query boundaries. Keep masking
+  // whole credential lines in free text, including cookies containing '&'.
+  const url = /^(https?:\/\/[^\s"'<>?#]+\?)([^\s"'<>#]+)$/iu.exec(text);
+  text = url
+    ? redactEchoInkLocalSecretsV1(url[1]) + url[2].split("&").map(redactEchoInkLocalSecretsV1).join("&")
+    : redactEchoInkLocalSecretsV1(text);
   text = text.replace(/(?:[A-Z]:[\\/]+Users[\\/]+[^\\/\s"']+|\/Users\/[^/\s"']+|\/home\/[^/\s"']+|\/var\/mobile\/Containers\/Data\/Application\/[A-F0-9-]+)/giu, "<home>");
   // Whole header values, including spaces and multiple cookies.
   text = text.replace(/\b(?:cookie|set-cookie|authorization|proxy-authorization)\s*:\s*[^\r\n]+/giu, REDACTED_SECRET);

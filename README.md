@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://echoink.cn">
-    <img width="1024" alt="EchoInk 2.10.0 — Life mode comes to the workbench" src="assets/releases/echoink-agent-2.10.0-release.png">
+    <img width="1024" alt="EchoInk 2.10.2 — Use your memories across AI assistants" src="assets/releases/echoink-agent-2.10.2-release.png">
   </a>
 </p>
 
@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://obsidian.md/plugins?id=codex-echoink"><img src="https://img.shields.io/badge/dynamic/json?logo=obsidian&color=7C3AED&label=downloads&query=%24%5B%22codex-echoink%22%5D.downloads&url=https%3A%2F%2Fraw.githubusercontent.com%2Fobsidianmd%2Fobsidian-releases%2Fmaster%2Fcommunity-plugin-stats.json&style=flat-square" alt="Downloads from Obsidian community plugins"></a>
-  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.1"><img src="https://img.shields.io/badge/version-2.10.1-0EA5E9?style=flat-square" alt="Version 2.10.1"></a>
+  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.2"><img src="https://img.shields.io/badge/version-2.10.2-0EA5E9?style=flat-square" alt="Version 2.10.2"></a>
   <img src="https://img.shields.io/badge/platform-Desktop%20%2B%20Mobile%20Beta-16A34A?style=flat-square" alt="Desktop and Mobile Beta">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20base%20%2B%20Commercial%20PRO-475569?style=flat-square" alt="MIT base + Commercial PRO — see LICENSE"></a>
 </p>
@@ -35,7 +35,7 @@
 | 📅 **Journal, to-dos, and finances** | Add a task or log an expense in one line, and see your schedule and spending on a calendar. EchoInk can also pull tasks and expenses from your journal. |
 | 🤖 **A small AI team** | An assistant plans and delegates, role agents do the work, and you approve the decisions. |
 | ✏️ **Create from your sources** | Generate notes, Canvas layouts, and drawings from the material you already have. |
-| 🔌 **Your notes as context for other agents** | A local MCP server lets the agents you already use read the knowledge and memory you authorize. |
+| 🔌 **Your notes as context for other agents** | Share preferences and notes with other AI assistants on your computer so you can switch without starting over. |
 
 Your notes stay in your vault. Bring your own model API key, or use the built-in models with AI credits.
 
@@ -96,7 +96,7 @@ You can bring your own model API key on any plan. Signed-in accounts can also re
 | Memory constellation | Inspect profile, memories, and sources on desktop via Settings → Memory; correct, pin, or restore memories | ✅ | ✅ |
 | Skills (built-in and custom) | Built-in basic Skills, custom Skills, and basic knowledge review | ✅ | ✅ |
 | Official methodology Skills and enhanced knowledge review | Seven official methodology Skills and enhanced knowledge review download on demand | ❌ | ✅ |
-| EchoInk MCP server | On desktop, let external agents on the same computer fetch authorized knowledge, profile, and memories for a task in one call. Read-only and off by default | ❌ | ✅ |
+| EchoInk MCP server | Share authorized knowledge and memory with local assistants on desktop. Manage standing memory and proposals on a local dashboard. Off by default | ❌ | ✅ |
 
 ### 📅 Everyday life
 
@@ -141,7 +141,7 @@ You can bring your own model API key on any plan. Signed-in accounts can also re
 - **AI requests go to the model service you choose**, with only the content needed for that request: directly to that service with your own API key, or through echoink.cn using AI credits when you choose xiaoecho.
 - **echoink.cn is used for** account sign-in and PRO authorization, Cloud Sync, xiaoecho, smart judgment, Diary Persona when you choose to generate it, news, PRO Skill downloads, expert browsing, downloads, submissions and review receipts, hire reporting and online availability checks, optional weather, workbench check-ins and gift claims, problem reports you choose to send after signing in, and update checks and release notes. PRO requires an EchoInk account; chat and knowledge with your own model do not.
 - **Optional third-party services:** web search (Tavily or DeepSeek, off by default) and MinerU PDF parsing, each with its own account and billing.
-- **On desktop, EchoInk can access files outside the vault** according to the permission mode you select, and can run the local MCP commands you configure.
+- **On desktop, EchoInk can access files outside the vault** according to the permission mode you select, and can run the local MCP commands you configure. External memory can update selected assistants’ global instructions after you confirm each file.
 - **Statistics and public counts.** EchoInk does not collect client-side telemetry. The desktop GitHub Star prompt remembers your choice on this device. After a successful hire, the website counts each account once per expert and shows the total in the catalog.
 
 Read the full [privacy and data details](PRIVACY.md).
@@ -170,7 +170,7 @@ The plugin file exceeds Obsidian Sync Standard's 5 MB per-file limit. Install or
 
 ## What's new
 
-**2.10.1** (2026-12-15) — Fixed unrecognized short links to existing sources and stalled or repeatedly interrupted knowledge organization tasks. See the [changelog](CHANGELOG.md) and [releases](https://github.com/AKin-lvyifang/codex-echoink/releases).
+**2.10.2** (2026-12-18) — Bring your preferences to other AI assistants with external memory. Custom models now accept public HTTP endpoints. See the [changelog](CHANGELOG.md) and [releases](https://github.com/AKin-lvyifang/codex-echoink/releases).
 
 ## License
 

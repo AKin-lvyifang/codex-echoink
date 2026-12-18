@@ -250,7 +250,7 @@ export function previewMaintenanceUpgradePlan(plan: MaintenanceUpgradePlan): Mai
         ...(item.addStatus ? [`提炼状态：${item.addStatus}`] : []),
         ...(item.addTargetPaths ? [`提炼到：${item.addTargetPaths.length} 页`] : [])
       ] })),
-      ...plan.wikiItems.map(item => ({ path: item.path, title: item.title, properties: item.confirmType ? [`确认类型「${item.confirmType}」`] : ["类型"], description: item.confirmType ? "保留已有类型，取消待确认标记。" : "确认后让 Agent 从七种知识类型中选择；拿不准时标上“类型待确认”。" }))
+      ...plan.wikiItems.map(item => ({ path: item.path, title: item.title, properties: item.missingUsage ? [...item.missingUsage] : item.confirmType ? [`确认类型「${item.confirmType}」`] : ["类型"], description: item.missingUsage ? undefined : item.confirmType ? "保留已有类型，取消待确认标记。" : "确认后让 Agent 从七种知识类型中选择；拿不准时标上“类型待确认”。" }))
     ]
   };
 }

@@ -25,6 +25,7 @@ import { defaultAgentIdentityState } from "../../harness/memory/agent-identity-m
 import { resolveAgentAvatarUrl } from "../agent-avatar-presets";
 import { renderSettingsGearIcon } from "../codex-icon";
 import { ownedEl } from "../owned-dom";
+import { bindProviderHttpWarning } from "../provider-http-warning";
 import type { AccountService } from "../../membership/account-service";
 import type { MobileResumeSnapshot, MobileTaskInteraction } from "../../mobile/task-contracts";
 import type { EchoInkQuestionAnswer } from "../../types/conversation-turn";
@@ -870,7 +871,8 @@ export class MobileUI {
     this.field(form, "显示名称", draft.name, value => { draft.name = value; });
     const key = this.field(form, "API Key", draft.apiKey, value => { draft.apiKey = value; }, "password");
     const reveal = this.button(form, "显示 API Key", () => { const visible = key.type === "password"; key.type = visible ? "text" : "password"; reveal.setAttribute("aria-pressed", String(visible)); }, "eye"); reveal.setAttribute("aria-pressed", "false");
-    this.field(form, "接口地址", draft.baseUrl, value => { draft.baseUrl = value; }, "url");
+    const url = this.field(form, "接口地址", draft.baseUrl, value => { draft.baseUrl = value; }, "url");
+    bindProviderHttpWarning(url, this.host.settings().settingsLanguage, "em-help");
     const protocolLabel = el(form, "label", "em-field"); el(protocolLabel, "span", "", "协议"); const protocols = el(protocolLabel, "select"); protocols.setAttribute("aria-label", "协议");
     for (const [value, name] of [["openai-completions", "Chat Completions"], ["openai-responses", "OpenAI Responses"]]) { const option = el(protocols, "option", "", name); option.value = value; } protocols.value = draft.apiProtocol;
     protocols.addEventListener("change", () => { if (protocols.value === "openai-completions" || protocols.value === "openai-responses") draft.apiProtocol = protocols.value; });

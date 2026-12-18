@@ -502,20 +502,37 @@ export function normalizeApiProviderProtocol(
   return getApiProviderPreset(providerId).apiProtocol;
 }
 
-export function normalizeApiProviderBaseUrl(
-  baseUrl: string,
-  apiProtocol: ApiProviderProtocol
-): string {
+function parseApiProviderBaseUrl(baseUrl: string): URL {
   const parsed = new URL(baseUrl.trim());
-  const localNetworkHttp = parsed.protocol === "http:"
-    && isLocalNetworkHostname(parsed.hostname);
   if (
-    (parsed.protocol !== "https:" && !localNetworkHttp)
+    (parsed.protocol !== "https:" && parsed.protocol !== "http:")
     || parsed.username
     || parsed.password
     || parsed.search
     || parsed.hash
   ) {
+    throw new Error("provider_url_invalid");
+  }
+  return parsed;
+}
+
+export function isPublicHttpApiProviderUrl(baseUrl: string): boolean {
+  try {
+    const parsed = parseApiProviderBaseUrl(baseUrl);
+    return parsed.protocol === "http:" && !isLocalNetworkHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeApiProviderBaseUrl(
+  baseUrl: string,
+  apiProtocol: ApiProviderProtocol,
+  providerId: ApiProviderId = "custom"
+): string {
+  const parsed = parseApiProviderBaseUrl(baseUrl);
+  // Keep account tokens, OAuth and keyless Ollama off public HTTP.
+  if (parsed.protocol === "http:" && !apiProviderApiKeyRequired(providerId) && !isLocalNetworkHostname(parsed.hostname)) {
     throw new Error("provider_url_invalid");
   }
   let path = parsed.pathname.replace(/\/+$/u, "");

@@ -161,7 +161,7 @@ export interface KnowledgeMaintenanceRecordDetailOptions {
 export function renderKnowledgeMaintenanceRecordDetail(container: HTMLElement, options: KnowledgeMaintenanceRecordDetailOptions): () => void {
   const { zh, record } = options;
   const restoreSurface = alignDesktopMaintenanceSurface(container);
-  const page = createSettingsPage(container, { title: record.upgrade ? zh ? "旧知识升级详情" : "Legacy upgrade details" : zh ? "维护详情" : "Maintenance details", detail: true, backLabel: zh ? "返回维护记录" : "Back to records", onBack: options.onBack });
+  const page = createSettingsPage(container, { title: record.upgrade?.plan.purpose === "optimize-memory" ? zh ? "优化记忆" : "Optimize memory" : record.upgrade ? zh ? "旧知识升级详情" : "Legacy upgrade details" : zh ? "维护详情" : "Maintenance details", detail: true, backLabel: zh ? "返回维护记录" : "Back to records", onBack: options.onBack });
   const overview = createSettingsGroup(page);
   if (record.upgrade) {
     const entry = { status: record.cancelled ? "canceled" : "success", resultStatus: record.result.status } as KnowledgeBaseMaintenanceHistoryEntry;
@@ -170,7 +170,8 @@ export function renderKnowledgeMaintenanceRecordDetail(container: HTMLElement, o
     for (const write of Object.values(record.upgrade.writes).filter(write => write.done)) {
       const item = [...record.upgrade.plan.sourceItems, ...record.upgrade.plan.wikiItems].find(item => item.path === write.path);
       const source = record.upgrade.plan.sourceItems.find(item => item.path === write.path);
-      const properties = write.role === "wiki" ? [zh ? "Wiki 类型" : "Wiki type"] : [source?.addStatus ? zh ? "资料状态" : "Source status" : "", source?.addTargetPaths?.length ? zh ? "提炼到链接" : "Links to Wiki" : ""].filter(Boolean);
+      const properties = record.upgrade.plan.purpose === "optimize-memory" ? record.upgrade.plan.wikiItems.find(item => item.path === write.path)?.missingUsage ?? []
+        : write.role === "wiki" ? [zh ? "Wiki 类型" : "Wiki type"] : [source?.addStatus ? zh ? "资料状态" : "Source status" : "", source?.addTargetPaths?.length ? zh ? "提炼到链接" : "Links to Wiki" : ""].filter(Boolean);
       applySettingsRow(new OriginSetting(files).setName(item?.title ?? write.path).setDesc(`${properties.join("、")}\n${write.path}`)
         .addOriginButton(button => button.setButtonText(zh ? "打开笔记" : "Open note").onClick(() => void options.onOpenPath(write.path))));
     }
@@ -235,7 +236,8 @@ export function knowledgeMaintenanceHistoryTitle(
   zh: boolean,
   record?: Readonly<KnowledgeMaintenanceRecord>
 ): string {
-  if (record?.upgrade) return `${formatKnowledgeMaintenanceTime(entry.at, entry.date, zh)} · ${record.upgrade.plan.purpose === "checkup"
+  if (record?.upgrade) return `${formatKnowledgeMaintenanceTime(entry.at, entry.date, zh)} · ${record.upgrade.plan.purpose === "optimize-memory"
+    ? zh ? "优化记忆" : "Optimize memory" : record.upgrade.plan.purpose === "checkup"
     ? zh ? "体检修复" : "Knowledge repair" : zh ? "旧知识升级" : "Legacy knowledge upgrade"}`;
   const modeLabels = zh
     ? {

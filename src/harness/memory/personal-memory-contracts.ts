@@ -53,17 +53,27 @@ export interface PersonalMemoryRecord {
   readonly contentOrigin?: PersonalMemoryContentOrigin;
   readonly title: string;
   readonly recallWhen: string;
+  /** Missing on legacy records. An empty value means no reliable exclusion was found. */
+  readonly recallUnless?: string;
   readonly content: string;
   readonly scope?: string;
   readonly asOf?: string;
   readonly supersedes?: string;
   readonly related?: readonly string[];
   readonly pinned?: boolean;
+  /** Time the user pinned this memory (Unix ms). Older records may only have a date. */
+  readonly pinnedAt?: number;
   readonly due?: string;
   readonly remindAt?: string;
   readonly reason?: string;
   readonly revision: number;
   readonly file: string;
+}
+
+/** Replacing a legacy pin must not promote it to the correction date. */
+export function inheritedPinnedAt(record?: Pick<PersonalMemoryRecord, "pinned" | "pinnedAt" | "date">): number | undefined {
+  if (!record?.pinned) return undefined;
+  return record.pinnedAt ?? Math.max(0, Date.parse(record.date) || 0);
 }
 
 export type PersonalMemoryWriteRequest =
@@ -75,6 +85,7 @@ export type PersonalMemoryWriteRequest =
       title: string;
       content: string;
       recallWhen?: string;
+      recallUnless?: string;
       basis: PersonalMemoryBasis;
       scope?: string;
       asOf?: string;
@@ -90,6 +101,7 @@ export type PersonalMemoryWriteRequest =
       title: string;
       content: string;
       recallWhen?: string;
+      recallUnless?: string;
       basis: PersonalMemoryBasis;
       scope?: string;
       asOf?: string;
@@ -191,6 +203,7 @@ export interface PersonalMemorySearchItem {
   readonly status: PersonalMemoryStatus;
   readonly title: string;
   readonly recallWhen: string;
+  readonly recallUnless?: string;
   readonly summary: string;
   readonly date: string;
   readonly daysAgo?: number;

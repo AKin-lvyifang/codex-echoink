@@ -65,6 +65,9 @@ async function rankingAndDefaultCompatibility(): Promise<void> {
     assert.equal(fixture.reads.length, beforeReads, "warm candidate collection does no navigation verification rereads");
     assert(Buffer.byteLength(JSON.stringify(selected.candidates.map(candidate => candidate.hit))) > 10_000,
       "internal candidates are not truncated by the tool's JSON budget");
+    assert.equal(selected.coverage?.complete, true);
+    assert.ok(selected.candidates.every(({ hit }) => hit.match && hit.excerpt?.slice(hit.match.start, hit.match.end) === "needle"));
+    assert.ok(first.hits.every(hit => !hit.match), "candidate offsets stay out of public search");
     assert.deepEqual(selected.candidates.map(candidate => evidence(candidate.hit)), expected.map(evidence));
     assert(selected.candidates.every(candidate => !candidate.hit.outline && !candidate.hit.linkCues && !candidate.hit.related));
     assert(!fixture.reads.includes("private/secret.md"));
@@ -196,7 +199,7 @@ async function deadlineStopsProductionWork(): Promise<void> {
 }
 
 function evidence(hit: KnowledgeAgentSearchHit) {
-  const { outline: _outline, related: _related, linkCues: _linkCues, ...body } = hit;
+  const { outline: _outline, related: _related, linkCues: _linkCues, match: _match, ...body } = hit;
   return body;
 }
 

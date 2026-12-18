@@ -1,5 +1,6 @@
 import { xiaoechoDesktopModelName, xiaoechoTypicalPointsLabel } from "../membership/xiaoecho-points";
 import { isImeKeyEvent, watchImeComposition, isComposingInput } from "../ui/ime-composition";
+import { bindProviderHttpWarning } from "../ui/provider-http-warning";
 import { CAUSE, NEXT, joinErrorCopy, pickErrorCopy, userFacingErrorText } from "../core/error-copy";
 import { createOriginInput, createOriginButton, createOriginCheck, createOriginSwitch, createOriginSelect, createOriginRadioGroup, disposeOriginControls } from "./origin-controls";
 import { App, Modal, Platform, setIcon, setTooltip } from "obsidian";
@@ -41,6 +42,7 @@ import {
   apiProviderPresetDisplayName,
   getApiProviderModelPreset,
   getApiProviderPreset,
+  normalizeApiProviderBaseUrl,
   normalizeApiProviderId,
   type ApiProviderPreset,
   type ApiProviderProtocol
@@ -1800,6 +1802,7 @@ export class ProviderModelModal extends Modal {
       }
     });
     this.applyFieldAccessibility(endpointInput, "endpoint");
+    bindProviderHttpWarning(endpointInput, this.options.language, "codex-provider-modal-description");
     endpointInput.oninput = () => {
       this.draft.baseUrl = endpointInput.value;
       this.clearFieldError("endpoint", endpointInput);
@@ -1941,12 +1944,28 @@ export class ProviderModelModal extends Modal {
     this.modalEl.querySelector<HTMLElement>(`#${this.errorId(field)}`)?.remove();
   }
 
-  private validateForm(): Partial<Record<ProviderFormField, string>> {
+  private validateForm(scope: "all" | "discovery"): Partial<Record<ProviderFormField, string>> {
     const errors: Partial<Record<ProviderFormField, string>> = {};
     const requiredKey = apiProviderApiKeyRequired(this.providerId);
     if (requiredKey && !this.apiKeyInput.trim() && !this.draft.apiKey.trim()) {
       errors.apiKey = this.options.copy.providers.missingKey;
     }
+    if (this.providerId === "custom") {
+      const endpoint = this.draft.baseUrl.trim();
+      if (!endpoint) {
+        errors.endpoint = this.label("请填写接口地址。", "Enter an endpoint URL.");
+      } else {
+        try {
+          normalizeApiProviderBaseUrl(endpoint, this.draft.apiProtocol);
+        } catch {
+          errors.endpoint = pickErrorCopy(CAUSE.providerUrlInvalid, this.options.language);
+        }
+      }
+      if (!["openai-completions", "openai-responses", "anthropic-messages"].includes(this.draft.apiProtocol)) {
+        errors.protocol = this.label("请选择支持的 API 协议。", "Choose a supported API protocol.");
+      }
+    }
+    if (scope === "discovery") return errors;
     const defaultModel = getDefaultApiProviderModel(this.draft);
     const invalidNumberKey = this.firstInvalidNumberKey();
     if (
@@ -1959,24 +1978,6 @@ export class ProviderModelModal extends Modal {
         ? this.numberDrafts.get(invalidNumberKey)!.message
         : this.options.copy.providers.invalidModel;
     }
-    if (this.providerId === "custom") {
-      const endpoint = this.draft.baseUrl.trim();
-      if (!endpoint) {
-        errors.endpoint = this.label("请填写接口地址。", "Enter an endpoint URL.");
-      } else {
-        try {
-          const url = new URL(endpoint);
-          if (url.protocol !== "https:" && url.protocol !== "http:") {
-            errors.endpoint = pickErrorCopy(CAUSE.providerUrlInvalid, this.options.language);
-          }
-        } catch {
-          errors.endpoint = pickErrorCopy(CAUSE.providerUrlInvalid, this.options.language);
-        }
-      }
-      if (!["openai-completions", "openai-responses", "anthropic-messages"].includes(this.draft.apiProtocol)) {
-        errors.protocol = this.label("请选择支持的 API 协议。", "Choose a supported API protocol.");
-      }
-    }
     return errors;
   }
 
@@ -1984,8 +1985,8 @@ export class ProviderModelModal extends Modal {
     return Array.from(this.numberDrafts.entries()).find(([, entry]) => this.draft.models.some((model) => model.id === entry.modelId))?.[0];
   }
 
-  private validateAndFocusForm(): boolean {
-    const errors = this.validateForm();
+  private validateAndFocusForm(scope: "all" | "discovery" = "all"): boolean {
+    const errors = this.validateForm(scope);
     if (!Object.keys(errors).length) return true;
     this.formErrors = errors;
     const [field, message] = Object.entries(errors)[0] as [ProviderFormField, string];
@@ -2244,7 +2245,7 @@ export class ProviderModelModal extends Modal {
   }
 
   private async discoverModels(): Promise<void> {
-    if (!this.canDiscoverModels()) return;
+    if (!this.canDiscoverModels() || !this.validateAndFocusForm("discovery")) return;
     await this.preflight.discoverModels(this.providerPreflightDraft());
   }
 

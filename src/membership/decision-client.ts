@@ -7,6 +7,8 @@
  * 任何失败（关开关、没登录、没权益、超时、断网、非 200）都返回 null，调用方走原来的逻辑。
  */
 
+import { recentTopic, redactDecisionText, REDACTED_SECRET } from "../security/local-secrets";
+
 export type DecisionTier = "free" | "beta" | "pro" | "max" | "lifetime";
 export interface DecisionQuota { used: number; limit: number; remaining: number; resetAt: string; showCount: boolean }
 export interface DecisionThresholds { memory: number; financeWrite: number; financeWriteBlock: number; fresh: number; knowledge: number; knowledgePick: number }
@@ -38,11 +40,12 @@ export interface TurnJudgment {
   maintenance?: { continue: number; new: number; stop: number; discuss: number };
 }
 export interface MemoryJudgmentInput {
+  signal?: AbortSignal;
   conversationId?: string;
   turnId: string;
   text: string;
   recent?: readonly string[];
-  memories: readonly { id: string; title: string; recallWhen: string; summary?: string; kind?: import("../harness/memory/personal-memory-contracts").PersonalMemoryKind; date?: string }[];
+  memories: readonly { id: string; title: string; recallWhen: string; recallUnless?: string; summary?: string; kind?: import("../harness/memory/personal-memory-contracts").PersonalMemoryKind; date?: string }[];
 }
 export interface MemoryJudgment { probabilities: Record<string, number>; selected: string[]; threshold: number }
 export interface KnowledgeJudgmentInput {
@@ -120,7 +123,36 @@ const TEXT_LIMIT = 2_000, RECENT_LIMIT = 500, RECENT_COUNT = 3, SKILL_LIMIT = 60
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const probability = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 ? value : undefined;
-const clip = (value: string, max: number) => value.length > max ? value.slice(0, max) : value;
+function clip(value: string, max: number): string {
+  const safe = redactDecisionText(value);
+  // A partial marker would be masked again at send time, exceeding the field
+  // budget. Reserve the complete marker when the cut falls inside one.
+  const marker = safe.length > max ? safe.lastIndexOf(REDACTED_SECRET, max - 1) : -1;
+  let suffix = "";
+  if (marker >= 0 && marker + REDACTED_SECRET.length > max) {
+    if (max < REDACTED_SECRET.length) return safe.slice(0, marker);
+    suffix = REDACTED_SECRET;
+  }
+  return safe.slice(0, max - suffix.length).replace(/[\uD800-\uDBFF]$/u, "") + suffix;
+}
+// Old indexes clipped summaries before masking. Never send a credential fragment at the ellipsis.
+function decisionSummary(value: string): string {
+  return clip(value, 300).replace(/\b(?:sk-|ghp_|github_pat_|xox[baprs]-|AKIA|eyJ|(?:Bearer|Basic)\s+)[a-zA-Z0-9._~+/=-]*…$/iu, REDACTED_SECRET);
+}
+/** Keep the existing wire format. Neither condition can displace the other. */
+function decisionRecallWhen(memory: MemoryJudgmentInput["memories"][number]): string {
+  const { recallWhen, recallUnless, title } = memory;
+  if (!recallUnless?.trim()) {
+    return recallWhen.trim().normalize("NFKC").toLowerCase() === title.trim().normalize("NFKC").toLowerCase() ? "" : clip(recallWhen, 200);
+  }
+  const yes = "何时想起：", no = "\n何时不用：";
+  const available = 200 - yes.length - no.length;
+  const positive = redactDecisionText(recallWhen.trim() || title);
+  const negative = redactDecisionText(recallUnless.trim());
+  const limit = Math.max(Math.floor(available / 2), available - negative.length);
+  const when = clip(positive, limit);
+  return yes + when + no + clip(negative, available - when.length);
+}
 const errorCode = (json: unknown): string => isRecord(json) && typeof json.error === "string" ? json.error : "";
 
 function parseQuota(value: unknown): DecisionQuota | null {
@@ -287,13 +319,13 @@ export class DecisionClient {
     const failed = () => { this.memoryDiagnostics.set(input.turnId, { reason: failureReason }); trimOldest(this.memoryDiagnostics, 20); return null; };
     if (input.memories.length > MEMORY_LIMIT) { failureReason = "catalog_protocol_limit"; return failed(); }
     const memories = input.memories.map(memory => ({ id: memory.id, title: clip(memory.title, 120),
-      recallWhen: memory.recallWhen.trim().normalize("NFKC").toLowerCase() === memory.title.trim().normalize("NFKC").toLowerCase() ? "" : clip(memory.recallWhen ?? "", 200),
-      ...(memory.summary === undefined ? {} : { summary: clip(memory.summary, 300).replace(/[\uD800-\uDBFF]$/u, "") }),
+      recallWhen: decisionRecallWhen(memory),
+      ...(memory.summary === undefined ? {} : { summary: decisionSummary(memory.summary) }),
       ...(memory.kind ? { kind: memory.kind } : {}), ...(memory.date ? { date: memory.date } : {}) }));
     if (!memories.length) { failureReason = "empty_catalog"; return failed(); }
     const json = await this.post("/api/decisions/memory", {
-      requestId: this.uuid(), turnId: input.turnId, conversationId: input.conversationId, text: `英文名大小写不改变相关性。\n${clip(input.text, TEXT_LIMIT - 20)}`, recent: this.recent(input.recent), memories
-    }, this.timeout("memory"), { turnId: input.turnId, onFailure: reason => { failureReason = reason; } });
+      requestId: this.uuid(), turnId: input.turnId, conversationId: input.conversationId, text: `英文名大小写不改变相关性。\n${clip(input.text, TEXT_LIMIT - 20)}`, recent: this.recent(input.recent, true), memories
+    }, this.timeout("memory"), { turnId: input.turnId, signal: input.signal, onFailure: reason => { failureReason = reason; } });
     if (!json || !isRecord(json.probabilities)) return failed();
     const known = new Set(memories.map(memory => memory.id));
     const probabilities: Record<string, number> = {};
@@ -303,7 +335,8 @@ export class DecisionClient {
       probabilities[id] = p;
     }
     const threshold = probability(json.threshold) ?? this.thresholds().memory;
-    const selected = Object.entries(probabilities).filter(([, p]) => p >= threshold).map(([id]) => id);
+    const selected = Object.entries(probabilities).filter(([, p]) => p >= threshold)
+      .sort(([a, x], [b, y]) => y - x || a.localeCompare(b)).map(([id]) => id);
     if (json.selected !== undefined && (!Array.isArray(json.selected)
       || json.selected.some(id => typeof id !== "string" || !known.has(id))
       || new Set(json.selected).size !== selected.length
@@ -313,15 +346,17 @@ export class DecisionClient {
     return { probabilities, selected: [...new Set(selected)], threshold };
   }
 
-  /** POST /knowledge — strict all-note validation and a 1.5 s hard fallback. */
-  async judgeKnowledge(input: KnowledgeJudgmentInput): Promise<KnowledgeJudgment | null> {
+  /** Local call options never enter the DTO. Chat keeps the default deadline. */
+  async judgeKnowledge(input: KnowledgeJudgmentInput,
+    options?: { timeoutMs: number; onTimeout: () => void }): Promise<KnowledgeJudgment | null> {
     if (input.signal?.aborted || !input.notes.length || input.notes.length > 30
       || new Set(input.notes.map(note => note.id)).size !== input.notes.length) return null;
     // Explicit DTO: never forward local paths, hits or reference metadata.
     const notes = input.notes.map(note => ({ id: note.id, title: clip(note.title, 120), excerpt: clip(note.excerpt, 400) }));
     const json = await this.post("/api/decisions/knowledge", {
-      requestId: this.uuid(), turnId: input.turnId, conversationId: input.conversationId, text: clip(input.text, TEXT_LIMIT), recent: this.recent(input.recent), notes
-    }, this.timeout("knowledge"), { turnId: input.turnId, signal: input.signal });
+      requestId: this.uuid(), turnId: input.turnId, conversationId: input.conversationId, text: clip(input.text, TEXT_LIMIT), recent: this.recent(input.recent, true), notes
+    }, options?.timeoutMs ?? this.timeout("knowledge"), { turnId: input.turnId, signal: input.signal,
+      onFailure: reason => { if (reason === "timeout") options?.onTimeout(); } });
     if (!json || !isRecord(json.probabilities)) return null;
     const threshold = probability(json.threshold);
     if (threshold === undefined) return null;
@@ -370,8 +405,8 @@ export class DecisionClient {
     };
   }
 
-  private recent(recent: readonly string[] | undefined): string[] {
-    return (recent ?? []).filter(item => typeof item === "string" && item.trim()).slice(-RECENT_COUNT).map(item => clip(item, RECENT_LIMIT));
+  private recent(recent: readonly string[] | undefined, recall = false): string[] {
+    return (recent ?? []).filter(item => typeof item === "string" && item.trim()).slice(-RECENT_COUNT).map(item => recall ? recentTopic(item) : clip(item, RECENT_LIMIT));
   }
 
   /** Gate + POST + error mapping. Returns the 200 body or null. */
@@ -381,7 +416,11 @@ export class DecisionClient {
       options.onFailure?.(options.signal?.aborted ? "aborted" : !this.enabled() ? "disabled" : !token ? "signed_out" : this.exhausted() ? "quota_exhausted" : "not_entitled");
       return null;
     }
-    const response = await this.call(path, "POST", body, token, timeoutMs, options.signal, options.onFailure);
+    // Also cover unbounded diary / import text and future nested fields. Keep protocol IDs usable.
+    const safeBody: unknown = JSON.parse(JSON.stringify(body, (key, value: unknown) =>
+      typeof value === "string" && !["id", "turnId", "conversationId", "requestId"].includes(key)
+        ? redactDecisionText(value) : value));
+    const response = await this.call(path, "POST", safeBody, token, timeoutMs, options.signal, options.onFailure);
     if (!response) return null;
     if (response.status === 200 && isRecord(response.json)) {
       const quota = parseQuota(response.json.quota);

@@ -156,7 +156,7 @@ function shortSourceName(value: string): string {
   return /[/\\:]/u.test(target) ? "" : target.replace(/\.md$/iu, "");
 }
 
-export function extractMachineSourceMarkers(content: string, host: KnowledgeMaintenanceSourcesHost): Map<string, string> {
+export function extractMachineSourceMarkers(content: string, host: Pick<KnowledgeMaintenanceSourcesHost, "normalizePath">): Map<string, string> {
   const markers = new Map<string, string>();
   const markerLikeCount = [...content.matchAll(/echoink-source/giu)].length;
   let parsedCount = 0;
@@ -266,7 +266,7 @@ function resolveRawLinkPath(value: string, knowledgePath: string, host: Knowledg
   }
 }
 
-function normalizeRawPath(value: string, host: KnowledgeMaintenanceSourcesHost): string {
+function normalizeRawPath(value: string, host: Pick<KnowledgeMaintenanceSourcesHost, "normalizePath">): string {
   const relativePath = host.normalizePath(value);
   if (
      relativePath.split("/").some((segment) => segment.startsWith("."))

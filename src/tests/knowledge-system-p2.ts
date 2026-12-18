@@ -50,7 +50,7 @@ const document = (p: string, content: string) => ({
   content,
 });
 const page = (title: string, domain: string) =>
-  `---\n类型: 概念\n领域: ${domain}\naliases: []\n---\n# ${title}\n${title}的具体定义，解释本主题的适用边界。\n\n## 知识正文\n新的可复用方法与条件。\n`;
+  `---\n类型: 概念\n何时需要: 需要核对此知识点的定义时。\n何时不需要: 询问无关概念时。\n领域: ${domain}\naliases: []\n---\n# ${title}\n${title}的具体定义，解释本主题的适用边界。\n\n## 知识正文\n新的可复用方法与条件。\n`;
 export async function runKnowledgeSystemP2Tests(root: string): Promise<void> {
   const a = block(
       "AI工程",

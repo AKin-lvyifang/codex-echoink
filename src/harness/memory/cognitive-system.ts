@@ -3,6 +3,7 @@ import { inspectUserProfileStateFile, userProfileStateJson, UserProfileStateStor
 import { DreamStateStore, enqueuePendingMemoryIds } from "./dream-state";
 import { DreamExperienceInboxStore } from "./dream-experience-inbox";
 import { SecondaryMemoryStore, serializeSecondaryRecord } from "./secondary-memory-store";
+import { reconcileExternalProposals } from "./external-memory-reconciler";
 import { DreamEngine, type DreamEngineDeps, type DreamLlmPort, type DreamRepositoryPort, type DreamRunResult } from "./dream-engine";
 import { DreamScheduler, type DreamSchedulerConfig } from "./dream-scheduler";
 import type { PersonalMemoryRecord, SecondaryMemoryRecord } from "./personal-memory-contracts";
@@ -44,7 +45,7 @@ class RepositoryDreamPort implements DreamRepositoryPort {
 
   async applyCognitiveUpdate(input: Readonly<{
     userContent?: string;
-    associationUpdates?: readonly Readonly<{ id: string; expectedRevision: number; relatedIds: readonly string[] }>[];
+    associationUpdates?: readonly Readonly<{ id: string; expectedRevision: number; relatedIds: readonly string[]; recallUnless?: string }>[];
     secondaryRecords: readonly SecondaryMemoryRecord[];
     extraChanges: readonly Readonly<{ relativePath: string; content: string }>[];
     detail: string;
@@ -59,6 +60,7 @@ class RepositoryDreamPort implements DreamRepositoryPort {
     title: string;
     content: string;
     recallWhen: string;
+    recallUnless?: string;
     basis: PersonalMemoryRecord["basis"];
   }>): Promise<Readonly<{ id: string; revision: number }>> {
     const vaultId = await this.repository.readVaultId();
@@ -68,6 +70,7 @@ class RepositoryDreamPort implements DreamRepositoryPort {
       title: input.title,
       content: input.content,
       recallWhen: input.recallWhen,
+      recallUnless: input.recallUnless,
       basis: input.basis,
       contentOrigin: "user_statement"
     } as never, {
@@ -139,6 +142,7 @@ export class CognitiveSystem {
 
     const engine = new DreamEngine({
       repository: new RepositoryDreamPort(options.repository),
+      reconcileExternal: run => reconcileExternalProposals(options.repository, run),
       profileStore,
       secondaryStore,
       dreamStateStore,

@@ -29,7 +29,7 @@ export function normalizeExploreConceptArguments(value: unknown): ExploreConcept
 }
 
 /** Shared by external MCP and the in-app Agent; neither borrows a chat tool authorization. */
-export async function exploreConcept(port: ConceptExplorerPort, input: ExploreConceptArguments): Promise<ConceptExploration> {
+export async function exploreConcept(port: ConceptExplorerPort, input: ExploreConceptArguments, maskSourceLine?: (line: string) => string): Promise<ConceptExploration> {
   const paths = [...new Set(await port.candidates(input.name))].sort();
   if (!paths.length) return { data: { status: "unresolved", message: "本次概念检索未找到，请用 search_knowledge 或 knowledge_search 补充搜索。" }, sources: [], references: [] };
   if (input.vaultRelativePath && !paths.includes(input.vaultRelativePath)) throw Object.assign(new Error("Concept selection changed"), { code: "source_changed" });
@@ -46,7 +46,7 @@ export async function exploreConcept(port: ConceptExplorerPort, input: ExploreCo
   const snapshot = await port.read({ vaultRelativePath });
   const related = await port.related({ vaultRelativePath, limit: 6, cursor: input.cursor });
   if (related.contentRevision !== snapshot.contentRevision) throw Object.assign(new Error("Concept source changed"), { code: "source_changed" });
-  const read = readToolResult({ ...snapshot, related }, { vaultRelativePath, expectedContentRevision: snapshot.contentRevision, lineCount: 40 });
+  const read = readToolResult({ ...snapshot, related }, { vaultRelativePath, expectedContentRevision: snapshot.contentRevision, lineCount: 40 }, maskSourceLine);
   return { data: { status: "available", note: toolResultForProvider(read), related: read.related, rawSources: read.rawSources,
     linkMeaning: "链接只是阅读线索，不代表观点一致。" }, references: [read.reference], sources: [{ vaultRelativePath, contentRevision: snapshot.contentRevision }] };
 }

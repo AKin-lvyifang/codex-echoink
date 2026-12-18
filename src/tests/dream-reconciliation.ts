@@ -37,7 +37,7 @@ function modelReply(input: { systemPrompt: string; userPrompt: string }, decisio
   if (input.systemPrompt.includes("纠错候选挑选")) return JSON.stringify(value.directory.map((entry: { id: string }) => entry.id));
   if (input.systemPrompt.includes("拿用户原话核对记忆")) return JSON.stringify({ results: value.memories.map((entry: { id: string }) => {
     const conclusion = decision(entry.id, value.phase);
-    return { id: entry.id, source: value.source, conclusion, ...(conclusion === "correct" ? { title: "修正标题", content: "修正后的原话事实", recallWhen: "再次核对决定时" } : {}) };
+    return { id: entry.id, source: value.source, conclusion, ...(conclusion === "correct" ? { title: "修正标题", content: "修正后的原话事实", recallWhen: "再次核对决定时", recallUnless: "仅讨论假设时" } : {}) };
   }) });
   if (input.systemPrompt.includes("本次只输出 USER")) return "no_change";
   if (value.memories) return JSON.stringify(Object.fromEntries(value.memories.map((entry: { id: string }) => [entry.id, []])));
@@ -132,6 +132,8 @@ async function correctionAndUndo() {
         const replacement = (await f.repository.inspect()).records.find(r => r.id === event.afterId)!;
         assert.equal(replacement.contentOrigin, "dream_correction");
         assert.equal(replacement.pinned, pinned);
+        assert.equal(replacement.recallUnless, "仅讨论假设时");
+        assert.equal(replacement.pinnedAt, old.pinnedAt);
       }
       const previous = calls; await system.forceDreamRun(); assert.equal(calls, previous, "no new content => zero calls including reconciliation/profile");
       await seed(f, 1); // unrelated change does not invalidate undo

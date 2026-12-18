@@ -1,3 +1,4 @@
+import { parseExternalMemorySource } from "../../harness/memory/external-memory";
 import { setIcon } from "obsidian";
 import { createOriginButton, createOriginInput, disposeOriginControls } from "../../settings/origin-controls";
 import { applyDeleteButton } from "../../settings/amicro-buttons";
@@ -200,7 +201,13 @@ export function renderMemoryPanel(host: HTMLElement, snapshot: MemoryPageSnapsho
       applyDeleteButton(button(controls, t("忘记", "Forget"), actions.forget, "danger"));
     }
     sourceRow(section(t("来源", "Source")), star.sourceView);
-    if (star.basis === "inferred" && star.reason)
+    if (parseExternalMemorySource(star.source)) {
+      const evidence = section(t("外部转述", "Reported by the external Agent")).createDiv({ cls: "memory-muted" });
+      const missing = t("外部转述已不可用", "External account unavailable");
+      evidence.textContent = t("正在读取…", "Loading…");
+      void (actions.originalQuote?.(star.source) ?? Promise.resolve(missing))
+        .then(text => { evidence.textContent = text; }).catch(() => { evidence.textContent = missing; });
+    } else if (star.basis === "inferred" && star.reason)
       section(t("依据", "Basis")).createDiv({ cls: "memory-muted", text: memoryCorrectionReason(star.reason, language) });
     if (star.profiles.length) {
       const group = section(t("支撑画像", "Profile supported"));

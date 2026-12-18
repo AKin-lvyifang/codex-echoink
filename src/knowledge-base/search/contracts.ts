@@ -60,6 +60,7 @@ export interface BodySearchDocument {
 }
 
 export interface BodySearchRequest {
+  readonly chatRecall?: boolean;
   readonly query?: string;
   readonly queries?: readonly string[];
   readonly kinds?: readonly KnowledgeSearchKind[];
@@ -92,6 +93,10 @@ export interface KnowledgeCandidateSearchAudit {
 }
 
 export interface BodySearchHit {
+  /** Equal-width alternative for external excerpts cut from longer lines. */
+  readonly maskedExcerpt?: string;
+  /** Internal candidate only. UTF-16 offsets relative to the original excerpt. */
+  readonly match?: { start: number; end: number };
   readonly linkCues?: readonly KnowledgeLinkCue[];
   readonly related?: import("../knowledge-relations").KnowledgeRelationPage;
   readonly vaultRelativePath: string;

@@ -95,11 +95,17 @@ export async function runMemoryAssociationTests() {
     const a = await create(f, "甲"), b = await create(f, "乙"); let calls = 0;
     const system = await CognitiveSystem.create({ repository: f.repository, llm: () => ({ call: async input => {
       calls++; if (input.systemPrompt.includes("本次只输出 USER")) return "no_change";
-      const value = JSON.parse(input.userPrompt); return JSON.stringify({ secondaryFacts: [], userProfileItems: [], relatedIds: value.memory.title === a.title ? [b.id] : [] });
+      assert.ok(input.systemPrompt.includes("recallUnless"));
+      const value = JSON.parse(input.userPrompt);
+      return JSON.stringify({ secondaryFacts: [], userProfileItems: [], recallUnless: value.memory.title === a.title ? "他人代办时" : "",
+        relatedIds: value.memory.title === a.title ? [b.id] : [] });
     } }), getDreamConfig: () => ({ enabled: false, runsPerDay: 1 }), registerInterval: () => undefined, now: f.now });
     try {
       const result = await system.engine.runOnce(); assert.equal(result.committed, true, JSON.stringify(result)); assert.equal(result.failedMemoryIds.length, 0);
       const records = (await f.repository.inspect()).records; assert.deepEqual(records.find(record => record.id === a.id)!.related, [b.id]);
+      assert.equal(records.find(record => record.id === a.id)!.recallUnless, "他人代办时");
+      assert.equal(records.find(record => record.id === b.id)!.recallUnless, "");
+      assert.equal(calls, 3, "two existing derivations plus one profile pass");
       const state = await system.dreamStateStore.read();
       for (const record of records) assert.equal(state.processedMemorySources.find(source => source.memoryId === record.id)!.associationRevision, record.revision);
       const previous = calls; assert.equal((await system.engine.runOnce()).processedMemoryIds.length, 0); assert.equal(calls, previous, "legal empty relationships do not cause paid retries");

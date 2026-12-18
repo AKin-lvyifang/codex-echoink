@@ -21,8 +21,8 @@ export function normalizeMobileNoteTarget(value: string): string {
   return path;
 }
 export const mobileNoteWriteKey = (path: string): string => `note_create:${path}`;
-export function mobileMemoryWriteHash(value: Readonly<{ kind: string; title: string; content: string; recallWhen: string; basis: string; pinned?: boolean }>): string {
-  return sha256Hex(JSON.stringify({ kind: value.kind, title: value.title, content: value.content, recallWhen: value.recallWhen, basis: value.basis, ...(value.pinned !== undefined ? { pinned: value.pinned } : {}) }));
+export function mobileMemoryWriteHash(value: Readonly<{ kind: string; title: string; content: string; recallWhen: string; recallUnless?: string; basis: string; pinned?: boolean }>): string {
+  return sha256Hex(JSON.stringify({ kind: value.kind, title: value.title, content: value.content, recallWhen: value.recallWhen, recallUnless: value.recallUnless, basis: value.basis, ...(value.pinned !== undefined ? { pinned: value.pinned } : {}) }));
 }
 export const mobileMemoryWriteKey = (hash: string, targetId?: string): string => `memory_write:${targetId ?? "new"}:${hash}`;
 export const mobileNoteUpdateKey = (path: string, beforeHash: string, requestedHash: string): string => `note_update:${path}:${beforeHash}:${requestedHash}`;

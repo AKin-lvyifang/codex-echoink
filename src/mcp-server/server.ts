@@ -1,3 +1,4 @@
+import type { EchoInkDashboard } from "./dashboard";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -24,16 +25,18 @@ export class EchoInkMcpServer {
   private state: EchoInkMcpServerState = { status: "stopped" };
   private readonly observers = new Set<() => void>();
   private starting: Promise<void> | null = null;
-  constructor(private readonly options: { tools: EchoInkMcpReadTools; access(): McpReadAccess; token(): string; version: string }) {}
+  constructor(private readonly options: { tools: EchoInkMcpReadTools; dashboard?: EchoInkDashboard; access(): McpReadAccess; token(): string; version: string }) {}
   read(): Readonly<EchoInkMcpServerState> { return { ...this.state }; }
   subscribe(callback: () => void): () => void { this.observers.add(callback); return () => this.observers.delete(callback); }
   setupText(): string | null {
     return this.state.status === "running" && this.options.access().enabled && this.options.access().pro
-      ? echoInkMcpSetupText(`http://127.0.0.1:${this.state.port}/mcp`, this.options.token()) : null;
+      ? echoInkMcpSetupText(`http://127.0.0.1:${this.state.port}/mcp`, this.options.token(), this.options.access().memory, this.options.access().writeback === true) : null;
   }
   /** Revocation is synchronous: outstanding reads/connections cannot send data. */
   revoke(): void {
     this.epoch += 1;
+    this.options.dashboard?.revoke();
+    this.options.tools.revoke();
     for (const server of this.active) void server.close().catch(() => undefined);
     this.active.clear();
     for (const socket of this.sockets) socket.destroy();
@@ -91,6 +94,10 @@ export class EchoInkMcpServer {
     const host = request.headers.host;
     const origin = request.headers.origin;
     if (!host || !hosts.has(host) || origin !== undefined && !new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`]).has(origin)) { response.writeHead(403).end(); return; }
+    if (this.options.dashboard && (request.url === "/dashboard" || request.url?.startsWith("/dashboard/"))) {
+      await this.options.dashboard.handle(request, response);
+      return;
+    }
     if (request.url !== "/mcp") { response.writeHead(404).end(); return; }
     if (!tokenMatches(request.headers.authorization, this.options.token())) { response.writeHead(401).end(); return; }
     if (!this.options.access().enabled || !this.options.access().pro) { response.writeHead(403).end(); return; }
@@ -112,11 +119,18 @@ export class EchoInkMcpServer {
     // Only the handshake carries instructions; the notes are read fresh so a revoked memory grant stops them at once.
     const notes = (parsedBody as { method?: unknown } | null)?.method === "initialize" ? await this.options.tools.collaborationNotes().catch(() => null) : null;
     assertRequest();
-    const server = new McpServer({ name: "EchoInk", version: this.options.version }, { capabilities: { tools: { listChanged: true } }, instructions: echoInkMcpInstructions(notes) });
+    const server = new McpServer({ name: "EchoInk", version: this.options.version }, { capabilities: { tools: { listChanged: true } }, instructions: echoInkMcpInstructions(notes, this.options.access().memory, this.options.access().writeback === true) });
     server.server.setRequestHandler(ListToolsRequestSchema, async () => { assertRequest(); return { tools: this.options.tools.list() }; });
     server.server.setRequestHandler(CallToolRequestSchema, async input => {
       const envelope = await this.options.tools.call(input.params.name, input.params.arguments ?? {}, randomUUID(), assertRequest);
       assertRequest();
+      const dashboard = this.options.dashboard;
+      if (dashboard && envelope.ok) {
+        const name = input.params._meta?.["echoink/agentName"] ?? request.headers["x-echoink-agent"];
+        response.once("finish", () => {
+          if (epoch === this.epoch && response.statusCode === 200) dashboard.record(name, input.params.name, envelope);
+        });
+      }
       return { content: [{ type: "text", text: JSON.stringify(envelope) }], isError: !envelope.ok };
     });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });

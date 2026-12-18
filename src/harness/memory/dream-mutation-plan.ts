@@ -9,7 +9,7 @@ import { invalidatedMemoryProductRunIds, productRunIdFromExperienceProfileSource
 import { reconcileSecondaryForParent, serializeSecondaryRecord } from './secondary-memory-core';
 import { canUndoDreamCorrection, emptyDreamCorrectionState, mergeCorrectionState, type DreamCorrectionBatch, type DreamCorrectionEvent } from './dream-correction-core';
 import { type DreamState } from './dream-state-core';
-import type { PersonalMemoryRecord, SecondaryMemoryRecord } from './personal-memory-contracts';
+import { inheritedPinnedAt, type PersonalMemoryRecord, type SecondaryMemoryRecord } from './personal-memory-contracts';
 export interface DreamPlanFile { relativePath: string; content?: string }
 interface ProjectionReconciliation { changes: readonly DreamPlanFile[]; userHash?: string }
 export interface DreamMutationPlanPort {
@@ -148,8 +148,10 @@ export async function planDreamCorrections(deps: DreamMutationPlanPort, current:
         let replacement: PersonalMemoryRecord | undefined;
         if (mutation.action === "correct") {
           replacement = deps.newRecord({ kind: previous.kind, basis: previous.basis, contentOrigin: "dream_correction",
-            title: mutation.title!, content: mutation.content!, recallWhen: mutation.recallWhen!, source: check.source,
+            title: mutation.title!, content: mutation.content!, recallWhen: mutation.recallWhen!,
+            recallUnless: mutation.recallUnless ?? previous.recallUnless, source: check.source,
             targetRevision: revision, supersedes: previous.id, related: previous.related, pinned: previous.pinned,
+            pinnedAt: inheritedPinnedAt(previous),
             scope: previous.scope, asOf: previous.asOf, due: previous.due, remindAt: previous.remindAt, ...mutation.fields });
           records.push(replacement);
           if (mutation.derived) derivedById.set(replacement.id, mutation.derived);

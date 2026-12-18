@@ -17,7 +17,7 @@ import type { KnowledgeAgentReadResult } from "../knowledge-base/knowledge-agent
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 
 export async function runEchoInkMcpServerTests() {
-  const access = { enabled: true, knowledge: true, memory: true, pro: true };
+  const access = { enabled: true, knowledge: true, memory: true, writeback: true, pro: true };
   let scope = "scope-1", memoryCalls = 0, token = "a".repeat(64);
   const syntheticCredential = randomUUID().replaceAll("-", "");
   let waitForRead: (() => Promise<void>) | undefined;
@@ -29,7 +29,9 @@ export async function runEchoInkMcpServerTests() {
     { id: "memory-2", kind: "decision", title: "MEMORY_PRIVATE 无关决定", recallWhen: "无关", summary: "无关", date: "2026-11-02", score: 3, status: "current", basis: "user_stated", sourceSummary: "SOURCE_SUMMARY_INTERNAL", file: "FILE_INTERNAL" }
   ];
   const repository = {
+    proposeExternalMemory: async () => ({ receiptId: "ext_http", status: "pending" }),
     loadFixedContext: async () => { memoryCalls++; await waitForRead?.(); return { user: `# USER\n\n本文件是系统生成的画像。\n\n## 用户明确确认\n\n- 【沟通】MEMORY_PRIVATE_PROFILE 先给结论\n- 【密钥】Authorization: Bearer ${syntheticCredential}\n\n## 系统观察\n\n- 【习惯】OBSERVED_ONLY（系统观察，供参考）\n`, memory: "有限导航", revision: 1 }; },
+    loadStandingSnapshot: async () => ({ ...await repository.loadFixedContext({ memoryMode: "normal" }), pinned: [] }),
     prepareTurnSnapshot: async (request: { includeUnmatchedCandidates?: boolean; preferredCandidateIds?: readonly string[]; selectCandidateIds?(candidates: readonly unknown[]): unknown }) => {
       memoryCalls++;
       if (request.includeUnmatchedCandidates) request.selectCandidateIds?.(memoryCatalog);
@@ -63,13 +65,13 @@ export async function runEchoInkMcpServerTests() {
         }))
       } } };
   const tools = new EchoInkMcpReadTools(ports);
-  assert.deepEqual(normalizeEchoInkMcpServerSettings(null), { enabled: false, knowledge: true, memory: true, token: "", tokenVault: "", port: 0 });
+  assert.deepEqual(normalizeEchoInkMcpServerSettings(null), { enabled: false, knowledge: true, memory: true, writeback: true, token: "", tokenVault: "", bindings: [], port: 0 });
   assert.equal(normalizeEchoInkMcpServerSettings({ knowledge: false }).knowledge, false);
   assert.equal(normalizeEchoInkMcpServerSettings({ knowledge: false }).memory, true);
   assert.equal(normalizeEchoInkMcpServerSettings({ memory: false }).knowledge, true);
   assert.equal(normalizeEchoInkMcpServerSettings({ memory: false }).memory, false);
   assert.deepEqual(normalizeEchoInkMcpServerSettings({ knowledge: true, memory: true }), normalizeEchoInkMcpServerSettings({}));
-  assert.equal(tools.list().length, 7); assert.equal(tools.list()[0].name, "get_context");
+  assert.ok(tools.list().some(tool => tool.name === "get_standing_memory")); assert.equal(tools.list()[0].name, "get_context");
   assert.ok(!new EchoInkMcpReadTools({ ...ports, context: undefined }).list().some(tool => tool.name === "get_context"), "hosts without the context pack do not publish it");
   // get_context: judged pack, one decision turn for both judgments, no in-app recall statistics.
   type Pack = { mode: string; reason?: string; quotaResetAt?: string; profile?: string; memoryNavigation?: string; memories?: { selection: string; items: Array<{ id: string }> }; notes?: { selection: string; items: Array<{ vaultRelativePath: string; excerpt: string }> } };
@@ -116,6 +118,7 @@ export async function runEchoInkMcpServerTests() {
   assert.equal(timedOut.data.mode, "self_serve");
   assert.equal(timedOut.data.reason, "knowledge_search_timeout");
   assert.equal(timedOut.envelope.truncated, true);
+  assert.deepEqual(timedOut.data.memories?.items.map(item => item.id), ["memory-1"], "a note timeout preserves judged memory");
   noteSearchTimedOut = false;
   const recovered = await pack("turn-note-ready");
   assert.equal(recovered.data.mode, "judged");
@@ -125,6 +128,37 @@ export async function runEchoInkMcpServerTests() {
   access.memory = false; const beforePack = memoryCalls; const knowledgeOnly = await pack("turn-knowledge-only");
   assert.equal(knowledgeOnly.data.mode, "judged"); assert.equal(knowledgeOnly.data.profile, undefined); assert.equal(knowledgeOnly.data.memories, undefined);
   assert.ok(!JSON.stringify(knowledgeOnly.envelope).includes("MEMORY_PRIVATE")); assert.equal(memoryCalls, beforePack); access.memory = true;
+  // Check both arrivals before releasing either judgment. Serial implementations cannot pass.
+  const realMemory = decisions.judgeMemory, realNotes = decisions.judgeKnowledge;
+  const gate = Promise.withResolvers<void>();
+  let arrivals = 0;
+  const arrive = async () => { if (++arrivals === 2) gate.resolve(); await gate.promise; };
+  decisions.judgeMemory = async input => { await arrive(); return realMemory(input); };
+  decisions.judgeKnowledge = async input => { await arrive(); return realNotes(input); };
+  const concurrent = await pack("overlap", { task: "双路并行" });
+  assert.equal(arrivals, 2);
+  assert.equal(concurrent.data.mode, "judged");
+  assert.equal(judgment.memoryTurns.at(-1), "overlap");
+  assert.equal(judgment.knowledgeTurns.at(-1), "overlap");
+  decisions.judgeMemory = realMemory; decisions.judgeKnowledge = realNotes;
+  const prepare = repository.prepareTurnSnapshot;
+  repository.prepareTurnSnapshot = async () => { throw new Error("synthetic read failure"); };
+  const memoryError = await pack("memory-read-failed", { task: "读取失败" });
+  assert.equal((memoryError.data.memories as any).status, "failed");
+  assert.equal(memoryError.data.notes?.items.length, 1);
+  repository.prepareTurnSnapshot = prepare;
+  const read = ports.knowledge.read;
+  ports.knowledge.read = async () => { throw Object.assign(new Error(), { code: "source_changed" }); };
+  const stale = await pack("read-changed", { task: "资料改动" });
+  assert.deepEqual(stale.data.notes?.items, []);
+  assert.ok((stale.data.notes as any).reasons.includes("source_changed"));
+  assert.equal(stale.data.memories?.items.length, 1);
+  ports.knowledge.read = read;
+  assert.equal((await pack("read-new", { task: "资料改动" })).data.notes?.items.length, 1);
+  decisions.judgeKnowledge = async input => { tools.invalidateContext(); return realNotes(input); };
+  await pack("expired-while-reading", { task: "期间失效" });
+  decisions.judgeKnowledge = realNotes;
+  assert.equal(cache.packs.size, 0, "an older in-flight response cannot repopulate invalidated results");
   // Saveable collaboration block: user-confirmed lines only, versioned by content.
   const notes = (await tools.collaborationNotes())!;
   assert.ok(notes.text.includes("【沟通】")); for (const excluded of [syntheticCredential, "系统生成", "OBSERVED_ONLY"]) assert.ok(!notes.text.includes(excluded), excluded);
@@ -148,7 +182,7 @@ export async function runEchoInkMcpServerTests() {
   assert.equal((await exploreConcept(ports.knowledge, { name: "别名" })).references.length, 1);
   access.memory = false; const beforeMemory = memoryCalls;
   assert.deepEqual(tools.list().map(tool => tool.name), ["get_context", "explore_concept", "search_knowledge", "read_note"]); assert.equal(await tools.collaborationNotes(), null);
-  for (const name of ["get_user_profile", "search_memory", "read_memory"]) assert.equal((await tools.call(name, { query: "x", id: "x" }, "denied")).error?.code, "permission_denied");
+  for (const name of ["get_standing_memory", "get_user_profile", "search_memory", "read_memory"]) assert.equal((await tools.call(name, { query: "x", id: "x" }, "denied")).error?.code, "permission_denied");
   const concept = await tools.call("explore_concept", { name: "概念" }, "concept-no-memory");
   assert.equal(concept.ok, true); assert.ok(!JSON.stringify(concept).includes("MEMORY_PRIVATE")); assert.equal(memoryCalls, beforeMemory);
   access.memory = true;
@@ -177,23 +211,31 @@ export async function runEchoInkMcpServerTests() {
     assert.equal(initialize.status, 200, JSON.stringify(initialize)); assert.ok(JSON.stringify(initialize.value).includes("get_context"));
     // Memory is revoked at this point: the handshake must not carry profile lines until it is shared again.
     assert.ok(!JSON.stringify(initialize.value).includes("MEMORY_PRIVATE"), "no notes without the memory grant");
-    access.memory = true; const shared = JSON.stringify((await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } })).value); access.memory = false;
+    assert.ok(!JSON.stringify(initialize.value).includes("get_standing_memory"));
+    assert.ok(!server.setupText()?.includes("standingVersion"));
+    assert.ok(!JSON.stringify(initialize.value).includes("propose_memory"));
+    access.memory = true;
+    assert.ok(server.setupText()?.includes("不写 soul.md") && server.setupText()?.includes("get_standing_memory"));
+    const shared = JSON.stringify((await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } })).value); access.memory = false;
+    assert.ok(shared.includes("propose_memory") && !shared.includes("read-only access"));
     assert.ok(shared.includes("【沟通】"), "the handshake carries the collaboration notes"); assert.ok(!shared.includes(syntheticCredential));
-    assert.ok(shared.includes("echoink-collaboration") && shared.includes("Ask the user first") && !shared.includes("OBSERVED_ONLY"));
+    assert.ok(shared.includes("get_standing_memory") && shared.includes("standingVersion") && shared.includes("echoink-collaboration") && shared.includes("Ask the user first") && !shared.includes("OBSERVED_ONLY"));
     assert.equal((await rpc("tools/list", {}, { token: "wrong" })).status, 401);
     assert.equal((await rpc("tools/list", {}, { host: `evil.example:${port}` })).status, 403);
     assert.equal((await rpc("tools/list", {}, { origin: "https://evil.example" })).status, 403);
     const discovery = await rpc("tools/list"); assert.equal(discovery.status, 200); assert.ok(!JSON.stringify(discovery.value).includes('"name":"search_memory"'));
     const toolArguments = {
-      get_context: { task: "概念" }, get_user_profile: {}, search_memory: { query: "概念" }, read_memory: { id: "memory-1" },
+      get_context: { task: "概念" }, get_standing_memory: {}, get_user_profile: {}, search_memory: { query: "概念" }, read_memory: { id: "memory-1" },
+      propose_memory: { agentName: "agent", content: "偏好短句", evidence: "我一直喜欢短句" },
       explore_concept: { name: "概念" }, search_knowledge: { query: "概念" },
       read_note: { vaultRelativePath: snapshot.vaultRelativePath, expectedContentRevision: snapshot.contentRevision }
     };
-    const assertHttpGrants = async (knowledge: boolean, memory: boolean) => {
-      Object.assign(access, { knowledge, memory }); server.revoke();
+    const assertHttpGrants = async (knowledge: boolean, memory: boolean, writeback = true) => {
+      Object.assign(access, { knowledge, memory, writeback }); server.revoke();
+      assert.equal(server.setupText()?.includes("propose_memory"), memory && writeback);
       const listed = await rpc("tools/list"); assert.equal(listed.status, 200);
       const names = (listed.value.result as { tools: Array<{ name: string }> }).tools.map(tool => tool.name);
-      const expected = [...knowledge || memory ? ["get_context"] : [], ...memory ? ["get_user_profile", "search_memory", "read_memory"] : [], ...knowledge ? ["explore_concept", "search_knowledge", "read_note"] : []];
+      const expected = [...knowledge || memory ? ["get_context"] : [], ...memory ? ["get_standing_memory", "get_user_profile", "search_memory", "read_memory"] : [], ...memory && writeback ? ["propose_memory"] : [], ...knowledge ? ["explore_concept", "search_knowledge", "read_note"] : []];
       assert.deepEqual(names, expected, "HTTP discovery follows both saved grant switches");
       for (const [name, args] of Object.entries(toolArguments)) {
         const called = await rpc("tools/call", { name, arguments: args }); assert.equal(called.status, 200);
@@ -205,6 +247,7 @@ export async function runEchoInkMcpServerTests() {
       }
     };
     await assertHttpGrants(true, true);
+    await assertHttpGrants(true, true, false);
     await assertHttpGrants(false, true);
     await assertHttpGrants(false, false);
     await assertHttpGrants(true, false);
@@ -247,5 +290,5 @@ export async function runEchoInkMcpServerTests() {
     assert.equal(next.items[0].direction, "incoming"); assert.equal(next.items[0].source.vaultRelativePath, "B.md");
     const alias = await conceptPort.candidates("A"); assert.deepEqual(alias, ["A.md"]);
   } finally { body.dispose(); }
-  console.log("EchoInk MCP: seven tools; get_context judged/self_serve (quota, off, unavailable, failed) with single-turn charging and no recall statistics; handshake collaboration notes; missing/explicit-false grants; HTTP grant toggle discovery/calls; non-PRO start denial; auth discovery/call/egress; memory-off isolation; in-flight revocation; scope/version boundaries; redaction; HTTP token/Host/Origin; port collision/reload/two Vault instances; membership expiry; in-app concept/Plan/reading records: PASS");
+  console.log("EchoInk MCP: grant-aware standing memory; get_context judged/self_serve (quota, off, unavailable, failed) with single-turn charging and no recall statistics; handshake collaboration notes; missing/explicit-false grants; HTTP grant toggle discovery/calls; non-PRO start denial; auth discovery/call/egress; memory-off isolation; in-flight revocation; scope/version boundaries; redaction; HTTP token/Host/Origin; port collision/reload/two Vault instances; membership expiry; in-app concept/Plan/reading records: PASS");
 }

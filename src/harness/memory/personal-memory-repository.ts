@@ -1,5 +1,8 @@
+import { checkProposalLimits, cleanProposal, EXTERNAL_INBOX, externalMemorySource, normalizedProposalText, parseExternalInbox,
+  parseExternalMemorySource, retireProposal, type ExternalProposal, type ExternalProposalView, type ProposalDecision, type ProposalReceipt } from "./external-memory";
+import { redactDecisionText } from "../../security/local-secrets";
 import { mapBatches } from "../../core/map-batches";
-import { planMemoryAssociations } from './memory-association-plan';
+import { advanceMemoryUsageRevision, planMemoryAssociations } from './memory-association-plan';
 import { planControlledProjectionSources, planDreamCorrections, planUndoDreamCorrection } from './dream-mutation-plan';
 import { PersonalMemoryAccessError } from './personal-memory-error';
 export { PersonalMemoryAccessError } from './personal-memory-error';
@@ -7,7 +10,7 @@ import { prepareMemoryTurnSearch, bestSecondaryScores, searchItemIdentity, summa
 import { DreamStateStore, DREAM_STATE_RELATIVE_PATH, parseDreamState } from "./dream-state";
 import { emptyDreamCorrectionState, type DreamCorrectionBatch } from "./dream-correction-core";
 import { type MemoryAssociationJudgment, type MemoryAssociationOrigin } from "./memory-association";
-import { normalizeRelatedIds, renderCanonicalMemoryExport, serializeCanonicalMemoryRecord, parseCanonicalMemoryRecord, CanonicalMemoryFormatError, PersonalMemoryIdentityMismatchError, parseCanonicalMemoryManifest } from "./personal-memory-core";
+import { patchMemoryHeader, validRecallUnless, recallUnlessFields, normalizeRelatedIds, renderCanonicalMemoryExport, serializeCanonicalMemoryRecord, parseCanonicalMemoryRecord, CanonicalMemoryFormatError, PersonalMemoryIdentityMismatchError, parseCanonicalMemoryManifest } from "./personal-memory-core";
 import { renderPersonalMemoryOverview as renderOverview } from "./mobile-profile-protocol";
 import { getDesktopCrypto } from "../../platform/desktop-crypto";
 import { getDesktopFs, getDesktopFsPromises } from "../../platform/desktop-filesystem";
@@ -15,6 +18,7 @@ import { getDesktopPath } from "../../platform/desktop-paths";
 
 import {
   PERSONAL_MEMORY_SCHEMA,
+  inheritedPinnedAt,
   isPersonalMemoryKind,
   isPersonalMemoryBasis,
   isPersonalMemoryContentOrigin,
@@ -135,7 +139,7 @@ export interface PersonalMemoryRepositoryOptions {
 }
 
 interface CognitiveUpdateInput {
-  readonly associationUpdates?: readonly Readonly<{ id: string; expectedRevision: number; relatedIds: readonly string[] }>[];
+  readonly associationUpdates?: readonly Readonly<{ id: string; expectedRevision: number; relatedIds: readonly string[]; recallUnless?: string }>[];
   readonly userContent?: string;
   readonly secondaryRecords: readonly SecondaryMemoryRecord[];
   readonly extraChanges: readonly Readonly<{ relativePath: string; content?: string }>[];
@@ -240,7 +244,7 @@ export interface PersonalMemoryTurnSnapshot {
 }
 
 export type PersonalMemoryTurnCatalogCandidate = Pick<PersonalMemorySearchItem,
-  "id" | "kind" | "status" | "title" | "recallWhen" | "summary" | "date" | "basis" | "sourceSummary" | "scope" | "score"
+  "id" | "kind" | "status" | "title" | "recallWhen" | "recallUnless" | "summary" | "date" | "basis" | "sourceSummary" | "scope" | "score"
   | "contentOrigin" | "asOf" | "supersedes" | "supersededRecord" | "revision" | "file" | "daysAgo" | "due" | "overdue" | "recallReason" | "relatedFrom"
 > & Readonly<{
   /** Runtime-only lifecycle signal for directory admission; never serialized or indexed. */
@@ -602,6 +606,108 @@ export class PersonalMemoryRepository {
     }
   }
 
+  /** The upgrade todo is synchronous and must not scan the Vault while rendering. */
+  pendingRecallUnless(): number {
+    return this.manifestCache?.records.filter(record => record.status === "current" && record.recallUnless === undefined).length ?? 0;
+  }
+
+  async missingRecallUnlessIds(): Promise<string[]> {
+    await this.initialize();
+    return this.withMutation(async () => {
+      await this.refreshPrimaryCachesBeforeWrite();
+      return (await this.readManifest()).records
+        .filter(record => record.status === "current" && record.recallUnless === undefined).map(record => record.id);
+    });
+  }
+
+  /** Keep model latency outside the mutation lane. Recheck the exact raw file, including its whitespace, on commit. */
+  async fillRecallUnless(id: string, taskId: string, generate: (record: PersonalMemoryRecord) => Promise<string>, check: () => void): Promise<void> {
+    const draftPath = `shared-user/.runtime/recall-unless-${assertSafeId(id)}.json`;
+    const draftFile = this.absoluteFromRelative(draftPath);
+    const conflict = () => new PersonalMemoryAccessError("revision_conflict", "Memory changed during optimization");
+    await this.initialize();
+    const source = await this.withMutation(async () => {
+      check();
+      await this.refreshPrimaryCachesBeforeWrite();
+      const manifest = await this.readManifest();
+      const row = manifest.records.find(record => record.id === id);
+      if (!row || row.status !== "current" || row.recallUnless !== undefined) return;
+      const file = this.absoluteFromRelative(row.file);
+      await this.assertManagedPathsSafe([file, draftFile, this.layout.dreamState]);
+      const bytes = await readFile(file);
+      const raw = bytes.toString("utf8");
+      if (!bytes.equals(Buffer.from(raw, "utf8"))) throw new Error("Invalid UTF-8 memory");
+      const record = parseRecord(raw, row.file);
+      if (stableJson(recordMetadata(record)) !== stableJson(row)) throw conflict();
+      const hash = contentHash(raw);
+      const draft = await readJsonOrNull<{ id: string; taskId: string; hash: string; recallUnless: string }>(draftFile);
+      if (draft && draft.taskId === taskId && draft.hash !== hash) throw conflict();
+      const saved = draft?.id === id && draft.hash === hash && validRecallUnless(draft.recallUnless) ? draft.recallUnless : undefined;
+      return { file, record, raw, hash, saved };
+    });
+    if (!source) return;
+    const { record, raw, file, hash, saved } = source;
+    const recallUnless = saved ?? await generate(record);
+    if (!validRecallUnless(recallUnless)) throw new Error("Invalid recallUnless");
+    if (saved === undefined) {
+      // Persist the successful answer even when a pause arrived during generation.
+      await this.withMutation(async () => {
+        await this.assertManagedPathsSafe([file, draftFile]);
+        if (contentHash(await readFile(file, "utf8")) !== hash) throw conflict();
+        await atomicWrite(draftFile, jsonText({ id, taskId, hash, recallUnless }));
+      });
+    }
+    check();
+    await new DreamStateStore(this.layout.root).transaction(async state => this.withMutation(async () => {
+      check();
+      await this.refreshPrimaryCachesBeforeWrite();
+      const manifest = await this.readManifest();
+      const row = manifest.records.find(item => item.id === id);
+      if (!row || stableJson(recordMetadata(record)) !== stableJson(row)) throw conflict();
+      const revision = manifest.revision + 1;
+      const text = patchMemoryHeader(raw, revision, { recallUnless });
+      const updated = parseRecord(text, record.file);
+      if (stableJson(updated) !== stableJson({ ...record, revision, recallUnless })) throw conflict();
+      const records = (await this.readAllRecords(manifest)).map(item => item.id === id ? updated : item);
+      const next = cloneManifest(manifest);
+      next.revision = revision;
+      next.updatedAt = this.now();
+      next.records = records.map(recordMetadata);
+      const advanced = advanceMemoryUsageRevision(state, record, revision);
+      const extra: TransactionChange[] = [{ relativePath: record.file, content: text }, { relativePath: draftPath }];
+      if (advanced !== state) extra.push({ relativePath: DREAM_STATE_RELATIVE_PATH, content: jsonText(advanced) });
+      const changes = await this.stateChanges(next, records, extra,
+        { type: "cognitive_update", detail: "memory-usage", revision, at: next.updatedAt, recordId: id });
+      await this.runTransaction("memory-usage", manifest.revision, revision, changes, async () => {
+        if (contentHash(await readFile(file, "utf8")) !== hash) throw conflict();
+        check();
+      });
+      return { state: advanced, result: undefined };
+    }));
+  }
+
+  /** A warm snapshot enters withMutation immediately. Its transaction check also
+   * guards any pending directory refresh, so do not scan both queues twice. */
+  private async prepareSnapshotRead(): Promise<void> {
+    if (!this.initialization) { await this.initialize(); return; }
+    await this.initialization;
+    await this.consumePendingSourceDirectoryRefresh();
+  }
+
+  /** Read only the visible profile and active pins in one mutation lane. No history, activity writes or sources. */
+  async loadStandingSnapshot() {
+    await this.prepareSnapshotRead();
+    return this.withMutation(async () => {
+      const manifest = this.manifestCache ?? await this.readManifest();
+      const { revision, user } = await this.loadFixedContextSnapshot(manifest, "normal");
+      const pinned = await Promise.all(manifest.records.filter(row => row.status === "current" && row.pinned).map(async row => {
+        const { id, title, content, pinnedAt, date } = await this.readRecord(row);
+        return Object.freeze({ id, title, content, pinnedAt, date });
+      }));
+      return Object.freeze({ revision, user, pinned: Object.freeze(pinned) });
+    });
+  }
+
   async loadFixedContext(input: Readonly<{
     memoryMode: "normal" | "no_memory";
   }>): Promise<Readonly<{
@@ -653,9 +759,9 @@ export class PersonalMemoryRepository {
       }
       this.assertRecallRuntime(runtime);
     }
-    await this.initialize();
+    await this.prepareSnapshotRead();
     return await this.withMutation(async () => {
-      const manifest = await this.readManifest();
+      const manifest = this.manifestCache ?? await this.readManifest();
       const fixed = await this.loadFixedContextSnapshot(manifest, input.memoryMode);
       const core = input.memoryMode === "normal" ? await Promise.all(manifest.records.filter(record => record.status === "current" && record.pinned).map(async metadata => {
         const record = await this.readRecord(metadata);
@@ -964,6 +1070,7 @@ export class PersonalMemoryRepository {
         kind: record.kind,
         title: record.title,
         recallWhen: record.recallWhen,
+        ...recallUnlessFields(record.recallUnless),
         summary: summarize(full.content),
         date: record.date,
         ...searchItemIdentity(full),
@@ -1418,6 +1525,7 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
       status: record.status,
       title: record.title,
       recallWhen: record.recallWhen,
+      ...recallUnlessFields(record.recallUnless),
       date: record.date,
       basis: record.basis,
       sourceSummary: summarizeSource(record.source),
@@ -1780,6 +1888,7 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
     title: string;
     content: string;
     recallWhen: string;
+    recallUnless?: string;
     reason: string;
     expectedRevision: number;
   }>): Promise<Readonly<PersonalMemoryWriteResult>> {
@@ -1810,6 +1919,7 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
           title: input.title,
           content: input.content,
           recallWhen: input.recallWhen,
+          recallUnless: input.recallUnless,
           basis: "explicit",
           contentOrigin: "user_edit",
           reason: input.reason,
@@ -1920,7 +2030,9 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
   private async setPinnedRecord(manifest: PersonalMemoryManifest, records: PersonalMemoryRecord[], id: string, pinned: boolean): Promise<PersonalMemoryWriteResult> {
     const previous = records.find(record => record.id === id && record.status === "current");
     if (!previous) throw new PersonalMemoryAccessError("not_found", "该记忆已不存在。请刷新记忆列表后重试。");
-    const revision = manifest.revision + 1, record = Object.freeze({ ...previous, pinned, revision });
+    const revision = manifest.revision + 1;
+    const pinnedAt = pinned ? previous.pinned ? previous.pinnedAt : this.now() : undefined;
+    const record = Object.freeze({ ...previous, pinned, pinnedAt, revision });
     const all = records.map(item => item.id === id ? record : item);
     assertMemoryPinLimit(all);
     const next = cloneManifest(manifest); next.revision = revision; next.updatedAt = this.now(); next.records = all.map(recordMetadata);
@@ -1937,6 +2049,127 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
     });
   }
 
+  /** Separate from the bounded internal experience inbox. All mutations share the Vault lane. */
+  private async externalInbox(manifest?: PersonalMemoryManifest): Promise<ExternalProposal[]> {
+    const file = this.absoluteFromRelative(EXTERNAL_INBOX);
+    await this.assertManagedPathsSafe([file]);
+    if (!await pathExists(file)) return [];
+    const rows = parseExternalInbox(await readFile(file, "utf8"));
+    // A mobile forget can advance the manifest without touching this desktop-only file.
+    const forgotten = new Set((manifest ?? await this.readManifestFromDisk()).tombstones.map(row => row.recordId));
+    for (const row of rows) if (row.memoryId && forgotten.has(row.memoryId)) retireProposal(row, "forgotten");
+    return rows;
+  }
+
+  private inboxChange(proposals: ExternalProposal[]) {
+    return { relativePath: EXTERNAL_INBOX, content: jsonText({ schemaVersion: 1, proposals }) };
+  }
+
+  async proposeExternalMemory(args: Record<string, unknown>, guard: () => void, token?: string): Promise<ProposalReceipt> {
+    guard();
+    const proposal = cleanProposal(args, token);
+    const key = ["external-mcp", this.vaultId, proposal.agentName.toLowerCase(), normalizedProposalText(proposal.content)];
+    const receiptId = "ext_" + contentHash(JSON.stringify(key)).slice(0, 32);
+    await this.initialize();
+    return this.withMutation(async () => {
+      guard();
+      const manifest = await this.readManifestFromDisk();
+      const rows = await this.externalInbox(manifest);
+      const duplicate = rows.find(row => row.receiptId === receiptId);
+      if (duplicate) return { receiptId, status: duplicate.status };
+      // The record itself also identifies its receipt after restoring a memory backup.
+      if (manifest.records.some(record => parseExternalMemorySource(record.source)?.receiptId === receiptId))
+        return { receiptId, status: "accepted" };
+      const createdAt = this.now();
+      checkProposalLimits(rows, createdAt);
+      rows.push({ ...proposal, receiptId, createdAt, status: "pending" });
+      await atomicWrite(this.absoluteFromRelative(EXTERNAL_INBOX), this.inboxChange(rows).content, guard);
+      return { receiptId, status: "pending" };
+    });
+  }
+
+  /** Local status page only. Evidence stays out of the list and all MCP read tools. */
+  async listExternalMemoryProposals(): Promise<ExternalProposalView[]> {
+    await this.initialize();
+    return this.withMutation(async () => (await this.externalInbox()).map(row => ({
+      receiptId: row.receiptId, agentName: redactDecisionText(row.agentName), createdAt: row.createdAt,
+      status: row.status, content: redactDecisionText(row.content), ...(row.memoryId ? { memoryId: row.memoryId } : {})
+    })));
+  }
+
+  async revokeExternalMemoryProposal(receiptId: string, assertAccess?: () => void): Promise<boolean> {
+    await this.initialize();
+    return this.withMutation(async () => {
+      const rows = await this.externalInbox();
+      const row = rows.find(item => item.receiptId === receiptId);
+      if (row?.status !== "pending") return false;
+      assertAccess?.();
+      retireProposal(row, "revoked");
+      await atomicWrite(this.absoluteFromRelative(EXTERNAL_INBOX), this.inboxChange(rows).content);
+      return true;
+    });
+  }
+
+  async externalMemoryEvidence(source: string): Promise<string | undefined> {
+    const external = parseExternalMemorySource(source);
+    if (!external) return;
+    await this.initialize();
+    return this.withMutation(async () => {
+      const row = (await this.externalInbox()).find(item => item.receiptId === external.receiptId && item.status === "accepted");
+      return row && redactDecisionText(row.evidence);
+    });
+  }
+
+  /** Dream reads one receipt just before judgment, in case another one was revoked while waiting. */
+  async externalProposalSnapshot(receiptId: string) {
+    await this.initialize();
+    return this.withMutation(async () => {
+      await this.refreshPrimaryCachesBeforeWrite();
+      const manifest = await this.readManifest();
+      const proposal = (await this.externalInbox(manifest)).find(row => row.receiptId === receiptId && row.status === "pending");
+      if (!proposal) return;
+      return { proposal, revision: manifest.revision, records: await this.readAllRecords(manifest) };
+    });
+  }
+
+  async commitExternalProposal(proposal: ExternalProposal, revision: number, decision: ProposalDecision, signal: AbortSignal): Promise<boolean> {
+    await this.initialize();
+    return this.withMutation(async () => {
+      signal.throwIfAborted();
+      await this.refreshPrimaryCachesBeforeWrite();
+      const manifest = await this.readManifest();
+      if (manifest.revision !== revision) return false;
+      const rows = await this.externalInbox(manifest);
+      const row = rows.find(item => item.receiptId === proposal.receiptId);
+      if (row?.status !== "pending" || stableJson(row) !== stableJson(proposal)) return false;
+      const records = await this.readAllRecordsFromDisk(manifest);
+      const existing = records.find(item => item.status === "current" &&
+        (parseExternalMemorySource(item.source)?.receiptId === row.receiptId ||
+         normalizedProposalText(item.content) === normalizedProposalText(row.content)));
+      const id = existing?.id ?? (decision.action === "link" ? decision.memoryId : undefined);
+      if (decision.action === "link" || existing) {
+        if (!id || !records.some(item => item.status === "current" && item.id === id)) return false;
+        row.status = "linked";
+        row.memoryId = id;
+        row.evidence = "";
+      } else if (decision.action === "review") {
+        row.status = "needs_review";
+      } else {
+        await this.assertFixedFilesMatchManifest(manifest);
+        const record = this.newRecord({
+          ...decision, content: row.content, targetRevision: revision + 1,
+          source: externalMemorySource(row), basis: "observed", contentOrigin: "quotation", pinned: false
+        });
+        row.status = "accepted";
+        row.memoryId = record.id;
+        await this.commitCreatedRecord(manifest, records, record, {}, this.inboxChange(rows), signal);
+        return true;
+      }
+      await atomicWrite(this.absoluteFromRelative(EXTERNAL_INBOX), this.inboxChange(rows).content, () => signal.throwIfAborted());
+      return true;
+    });
+  }
+
   private async createRecord(
     manifest: PersonalMemoryManifest,
     records: PersonalMemoryRecord[],
@@ -1944,7 +2177,15 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
     runtime: Readonly<PersonalMemoryRuntimeContext>
   ): Promise<Readonly<PersonalMemoryWriteResult>> {
     const targetRevision = manifest.revision + 1;
-    const record = this.newRecord({ ...request, targetRevision, source: runtimeSource(runtime) });
+    const record = this.newRecord({ ...request, pinnedAt: request.pinned ? this.now() : undefined, targetRevision, source: runtimeSource(runtime) });
+    return this.commitCreatedRecord(manifest, records, record, runtimeAuditLink(runtime));
+  }
+
+  private async commitCreatedRecord(
+    manifest: PersonalMemoryManifest, records: PersonalMemoryRecord[], record: PersonalMemoryRecord,
+    auditLink: Readonly<{ toolCallId?: string }>, receipt?: TransactionChange, signal?: AbortSignal
+  ): Promise<Readonly<PersonalMemoryWriteResult>> {
+    const targetRevision = record.revision;
     if (manifest.records.some((item) => item.id === record.id)) {
       throw new PersonalMemoryAccessError("revision_conflict", `Memory id ${record.id} already exists`);
     }
@@ -1954,16 +2195,20 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
     next.records.push(recordMetadata(record));
     const allRecords = [...records, record];
     assertMemoryPinLimit(allRecords);
-    const changes = await this.stateChanges(next, allRecords, [{ relativePath: record.file, content: serializeRecord(record) }], {
+    const changes = await this.stateChanges(next, allRecords, [
+      { relativePath: record.file, content: serializeRecord(record) }, ...(receipt ? [receipt] : [])
+    ], {
       type: "created",
       revision: targetRevision,
       at: this.now(),
       recordId: record.id,
       source: record.source,
-      ...runtimeAuditLink(runtime)
+      ...auditLink
     });
-    await this.runTransaction("create", manifest.revision, targetRevision, changes);
-    this.notifyMemoryCommitted("create", record.id, targetRevision);
+    await this.runTransaction(receipt ? "external-create" : "create", manifest.revision, targetRevision, changes,
+      signal ? async () => signal.throwIfAborted() : undefined);
+    // External reports must never enter the internal profile/experience queue.
+    if (!receipt) this.notifyMemoryCommitted("create", record.id, targetRevision);
     return Object.freeze({ revision: targetRevision, record });
   }
 
@@ -2009,7 +2254,8 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
       targetRevision,
       source,
       supersedes: previous.id,
-      pinned: previous.pinned, related: previous.related
+      recallUnless: request.recallUnless ?? previous.recallUnless,
+      pinned: previous.pinned, pinnedAt: inheritedPinnedAt(previous), related: previous.related
     });
     const allRecords = records.map((record) => record.id === previous.id ? superseded : record).concat(replacement);
     const next = cloneManifest(manifest);
@@ -2228,7 +2474,8 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
           targetRevision,
           source,
           reason: "profile_update",
-          pinned: target?.pinned, related: target?.related,
+          recallUnless: target?.recallUnless,
+          pinned: target?.pinned, pinnedAt: inheritedPinnedAt(target), related: target?.related,
           ...(target ? { supersedes: target.id } : {})
         });
     if (!reusesExisting && manifest.records.some((item) => item.id === record.id)) {
@@ -2421,7 +2668,11 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
         ...(projection.userHash ? { user: projection.userHash } : {})
       };
     }
+    const proposals = await this.externalInbox(manifest);
+    const linked = proposals.filter(row => row.memoryId === targetId);
+    for (const row of linked) retireProposal(row, "forgotten");
     const changes = await this.stateChanges(next, remaining, [
+      ...(linked.length ? [this.inboxChange(proposals)] : []),
       { relativePath: backupFile, content: serializeRecord(target) },
       { relativePath: target.file },
       ...lifecycle.files,
@@ -2444,9 +2695,11 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
   private newRecord(input: Readonly<{
     kind: PersonalMemoryKind;
     pinned?: boolean;
+    pinnedAt?: number;
     title: string;
     content: string;
     recallWhen?: string;
+    recallUnless?: string;
     basis: PersonalMemoryBasis;
     targetRevision: number;
     source: string;
@@ -2466,12 +2719,14 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
       kind: input.kind,
       status: "current",
       ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+      ...(input.pinned ? { pinnedAt: input.pinnedAt ?? this.now() } : {}),
       date: isoDate(this.now()),
       source: input.source,
       basis: input.basis,
       ...(input.contentOrigin ? { contentOrigin: input.contentOrigin } : {}),
       title: cleanRequired(input.title, "title", 200),
       recallWhen: cleanRequired(input.recallWhen ?? input.title, "recall_when", 500),
+      ...recallUnlessFields(input.recallUnless),
       content: cleanRequired(input.content, "content", MAX_RECORD_CONTENT_CHARS),
       ...(cleanOptional(input.scope, "scope", 240) ? { scope: cleanOptional(input.scope, "scope", 240)! } : {}),
       ...(input.asOf ? { asOf: validateDate(input.asOf, "as_of") } : {}),
@@ -3080,7 +3335,8 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
     operation: string,
     baseRevision: number,
     targetRevision: number,
-    changes: readonly TransactionChange[]
+    changes: readonly TransactionChange[],
+    beforeApply?: () => Promise<void>
   ): Promise<void> {
     const currentManifest = await this.readManifestFromDisk();
     assertExpectedRevision(currentManifest, baseRevision);
@@ -3114,6 +3370,14 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
       entries
     };
     await atomicWrite(path.join(transactionRoot, "plan.json"), jsonText(plan));
+    if (beforeApply) {
+      try { await beforeApply(); }
+      catch (error) {
+        // Nothing has been applied. Rolling back here could overwrite a later user edit.
+        await rm(transactionRoot, { recursive: true, force: true });
+        throw error;
+      }
+    }
     await atomicWrite(path.join(transactionRoot, "state"), "applying\n");
     let simulatedCrash = false;
     try {
@@ -3479,10 +3743,16 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
 
   private async assertNoMobileTransactions(): Promise<void> {
     const directory = path.join(this.layout.runtime, "mobile-transactions");
-    if (await pathExists(directory)) for (const entry of await readdir(directory, { withFileTypes: true })) {
+    // Every snapshot checks both queues. Read them directly without separate existence probes.
+    const entries = (dir: string) => readdir(dir, { withFileTypes: true }).catch((error: unknown) => {
+      if (isFileSystemErrorCode(error, "ENOENT")) return [];
+      throw error;
+    });
+    const [mobile, local] = await Promise.all([entries(directory), entries(this.layout.transactions)]);
+    for (const entry of mobile) {
       if (entry.isDirectory() && (await readTextOrEmpty(path.join(directory, entry.name, "state"))).trim() !== "committed") throw new PersonalMemoryAccessError("revision_conflict", "Mobile Memory transaction is pending; desktop did not read or alter half-written data");
     }
-    if (await pathExists(this.layout.transactions)) for (const entry of await readdir(this.layout.transactions, { withFileTypes: true })) {
+    for (const entry of local) {
       if (!entry.isDirectory()) continue;
       if (entry.name.startsWith("txn_mobile_")) throw new PersonalMemoryAccessError("revision_conflict", "Legacy Mobile Memory transaction requires its owner recovery");
       const plan = await readJsonOrNull<Record<string, unknown>>(path.join(this.layout.transactions, entry.name, "plan.json"));
@@ -3520,6 +3790,7 @@ interface PrimaryCreateSemantics {
   readonly title: string;
   readonly content: string;
   readonly recallWhen: string;
+  readonly recallUnless?: string;
   readonly basis: PersonalMemoryBasis;
   readonly contentOrigin: PersonalMemoryContentOrigin;
   readonly scope?: string;
@@ -3540,6 +3811,7 @@ function normalizeCreateSemantics(
     title,
     content: cleanRequired(request.content, "content", MAX_RECORD_CONTENT_CHARS),
     recallWhen: cleanRequired(request.recallWhen ?? title, "recall_when", 500),
+    ...recallUnlessFields(request.recallUnless),
     basis: request.basis,
     contentOrigin: request.contentOrigin ?? "user_statement",
     ...(scope ? { scope } : {}),
@@ -3559,6 +3831,7 @@ function sameCreateSemantics(
     title: record.title,
     content: record.content,
     recallWhen: record.recallWhen,
+    ...recallUnlessFields(semantics.recallUnless === undefined ? undefined : record.recallUnless),
     basis: record.basis,
     contentOrigin: record.contentOrigin ?? "user_statement",
     scope: record.scope ?? null,
@@ -4006,11 +4279,18 @@ function isFileSystemErrorCode(error: unknown, code: string): boolean {
   return (error as NodeJS.ErrnoException | null)?.code === code;
 }
 
-async function atomicWrite(target: string, content: string): Promise<void> {
+async function atomicWrite(target: string, content: string, guard?: () => void): Promise<void> {
   await mkdir(path.dirname(target), { recursive: true });
   const temporary = path.join(path.dirname(target), `.${path.basename(target)}.${randomUUID()}.tmp`);
+  guard?.();
   await writeFile(temporary, content, { encoding: "utf8", mode: 0o600 });
-  await rename(temporary, target);
+  try {
+    guard?.();
+    await rename(temporary, target);
+  } catch (error) {
+    await rm(temporary, { force: true });
+    throw error;
+  }
 }
 
 async function writeIfMissing(target: string, content: string): Promise<boolean> {

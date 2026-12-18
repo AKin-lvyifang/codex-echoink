@@ -1,3 +1,4 @@
+import { appendMissingMaintenanceFrontmatterProperties } from "../knowledge-base/maintenance-source-frontmatter";
 import { createHash } from "node:crypto";
 import { canonicalRawMarkdownForDigest } from "../knowledge-base/raw-digest";
 import type { MaintenanceKnowledgeUnit } from "../knowledge-base/maintenance-p2-contract";
@@ -59,9 +60,9 @@ export function fixtureKnowledgeUnit(id: string, sourcePath: string, content: st
   return { id, type: "概念", domain: "合成回归", title, aliases: [], points: [quote], evidence: [{ sourcePath, sourceRevision: `sha256:${createHash("sha256").update(content).digest("hex")}`, quote }] };
 }
 export function fixtureKnowledgePage(content: string, unit: MaintenanceKnowledgeUnit): string {
-  let page = content;
-  if (!/^\uFEFF?---\r?\n/u.test(page)) page = `---\n类型: 概念\naliases: []\n---\n${page}`;
-  else if (!/^类型:/mu.test(page)) page = page.replace(/^(\uFEFF?---\r?\n)/u, "$1类型: 概念\n");
+  let page = appendMissingMaintenanceFrontmatterProperties(content, {
+    类型: "概念", 何时需要: "需要核对此知识点的定义时。", 何时不需要: "询问无关概念时。", aliases: [],
+  });
   if (!/^#{2,6}\s/mu.test(page)) page += `\n## 提炼要点\n${unit.points[0]}\n`;
   return page;
 }

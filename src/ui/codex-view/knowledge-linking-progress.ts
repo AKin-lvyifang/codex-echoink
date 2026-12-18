@@ -118,13 +118,13 @@ export function mountKnowledgeActivityProgress(
       renderMaintenanceProgressBar(barHost, current);
       for (const step of current.steps) {
         const row = ownedEl(document, "li");
-        row.createSpan({ text: maintenanceStageLabel(step.stage, english, current.taskKind) });
+        row.createSpan({ text: maintenanceStageLabel(step.stage, english, current.taskKind, current.optimizing) });
         const count = row.createSpan({ cls: "echoink-knowledge-activity-step-status" });
         const state = step.state === "completed" ? (english ? "Completed" : "已完成")
           : step.state === "pending" ? (english ? "Not started" : "待开始")
           : maintenanceTaskStateLabel(current, english);
         const progress = step.stage === "finalize" && step.state === "running" || step.total !== null && ["decompose", "write"].includes(step.stage)
-          ? maintenanceStepText(step, english, current.taskKind) : "";
+          ? maintenanceStepText(step, english, current.taskKind, current.optimizing) : "";
         count.textContent = progress ? `${state} · ${progress}` : state;
         steps.append(row);
       }

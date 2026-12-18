@@ -2835,7 +2835,8 @@ export class CodexSettingTab extends PluginSettingTab {
                 kind: record.kind,
                 title: record.title,
                 content: record.content,
-                recallWhen: record.recallWhen
+                recallWhen: record.recallWhen,
+                recallUnless: record.recallUnless
               },
               correction,
               signal
@@ -2847,6 +2848,7 @@ export class CodexSettingTab extends PluginSettingTab {
                 title: preview.title,
                 content: preview.content,
                 recallWhen: preview.recallWhen,
+                recallUnless: preview.recallUnless,
                 reason: `${zh ? "用户在记忆修正中明确纠正" : "User explicitly corrected this Memory"}：${correction}`.slice(0, 1_900),
                 expectedRevision: state.revision
               });

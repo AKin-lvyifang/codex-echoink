@@ -1,3 +1,4 @@
+import { validRecallUnless } from "../harness/memory/personal-memory-core";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { DataAdapter } from "obsidian";
 import type { ConversationTaskMetadata, ConversationTaskStatus } from "../agents/task-metadata";
@@ -239,6 +240,7 @@ function validateBase(value: unknown): asserts value is Record<string, unknown> 
   for (const memory of value.memories) {
     if (memory.schema !== "echoink.memory.v1" || !["fact", "view", "decision", "goal", "task", "open_loop", "episode"].includes(memory.kind as string)
       || !["current", "superseded", "closed"].includes(memory.status as string) || !["explicit", "observed", "inferred"].includes(memory.basis as string)
+      || memory.recallUnless !== undefined && !validRecallUnless(memory.recallUnless)
       || !["date", "source", "title", "recallWhen", "content", "file"].every(key => typeof memory[key] === "string")
       || !Number.isSafeInteger(memory.revision) || (memory.revision as number) < 1) throw dataError();
   }

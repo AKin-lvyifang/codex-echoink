@@ -7,7 +7,7 @@ export const internalRules = [
     matches: (file) =>
       /(?:^|\/)(?:AGENT|AGENTS|USER|MEMORY|CONTEXT)\.md$/i.test(file)
       || /^(?:CLAUDE|HANDOFF)\.md$/i.test(file)
-      || file.startsWith(".codex-memory/")
+      || /(?:^|\/)\.(?:codex|vibeboss)-memory(?:\/|$)/u.test(file)
       || file.startsWith(".claude/")
       || file.startsWith(".omx/")
   },

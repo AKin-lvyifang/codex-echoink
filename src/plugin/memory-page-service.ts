@@ -1,3 +1,4 @@
+import { parseExternalMemorySource } from "../harness/memory/external-memory";
 import type CodexForObsidianPlugin from "../main";
 import type { PiLocalDataService } from "./pi-local-data-service";
 import { getActiveApiProviderModel } from "../settings/settings";
@@ -18,6 +19,8 @@ export interface MemoryConversation {
 }
 export function memorySourceView(source: string, conversations: readonly MemoryConversation[], date: string, language = "zh-CN"): MemorySource {
   const t = (zh: string, en: string) => language === "en" ? en : zh;
+  const external = parseExternalMemorySource(source);
+  if (external) return { text: t(`外部 Agent · ${external.agentName}（自报） · ${date}`, `External Agent · ${external.agentName} (self-reported) · ${date}`) };
   if (source.startsWith("ui:") || source.startsWith("user-edit:") || source.startsWith("user-control:"))
     return { text: t("你手动修改", "Edited by you") };
   if (source.startsWith("mobile:"))
@@ -116,6 +119,8 @@ export function createMemoryPagePort(plugin: CodexForObsidianPlugin, localData: 
     undoCorrection: async id => (await (await localData()).personalMemory.undoDreamCorrection(id)).restoredId,
     originalQuote: async source => {
       const local = await localData();
+      if (parseExternalMemorySource(source))
+        return await local.personalMemory.externalMemoryEvidence(source) || t("外部转述已不可用", "External account unavailable");
       const result = await new MemoryOriginalQuoteReader(local.catalog, local.productRuns).source(source);
       return result.quote ? Array.from(result.quote.text).slice(0, 600).join("") : t("依据原话已不可用", "Original statement unavailable");
     },

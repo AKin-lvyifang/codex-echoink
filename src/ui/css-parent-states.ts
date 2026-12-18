@@ -32,7 +32,7 @@ export const CSS_PARENT_STATES: readonly ParentState[] = [
   { className: "has-echoink-mcp-help", targets: ".codex-mcp-server-label", relation: "> .echoink-mcp-form-help" },
   { className: "has-echoink-profile-editor", targets: ".echoink-profile-row", relation: "> .echoink-profile-edit" },
   { className: "has-echoink-settings-switch", targets: ".setting-row", relation: "> .setting-controls > .settings-switch", within: settings },
-  { className: "has-echoink-inline-confirm", targets: ".echoink-settings-compact-row", relation: "> .echoink-settings-inline-confirm" },
+  { className: "has-echoink-inline-confirm", targets: ".echoink-settings-compact-row,.echoink-mcp-binding", relation: "> .echoink-settings-inline-confirm" },
   { className: "has-echoink-textarea", targets: ".codex-mcp-server-field", relation: "textarea" },
   { className: "has-echoink-agent-page", targets: ".echoink-ipad-page", relation: ".pd-agent-page" },
   { className: "has-echoink-hovered-ipad-skill", targets: ".pd-cap-skill-row", relation: ".pd-cap-skill-main:hover" },

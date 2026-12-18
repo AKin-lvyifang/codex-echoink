@@ -7,7 +7,7 @@ import { createRequire } from "node:module";
 import esbuild from "esbuild";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const temporaryVaults = await realpath(path.join(os.homedir(), "EchoInk-TestVaults/90-任务临时"));
+const temporaryVaults = path.join(os.homedir(), "EchoInk-TestVaults/90-任务临时");
 const fixture = await realpath(process.env.ECHOINK_WORKBENCH_TEST_ROOT || path.join(temporaryVaults, "工作台改版-20261017"));
 if (!isDisposableTestRoot(fixture)) throw new Error("Workbench UI fixtures must be inside EchoInk-TestVaults/90-任务临时");
 const require = createRequire(import.meta.url);

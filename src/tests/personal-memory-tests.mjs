@@ -32,6 +32,7 @@ await esbuild.build({
       'import assert from "node:assert/strict";',
       'import { runMemoryAssociationTests } from "./src/tests/memory-association";',
       'import { runDreamCompletionTests } from "./src/tests/dream-run-completion";',
+      'import { runMemoryUsageScenarios } from "./src/tests/personal-memory-usage";',
       'import { runMemoryLifecycleScenarios } from "./src/tests/memory-lifecycle";',
       'import { withPersonalMemoryFixture } from "./src/tests/personal-memory-fixture";',
       'import { runMemoryRecallHarnessContractScenarios } from "./src/tests/memory-recall-harness";',
@@ -47,6 +48,7 @@ await esbuild.build({
       ...(focusedSecondary || focusedPersistence ? [focusedPersistence
         ? "await runSecondaryMemoryPersistentRecallTests();"
         : "await runSecondaryMemorySupportActivityTests();"] : [
+        "await runMemoryUsageScenarios();",
         "await runMemoryLifecycleScenarios();",
         "await runMemoryRecallHarnessContractScenarios();",
         "await runMemoryAssociationTests();",

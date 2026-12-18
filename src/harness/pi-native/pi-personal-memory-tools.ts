@@ -72,6 +72,7 @@ export type MemoryWriteRequestArguments =
       title: string;
       content: string;
       recallWhen: string;
+      recallUnless?: string;
       scope?: string;
       asOf?: string;
       due?: string;
@@ -84,6 +85,7 @@ export type MemoryWriteRequestArguments =
       title: string;
       content: string;
       recallWhen: string;
+      recallUnless?: string;
       reason: string;
       scope?: string;
       asOf?: string;
@@ -182,6 +184,7 @@ const CREATE_REQUEST_SCHEMA = Type.Object({
   kind: KIND_SCHEMA,
   title: Type.String({ minLength: 1, maxLength: 200 }),
   content: Type.String({ minLength: 1, maxLength: 24_000 }),
+  recallUnless: Type.Optional(Type.String({ maxLength: 500, description: "何时不用这条记忆。用一句话写容易混淆的例外，拿不准留空。" })),
   recallWhen: Type.String({
     minLength: 1,
     maxLength: 500,
@@ -198,6 +201,7 @@ const UPDATE_REQUEST_SCHEMA = Type.Object({
   targetId: Type.String({ minLength: 3, maxLength: 96 }),
   title: Type.String({ minLength: 1, maxLength: 200 }),
   content: Type.String({ minLength: 1, maxLength: 24_000 }),
+  recallUnless: Type.Optional(Type.String({ maxLength: 500, description: "何时不用这条记忆。用一句话写容易混淆的例外，拿不准留空。" })),
   recallWhen: Type.String({
     minLength: 1,
     maxLength: 500,
@@ -609,24 +613,26 @@ function normalizeWriteRequest(
 ): Readonly<MemoryWriteRequestArguments> {
   const operation = requireString(input.operation, 32);
   if (operation === "create") {
-    requireExactKeys(input, ["operation", "kind", "title", "content", "recallWhen"], ["scope", "asOf", "due", "remindAt", "reason"]);
+    requireExactKeys(input, ["operation", "kind", "title", "content", "recallWhen"], ["recallUnless", "scope", "asOf", "due", "remindAt", "reason"]);
     return Object.freeze({
       operation,
       kind: requireEnum(input.kind, isPersonalMemoryKind),
       title: requireString(input.title, 200),
       content: requireString(input.content, 24_000),
       recallWhen: requireString(input.recallWhen, 500),
+      ...(input.recallUnless === undefined ? {} : { recallUnless: requireString(input.recallUnless, 500, true).trim() }),
       ...optionalCommonWriteFields(input)
     });
   }
   if (operation === "update") {
-    requireExactKeys(input, ["operation", "targetId", "title", "content", "recallWhen", "reason"], ["scope", "asOf", "due", "remindAt"]);
+    requireExactKeys(input, ["operation", "targetId", "title", "content", "recallWhen", "reason"], ["recallUnless", "scope", "asOf", "due", "remindAt"]);
     return Object.freeze({
       operation,
       targetId: requireString(input.targetId, 96),
       title: requireString(input.title, 200),
       content: requireString(input.content, 24_000),
       recallWhen: requireString(input.recallWhen, 500),
+      ...(input.recallUnless === undefined ? {} : { recallUnless: requireString(input.recallUnless, 500, true).trim() }),
       reason: requireString(input.reason, 2_000),
       ...optionalCommonWriteFields(input)
     });

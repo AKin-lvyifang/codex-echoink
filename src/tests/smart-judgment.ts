@@ -81,6 +81,65 @@ function client(fetcher: DecisionFetch, state: DecisionPersistentState = { enabl
 }
 
 async function clientScenarios() {
+  const simulated = "sk-" + "synthetic".repeat(4);
+  const sent: string[] = [];
+  const offline = client(async (_url, _method, body) => {
+    sent.push(JSON.stringify(body));
+    return { status: 200, json: { threshold: 0.9, probabilities: { a: 0.91, b: 0.99, c: 0.91 } } };
+  }).instance;
+  const input = { turnId: "masked", text: "前".repeat(1972) + simulated, recent: ["前".repeat(492) + simulated] };
+  const ordered = await offline.judgeMemory({ ...input, memories: ["c", "a", "b"].map(id => ({
+    id, title: "前".repeat(112) + simulated, recallWhen: "前".repeat(192) + simulated, summary: "前".repeat(292) + simulated
+  })) });
+  await offline.judgeKnowledge({ ...input, notes: [{ id: "a", title: simulated, excerpt: "前".repeat(392) + simulated }] });
+  assert.equal(sent.length, 2);
+  assert.ok(sent.every(body => !body.includes("sk-") && body.includes("[REDACT")));
+  assert.deepEqual(ordered?.selected, ["b", "a", "c"]);
+  await offline.judgeMemory({ ...input, memories: [
+    { id: "a", title: "出行", recallWhen: "本人" + simulated + "甲".repeat(220), recallUnless: "代订" + simulated + "乙".repeat(220) },
+    { id: "b", title: "小组", recallWhen: "小组", recallUnless: "私人 /Users/demo/notes.md C:\\Temp\\draft.md pi://vault/entry " + "丙".repeat(220) },
+    { id: "c", title: "出行", recallWhen: "本人" + "甲".repeat(220), recallUnless: "代订" }
+  ] });
+  const clauses = JSON.parse(sent.at(-1)!).memories;
+  assert.ok(clauses.every((row: { recallUnless?: string; recallWhen: string }) => !("recallUnless" in row)
+    && row.recallWhen.length <= 200 && /^何时想起：.+\n何时不用：.+$/u.test(row.recallWhen)));
+  assert.match(clauses[0].recallWhen, /^何时想起：本人\[REDACTED_SECRET\].*\n何时不用：代订\[REDACTED_SECRET\]/u);
+  assert.ok(clauses[1].recallWhen.startsWith("何时想起：小组\n何时不用：私人") && clauses[2].recallWhen.endsWith("何时不用：代订"));
+  assert.doesNotMatch(sent.at(-1)!, /sk-|notes\.md|draft\.md|vault\/entry/u);
+  console.log("Recall conditions: both labels, 200 max, secrets masked, no extra wire fields PASS");
+  const config = 'token="FictionalPayload with spaces" /Users/Synthetic/secret.txt C:\\Synthetic\\secret.txt';
+  const recent = ["甲".repeat(600) + config + "，同一行后文\n末尾主题"];
+  const before = sent.length;
+  await offline.judgeTurn({ turnId: "mask-turn", text: config, checks: ["knowledge"], skills: [{ id: "s", name: config, description: config }] });
+  await offline.judgeMemory({ turnId: "mask-memory", text: config, recent,
+    memories: [{ id: "a", title: config, recallWhen: "提示 " + config, recallUnless: config, summary: config }] });
+  await offline.judgeKnowledge({ turnId: "mask-knowledge", text: config, recent,
+    notes: [{ id: "a", title: config, excerpt: "文".repeat(388) + config }] });
+  await offline.judgeDiary({ entries: [{ id: "e", date: "2026-01-01", text: config, candidate: config }] });
+  await offline.judgeFinanceImport({ categories: [], merchants: [], accounts: [], icons: [],
+    rows: [{ id: "r", counterparty: config, product: config, amount: 1, method: config, direction: "expense", time: "2026-01-01" }] });
+  const payloads = sent.slice(before);
+  assert.equal(payloads.length, 5);
+  for (const payload of payloads) assert.doesNotMatch(payload, /Fict|Synthetic|secret\.txt/u);
+  const memory = JSON.parse(payloads[1]), knowledge = JSON.parse(payloads[2]);
+  assert.deepEqual(memory.recent, knowledge.recent);
+  assert.ok(memory.recent[0].length <= 240 && memory.recent[0].endsWith("\n末尾主题"));
+  assert.doesNotMatch(memory.recent[0], /同一行后文/u);
+  assert.match(memory.memories[0].recallWhen, /^何时想起：.+\n何时不用：.+$/u);
+  await offline.judgeMemory({ turnId: "mask-edge", text: "核对", memories: [
+    { id: "a", title: "提醒", recallWhen: "甲".repeat(83) + 'token="FictionalPayload"', recallUnless: "乙".repeat(160) }
+  ] });
+  const edge = JSON.parse(sent.at(-1)!).memories[0].recallWhen;
+  assert.ok(edge.length <= 200 && edge.includes("何时不用：乙") && !edge.includes("Fict"));
+  assert.ok(edge.includes("[REDACTED_SECRET]"));
+  await offline.judgeMemory({ turnId: "mask-prefix", text: "核对", memories: [
+    { id: "a", title: "甲".repeat(110) + "passwd=[RED", recallWhen: "本人", recallUnless: "乙".repeat(83) + "passwd=[RED", summary: "丙".repeat(290) + "passwd=[RED" }
+  ] });
+  const marked = JSON.parse(sent.at(-1)!).memories[0];
+  assert.ok(marked.title.length <= 120 && marked.summary.length <= 300 && marked.recallWhen.length <= 200);
+  assert.ok([marked.title, marked.summary, marked.recallWhen].every(v => v.endsWith("[REDACTED_SECRET]")));
+  console.log("All five decision endpoints: masked token, POSIX / Windows paths, shared recent tail PASS");
+  console.log("Decision payload masking before clipping and stable probability order: PASS");
   const server = await fakeServer();
   try {
     // 1 成功：/status、/turn、/memory 带同一个 turnId，登录令牌和小echo 一样走 Bearer。

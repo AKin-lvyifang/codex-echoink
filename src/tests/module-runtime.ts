@@ -168,7 +168,7 @@ async function automaticLinking(root: string): Promise<void> {
   const input: Parameters<typeof port.execute>[0] = { vaultId: "p12-linking", conversationId: "p12-linking-conversation", piSessionId: "p12-session", productRunId: "p12-linking-run", toolCallId: "maintain", mode: "maintain", request: "",
     sourcePaths: ["raw/source.md"], sourceBodyFingerprints: { "raw/source.md": rawDigestFingerprint("raw/source.md", Buffer.from(raw)) },
     preferenceSnapshot: { profileVersion: "echoink-knowledge-preference-profile-v1", state: "default", revision: `sha256:${"a".repeat(64)}` } };
-  const writeInput: Parameters<typeof port.execute>[0] = { ...input, p1: { stage: "write", pageId: "gate", content: "---\n类型: 概念\naliases: [Agent]\n---\n# Gate\nAgent 是人工智能系统。\n\n## 定义\nAgent 是人工智能系统。\n" } };
+  const writeInput: Parameters<typeof port.execute>[0] = { ...input, p1: { stage: "write", pageId: "gate", content: "---\n类型: 概念\n何时需要: 查询 Agent 的定义时。\n何时不需要: 排查模型配置时。\naliases: [Agent]\n---\n# Gate\nAgent 是人工智能系统。\n\n## 定义\nAgent 是人工智能系统。\n" } };
   try {
     await port.initialize();
     const decomposed = await port.execute({ ...input, toolCallId: "decompose", p1: { stage: "decompose", decompositions: [{ sourcePath: "raw/source.md", summary: "Agent 是人工智能系统。", units: [{ id: "gate-unit", title: "Gate", type: "概念", domain: "知识管理", aliases: ["Agent"], points: ["Agent 是人工智能系统。"], evidence: [{ sourcePath: "raw/source.md", sourceRevision: `sha256:${createHash("sha256").update(raw).digest("hex")}`, quote: "Agent 是人工智能系统。" }] }] }] } });
@@ -346,6 +346,10 @@ async function chatRecall(root: string): Promise<void> {
     bindings.roles.inbox.readPaths = []; bindings.roles.inbox.writePath = null;
     assert.equal((await chat("INBOX_ONLY_TOKEN")).references.length, 0, "withdrawn Inbox must not reappear as ordinary notes");
     assert.equal((await chat("INBOX_ONLY_TOKEN", ["收件箱/想法.md"])).references[0].vaultRelativePath, "收件箱/想法.md", "manual explicit reads retain the existing path");
+    const mixed = await chat("WIKI_MAINTENANCE_TOKEN", ["收件箱/想法.md", "私有/记忆.md"]);
+    assert.deepEqual(mixed.references.map(source => source.vaultRelativePath).sort(), ["收件箱/想法.md", "知识/范围检查.md"],
+      "Wiki expansion keeps an explicitly requested public file without granting access to private notes");
+    assert.doesNotMatch(mixed.providerResourceText, /PRIVATE_ONLY_TOKEN/u);
     const page = await chat("PAGINATION_TOKEN");
     assert.deepEqual(page.references.map(source => source.vaultRelativePath), ["普通笔记/分页.md"], "removed candidates do not hide remaining public notes behind the first page");
     assert.deepEqual((await chat("PROJECT_STABLE_TOKEN")).references, project.references);

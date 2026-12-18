@@ -1,4 +1,5 @@
 import { attachNativeTooltip } from "../native-tooltip";
+import { bindProviderHttpWarning } from "../provider-http-warning";
 import type { ApiProviderConfig } from "../../settings/settings";
 import { getApiProviderPreset } from "../../settings/provider-presets";
 import { MOBILE_MODEL_GROUPS } from "../../mobile/model-configuration";
@@ -126,6 +127,7 @@ export function createProviderPage(ctx: IPadSettingsContext, input: ApiProviderC
   const name = settingsField(ctx, fields, t(ctx, "连接名称"), provider.name, value => { provider.name = value; state.changed(); }); name.autocomplete = "off";
   const key = settingsField(ctx, fields, "API Key", provider.apiKey, value => { provider.apiKey = value; state.changed(); }, "password"); key.autocomplete = "off"; key.spellcheck = false;
   const url = settingsField(ctx, fields, t(ctx, "接口地址"), provider.baseUrl, value => { provider.baseUrl = value; state.changed(); }, "url"); url.autocomplete = "off"; url.spellcheck = false;
+  bindProviderHttpWarning(url, ctx.host.settings().settingsLanguage, "pd-settings-description");
   const parameterGroup = el(ctx.document, "div", "pd-settings-group"); fields.append(parameterGroup);
   settingsRow(ctx, parameterGroup, t(ctx, "参数"), "", async () => {
     nested = true; try { await ctx.push(createModelParametersPage(ctx, state)); } finally { nested = false; renderModels(); }

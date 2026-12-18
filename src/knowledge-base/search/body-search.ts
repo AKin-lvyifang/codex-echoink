@@ -1,3 +1,4 @@
+import { redactDecisionText } from "../../security/local-secrets";
 import type { BodySearchCoverage, BodySearchDocument, BodySearchHit, BodySearchInclusionReason, BodySearchMatchSource, BodySearchMemoryOptions, BodySearchMemoryPort, BodySearchOptions, BodySearchRequest, BodySearchResult, KnowledgeDocumentOutline } from "./contracts";
 import { buildSearchDictionary, iterateSearchTokens, tokenizeSearchText } from "./tokenize";
 import { yieldSearchTask as yieldToUi } from "./scheduling";
@@ -15,8 +16,10 @@ interface Evidence {
   columnStart?: number;
   columnEnd?: number;
   excerpt: string;
+  maskedExcerpt?: string;
 }
 interface IndexedSection {
+  managed?: boolean;
   sectionTitle: string;
   sectionStart: number;
   sectionEnd: number;
@@ -167,7 +170,13 @@ function evidenceFor(text: string, fragment: Fragment, sectionStart: number, sec
   const columnStart = start === 0 ? 0 : start - (text.lastIndexOf("\n", start - 1) + 1);
   const columnEnd = actualEnd - (text.lastIndexOf("\n", actualEnd - 1) + 1);
   const wholeLines = columnStart === 0 && (actualEnd === text.length || text[actualEnd] === "\n");
-  return { lineStart, lineEnd, excerpt, ...(!wholeLines ? { columnStart, columnEnd } : {}) };
+  if (wholeLines) return { lineStart, lineEnd, excerpt };
+  // The fragment can start in a credential. Mask complete boundary lines, retaining
+  // raw evidence for revision validation and UTF-16 offsets for the local match.
+  const next = text.indexOf("\n", actualEnd);
+  const maskedExcerpt = redactDecisionText(text.slice(start - columnStart, next < 0 ? text.length : next), true)
+    .slice(columnStart, columnStart + excerpt.length);
+  return { lineStart, lineEnd, excerpt, columnStart, columnEnd, ...(maskedExcerpt === excerpt ? {} : { maskedExcerpt }) };
 }
 
 function bodyLines(lines: readonly string[], headings: readonly Heading[]): boolean[] {
@@ -241,7 +250,8 @@ async function buildDocumentStatistics(document: BodySearchDocument, content: st
     for (const fragment of fragments) {
       for (const token of fragment.frequencies.keys()) fragmentFrequency.set(token, (fragmentFrequency.get(token) ?? 0) + 1);
     }
-    sections.push({ sectionTitle: range.title, sectionStart: range.start, sectionEnd: range.end, totalLines: lines.length,
+    const managed = /^ {0,3}#{1,6}\s/u.test(text) && /<!--\s*echoink-(?:related|source)\s*:/iu.test(text);
+    sections.push({ managed, sectionTitle: range.title, sectionStart: range.start, sectionEnd: range.end, totalLines: lines.length,
       text, fragments, fragmentFrequency, length: Math.max(1, length), frequencies });
     characters += text.length;
     tokenEntries += frequencies.size + fragmentFrequency.size + fragments.reduce((count, fragment) => count + fragment.frequencies.size + fragment.bodyTerms.size, 0);
@@ -277,7 +287,8 @@ function hasBodyMatch(section: IndexedSection, query: ReadonlySet<string>): bool
 function searchEvidence(section: Section, query: ReadonlySet<string>, bodyQuery: ReadonlySet<string>, dictionary: readonly string[]): Evidence & { sectionTitle: string; matchSources?: readonly BodySearchMatchSource[] } {
   const matches = (text: string) => tokenizeSearchText(text, dictionary).some(token => query.has(token));
   const matchSources: BodySearchMatchSource[] = [];
-  if (matches(section.document.title)) matchSources.push("title");
+  if (section.document.aliases?.length ? matches(section.document.title)
+    : [...query].some(token => section.titleTerms.has(token))) matchSources.push("title");
   if ((section.document.aliases ?? []).some(matches)) matchSources.push("alias");
   if ([...query].some(token => section.tagTerms.has(token))) matchSources.push("tag");
   const metadataMatch = matchSources.length > 0;
@@ -288,6 +299,20 @@ function searchEvidence(section: Section, query: ReadonlySet<string>, bodyQuery:
     ? section.firstBodyParagraph
     : { ...sectionEvidence(section, query, metadataMatch && bodyEvidenceMatch ? bodyQuery : undefined), sectionTitle: section.sectionTitle };
   return { ...evidence, ...(matchSources.length ? { matchSources } : {}) };
+}
+
+/** Reuse the ranking dictionary and document frequencies. Public search spans stay unchanged. */
+function candidateMatch(text: string, terms: ReadonlySet<string>, dictionary: readonly string[], df: ReadonlyMap<string, number>) {
+  let best: { start: number; end: number } | undefined, frequency = Infinity;
+  for (const token of iterateSearchTokens(text, dictionary)) {
+    if (!token || !terms.has(token.token)) continue;
+    const count = df.get(token.token) ?? Infinity;
+    if (!best || count < frequency || count === frequency && token.end - token.start > best.end - best.start) {
+      best = { start: token.start, end: token.end };
+      frequency = count;
+    }
+  }
+  return best;
 }
 
 function queryTexts(request: BodySearchRequest): string[] {
@@ -326,8 +351,11 @@ export function explicitNoteReferenceScope(request: BodySearchRequest, documents
   return scope;
 }
 
-function tokenTermWeights(text: string, dictionary: readonly string[]): Map<string, number> {
-  const tokens = [...iterateSearchTokens(text, dictionary)].filter((token) => token !== undefined);
+function queryTokens(text: string, dictionary: readonly string[]) {
+  return [...iterateSearchTokens(text, dictionary)].filter(token => token !== undefined);
+}
+
+function tokenTermWeights(tokens: ReturnType<typeof queryTokens>): Map<string, number> {
   const chineseWords = tokens.filter((token) => token.kind === "word" && /\p{Script=Han}/u.test(token.token));
   const weights = new Map<string, number>();
   for (const token of tokens) {
@@ -356,9 +384,8 @@ function queryTopic(text: string): string | undefined {
   return text.trim().match(/^(?:我(?:的)?\s*)?(?:关于|有关)\s*(.+?)\s*的\s*(?:笔记|记录|资料|文章)\s*(?:有哪些)?\s*[?？。.!！]*$/u)?.[1]?.trim();
 }
 
-function queryBoilerplateTerms(input: string, dictionary: readonly string[]): Set<string> {
+function queryBoilerplateTerms(input: string, tokens: ReturnType<typeof queryTokens>): Set<string> {
   const signals = new Set(QUERY_BOILERPLATE);
-  const tokens = [...iterateSearchTokens(input, dictionary)].filter(token => token !== undefined);
   const names = tokens.filter(token => token.kind === "word" && Array.from(token.token).length > 2 && !signals.has(token.token));
   const protectedTerms = new Set(tokens.filter(token => names.some(word => token.start >= word.start && token.end <= word.end)).map(token => token.token));
   const covered = new Set<number>();
@@ -378,42 +405,31 @@ function queryBoilerplateTerms(input: string, dictionary: readonly string[]): Se
   return weakTerms;
 }
 
-function bodyQueryTerms(text: string, weights: ReadonlyMap<string, number>, dictionary: readonly string[], exactNames: ReadonlySet<string>): Set<string> {
-  if (exactSearchName(text, exactNames)) return new Set(weights.keys());
-  // Only the existing syntactic boilerplate is ignored for excerpt placement.
-  // Low-weight partial words remain evidence, regardless of their numeric weight.
-  const weakTerms = queryBoilerplateTerms(text, dictionary);
-  const terms = new Set([...weights.keys()].filter(token => !weakTerms.has(token)));
+/** Ranking and excerpt placement use the same segmentation and boilerplate analysis. */
+function prepareQuery(text: string, dictionary: readonly string[], exactNames: ReadonlySet<string>) {
+  const tokens = queryTokens(text, dictionary);
+  const weights = tokenTermWeights(tokens);
+  if (exactSearchName(text, exactNames)) return { weights, body: new Set(weights.keys()) };
+  const weak = queryBoilerplateTerms(text, tokens);
+  // Only syntactic boilerplate is ignored for excerpt placement. Low-weight partial words remain evidence.
+  const body = new Set([...weights.keys()].filter(token => !weak.has(token)));
+  for (const token of weak) weights.set(token, weights.get(token)! * 0.1);
   const topic = queryTopic(text);
-  if (topic && QUERY_BOILERPLATE.includes(normalizedSearchName(topic))) {
-    for (const token of tokenizeSearchText(topic, dictionary)) terms.add(token);
+  if (topic) {
+    const topicTokens = queryTokens(topic, dictionary);
+    const topicWeights = tokenTermWeights(topicTokens);
+    if (topicWeights.size) {
+      // An explicitly named topic such as “notes” is evidence even when normally boilerplate.
+      if (QUERY_BOILERPLATE.includes(normalizedSearchName(topic))) {
+        for (const token of topicWeights.keys()) body.add(token);
+      } else {
+        for (const token of queryBoilerplateTerms(topic, topicTokens)) topicWeights.set(token, topicWeights.get(token)! * 0.1);
+      }
+      for (const [token, weight] of weights) if (!weak.has(token)) weights.set(token, weight * 0.1);
+      for (const [token, weight] of topicWeights) weights.set(token, Math.max(weight, weights.get(token) ?? 0));
+    }
   }
-  return terms;
-}
-
-function queryTermWeights(text: string, dictionary: readonly string[], exactNames: ReadonlySet<string>): Map<string, number> {
-  const weights = tokenTermWeights(text, dictionary);
-  if (exactSearchName(text, exactNames)) return weights;
-  const weakenBoilerplate = (input: string, inputWeights: Map<string, number>) => {
-    // Keep every signal searchable. A short phrase must not weaken the complete
-    // recognized name containing it (or that name's necessary partial-match terms).
-    for (const token of queryBoilerplateTerms(input, dictionary)) inputWeights.set(token, inputWeights.get(token)! * 0.1);
-    return inputWeights;
-  };
-  const adjusted = weakenBoilerplate(text, new Map(weights));
-  const topic = queryTopic(text);
-  if (!topic) return adjusted;
-  const originalTopicWeights = tokenTermWeights(topic, dictionary);
-  if (!originalTopicWeights.size) return adjusted;
-  // This optional syntax also disambiguates an explicitly requested topic such as
-  // "notes" itself; the general signal handling above does not depend on word order.
-  const topicWeights = QUERY_BOILERPLATE.includes(normalizedSearchName(topic)) ? originalTopicWeights : weakenBoilerplate(topic, originalTopicWeights);
-  // The wording around a requested topic describes the lookup, rather than a second
-  // subject. Preserve it as weak fallback evidence; names and topic parts use the
-  // same tokenizer and weights as a direct topic query.
-  for (const [token, weight] of weights) adjusted.set(token, Math.min(adjusted.get(token) ?? weight, weight * 0.1));
-  for (const [token, weight] of topicWeights) adjusted.set(token, Math.max(weight, adjusted.get(token) ?? 0));
-  return adjusted;
+  return { weights, body };
 }
 
 function prepareSearch(options: BodySearchOptions): PreparedSearch {
@@ -444,10 +460,10 @@ function prepareSearch(options: BodySearchOptions): PreparedSearch {
     failedFiles: 0, complete: !(unknownJournalDates && (dateFrom || dateTo)), unknownJournalDates };
   const dictionary = buildSearchDictionary(documents);
   request.candidateSearch?.check();
-  const preparedQueries = texts.map(text => ({ text, weights: queryTermWeights(text, dictionary, exactNames) })).filter(query => query.weights.size);
+  const preparedQueries = texts.map(text => prepareQuery(text, dictionary, exactNames)).filter(query => query.weights.size);
   const queryWeights = preparedQueries.map(query => query.weights);
   const queries = queryWeights.map((weights) => new Set(weights.keys()));
-  const bodyQueries = preparedQueries.map(query => bodyQueryTerms(query.text, query.weights, dictionary, exactNames));
+  const bodyQueries = preparedQueries.map(query => query.body);
   const eligiblePaths = new Set(documents.map(document => document.vaultRelativePath));
   const referenceScope = explicitNoteReferenceScope(request, documents);
   const referencePath = referenceScope
@@ -492,8 +508,13 @@ async function executeSearch(options: BodySearchOptions, prepared: PreparedSearc
         freshFilesSinceYield++;
       }
       linkStatistics.set(document.vaultRelativePath, statistics);
-      for (const section of statistics.sections) sections.push({ ...section, document, contentRevision: statistics.contentRevision,
-        journalDate: journalDate(document), titleTerms: statistics.titleTerms, tagTerms: statistics.tagTerms, firstBodyParagraph: statistics.firstBodyParagraph, outline: statistics.outline });
+      for (const section of statistics.sections) {
+        // A machine backlink is not an independent keyword hit. Otherwise it bypasses
+        // direction, scope, hop count and the five-neighbour limit.
+        if ((candidate || request.chatRecall) && document.kind === "wiki" && section.managed) continue;
+        sections.push({ ...section, document, contentRevision: statistics.contentRevision,
+          journalDate: journalDate(document), titleTerms: statistics.titleTerms, tagTerms: statistics.tagTerms, firstBodyParagraph: statistics.firstBodyParagraph, outline: statistics.outline });
+      }
       coverage.indexedFiles++;
     } catch (error) {
       checkRequest(request);
@@ -568,10 +589,11 @@ async function executeSearch(options: BodySearchOptions, prepared: PreparedSearc
       checkRequest(request);
       const result = ranking[rank];
       const existing = fused.get(result.section);
-      const score = ranked.length === 1 ? result.score : 1 / (60 + rank + 1);
+      // An auxiliary recent topic must not displace a direct match from the current question.
+      const score = ranked.length === 1 ? result.score : (candidate && result.query > 0 ? 0.25 : 1) / (60 + rank + 1);
       if (existing) {
         existing.score += score;
-        if (rank < existing.bestRank) { existing.query = result.query; existing.bestRank = rank; }
+        if (rank < existing.bestRank && (!candidate || existing.query !== 0)) { existing.query = result.query; existing.bestRank = rank; }
       } else fused.set(result.section, { ...result, score, bestRank: rank });
     }
   }
@@ -592,7 +614,7 @@ async function executeSearch(options: BodySearchOptions, prepared: PreparedSearc
   const matchedPaths = new Set(ordered.map(result => result.section.document.vaultRelativePath));
   const candidates = [...matchedPaths].slice(0, KNOWLEDGE_LINK_LIMITS.candidates).map(vaultRelativePath => ({ vaultRelativePath,
     contentRevision: linkStatistics.get(vaultRelativePath)!.contentRevision, targets: linkStatistics.get(vaultRelativePath)!.linkTargets }));
-  const neighborhood = referenceScope === "single" || prepared.exactQuery
+  const neighborhood = referenceScope === "single" || prepared.exactQuery || !candidates.some(item => item.targets.length)
     ? { boosted: new Set<string>(), cues: new Map<string, readonly import("./contracts").KnowledgeLinkCue[]>() }
     : knowledgeLinkNeighborhood(candidates, documents, matchedPaths);
   if (neighborhood.boosted.size) {
@@ -620,12 +642,15 @@ async function executeSearch(options: BodySearchOptions, prepared: PreparedSearc
       const relativePath = section.document.vaultRelativePath;
       if (!candidate.allowsPath(relativePath) || paths.has(relativePath)) continue;
       paths.add(relativePath);
+      const evidence: Evidence & { sectionTitle: string; matchSources?: readonly BodySearchMatchSource[] } = query === undefined
+        ? section.firstBodyParagraph ?? { ...sectionEvidence(section, new Set()), sectionTitle: section.sectionTitle }
+        : searchEvidence(section, queries[query], bodyQueries[query], dictionary);
+      const match = query !== undefined && evidence.matchSources?.includes("body")
+        ? candidateMatch(evidence.excerpt, bodyQueries[query], dictionary, df) : undefined;
       candidateHits.push({
         vaultRelativePath: relativePath, title: section.document.title, kind: section.document.kind,
         recordedAt: section.document.recordedAt, contentRevision: section.contentRevision, totalLines: section.totalLines,
-        ...(query === undefined
-          ? section.firstBodyParagraph ?? { ...sectionEvidence(section, new Set()), sectionTitle: section.sectionTitle }
-          : searchEvidence(section, queries[query], bodyQueries[query], dictionary)),
+        ...evidence, ...(match ? { match } : {}),
         ...(inclusionReason ? { inclusionReason } : {}), score,
         ...(section.journalDate ? { journalDate: section.journalDate } : {})
       });

@@ -1,3 +1,4 @@
+import { validRecallUnless } from "../harness/memory/personal-memory-core";
 import { CAUSE } from "../core/error-copy";
 import { parseModelJson } from "../core/model-json";
 import type { PersonalMemoryKind } from "../harness/memory/personal-memory-contracts";
@@ -9,12 +10,14 @@ export interface PersonalMemoryCorrectionRecord {
   readonly title: string;
   readonly content: string;
   readonly recallWhen: string;
+  readonly recallUnless?: string;
 }
 
 export interface PersonalMemoryCorrectionPreview {
   readonly title: string;
   readonly content: string;
   readonly recallWhen: string;
+  readonly recallUnless?: string;
 }
 
 export interface PersonalMemoryCorrectionPort {
@@ -46,7 +49,7 @@ export class PersonalMemoryCorrectionService {
       const output = await this.port.generateCorrection({
         systemPrompt: [
           "You revise one user-owned Personal Memory record from an explicit correction.",
-          "Return exactly one JSON object with only the string keys title, content, recallWhen.",
+          "Return one JSON object with title, content, recallWhen and optional recallUnless. Keep or revise recallUnless as a one-line exclusion only when supported.",
           "Keep the original meaning unless the user's correction explicitly changes it.",
           "Do not include Markdown fences, commentary, IDs, paths, revisions, sources, or metadata."
         ].join(" "),
@@ -77,14 +80,16 @@ export function parsePersonalMemoryCorrectionPreview(
     throw new Error("personal_memory_correction_output_invalid");
   }
   const record = parsed as Record<string, unknown>;
-  const keys = Object.keys(record).sort();
+  const keys = Object.keys(record).filter(key => key !== "recallUnless").sort();
+  if (record.recallUnless !== undefined && !validRecallUnless(record.recallUnless)) throw new Error("personal_memory_correction_output_invalid");
   if (keys.join("\n") !== ["content", "recallWhen", "title"].join("\n")) {
     throw new Error("personal_memory_correction_output_invalid");
   }
   return Object.freeze({
     title: requireCorrectionField(record.title, "title", 240),
     content: requireCorrectionField(record.content, "content", 32_000),
-    recallWhen: requireCorrectionField(record.recallWhen, "recallWhen", 500)
+    recallWhen: requireCorrectionField(record.recallWhen, "recallWhen", 500),
+    ...(record.recallUnless !== undefined ? { recallUnless: record.recallUnless.trim() } : {})
   });
 }
 

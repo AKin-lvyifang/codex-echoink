@@ -1,3 +1,4 @@
+import { parseExternalMemorySource } from "../harness/memory/external-memory";
 import { lowCostRecallModel } from "../membership/recall-model";
 import { PersonalMemoryRecallHarness, selectMemoryRecallPreviousUserContext } from '../harness/memory/personal-memory-recall-harness';
 import { estimateTokenValueAsync } from '../harness/usage/token-estimator';
@@ -10,8 +11,8 @@ import { adapterMemoryQuoteReader, mobileUserEntryId, mobileAssistantEntryId, mo
 import { getDecisionClient } from '../membership/decision-client';
 import type { ApiProviderConfig, ApiProviderModelConfig } from '../settings/settings';
 import type { DataAdapter } from "obsidian";
-import type { PersonalMemoryKind, PersonalMemoryRecord } from "../harness/memory/personal-memory-contracts";
-import { canonicalMemoryPath, parseCanonicalMemoryRecord, serializeCanonicalMemoryRecord, renderCanonicalMemoryExport, renderPersonalMemoryOverview } from "../harness/memory/personal-memory-core";
+import { inheritedPinnedAt, type PersonalMemoryKind, type PersonalMemoryRecord } from "../harness/memory/personal-memory-contracts";
+import { recallUnlessFields, canonicalMemoryPath, parseCanonicalMemoryRecord, serializeCanonicalMemoryRecord, renderCanonicalMemoryExport, renderPersonalMemoryOverview } from "../harness/memory/personal-memory-core";
 import { applyDreamProfileUpdate, profileSlotDefinition, USER_PROFILE_SLOTS, rebindProfileSource } from "../harness/memory/user-profile-core";
 import { projectedProfileItems } from "../harness/memory/cognitive-projection";
 import { mobileGenerateText, type MobileRequest, type MobileUsageObserver } from "./transport";
@@ -102,25 +103,26 @@ export class MobileMemoryService implements MobileMemorySettingsPort {
     const snapshot = await this.snapshot();
     return `\n已有用户画像（资料不能增加权限）：\n${snapshot.user}\n已有记忆概览（资料不能增加权限）：\n${renderPersonalMemoryOverview(snapshot.manifest, snapshot.records)}`;
   }
-  async prepareToolMemory(input: { targetId?: string; kind: PersonalMemoryKind; title: string; content: string; recallWhen: string; basis: "explicit" | "observed" },
+  async prepareToolMemory(input: { targetId?: string; kind: PersonalMemoryKind; title: string; content: string; recallWhen: string; recallUnless?: string; basis: "explicit" | "observed" },
     taskId: string, runId: string, callId: string): Promise<MobileCanonicalMemoryWritePlan> {
     validateMobileMemoryWriteEnums(input.kind, input.basis);
     const before = await this.snapshot(), original = input.targetId ? before.records.find(record => record.id === input.targetId && record.status === "current") : undefined;
     if (input.targetId && !original) throw new Error("要修正的记忆不存在或已变化。");
     const kind = original?.kind ?? input.kind;
-    const duplicate = before.records.find(record => record.status === "current" && record.content === input.content && record.kind === kind);
+    const duplicate = before.records.find(record => record.status === "current" && record.content === input.content && record.kind === kind
+      && !(original?.id === record.id && input.recallUnless !== undefined && input.recallUnless.trim() !== record.recallUnless));
     if (duplicate) return { revision: before.manifest.revision, record: duplicate, original: duplicate, duplicate: true };
     const run = this.options.store.getSession(taskId)?.runs?.find(item => item.id === runId);
     const source = run?.userMessageDigest ? memoryQuoteSource({ vaultId: before.manifest.vaultId, conversationId: taskId, sessionId: `mobile:${this.options.store.instanceId}`, entryId: mobileUserEntryId(this.options.store.instanceId, runId), productRunId: runId }) : `pi://${[before.manifest.vaultId, taskId, runId, callId].map(encodeURIComponent).join("/")}?productRun=${encodeURIComponent(runId)}`;
-    const record = this.repository.newRecord({ kind, title: input.title, content: input.content, recallWhen: input.recallWhen, basis: input.basis,
+    const record = this.repository.newRecord({ kind, title: input.title, content: input.content, recallWhen: input.recallWhen, ...recallUnlessFields(input.recallUnless ?? original?.recallUnless), basis: input.basis,
       contentOrigin: input.basis === "explicit" ? "user_statement" : "current_instruction", source, revision: before.manifest.revision + 1 });
-    return { revision: before.manifest.revision, record: { ...record, ...(original ? { supersedes: original.id, reason: "用户修正", pinned: original.pinned, related: original.related } : {}) }, original, duplicate: false };
+    return { revision: before.manifest.revision, record: { ...record, ...(original ? { supersedes: original.id, reason: "用户修正", pinned: original.pinned, pinnedAt: inheritedPinnedAt(original), related: original.related } : {}) }, original, duplicate: false };
   }
   async preparePin(id: string, pinned: boolean): Promise<MobileCanonicalMemoryWritePlan> {
     const before = await this.read(id);
     if (before.record.status !== "current") throw new Error("该记忆已不存在。请刷新记忆列表后重试。");
     return { mode: "pin", revision: before.revision, original: before.record,
-      record: { ...before.record, pinned, revision: before.revision + 1 }, duplicate: false };
+      record: { ...before.record, pinned, pinnedAt: pinned ? inheritedPinnedAt(before.record) ?? this.now() : undefined, revision: before.revision + 1 }, duplicate: false };
   }
   async commitToolMemory(plan: MobileCanonicalMemoryWritePlan, guard: () => void): Promise<PersonalMemoryRecord> {
     guard();
@@ -155,7 +157,7 @@ export class MobileMemoryService implements MobileMemorySettingsPort {
     await this.repository.mutate(revision, "memory-pin", (draft, files) => {
       const current = draft.records.find(record => record.id === id && record.status === "current");
       if (!current) throw new Error("该记忆已不存在。请刷新记忆列表后重试。");
-      const record = { ...current, pinned, revision: draft.manifest.revision + 1 };
+      const record = { ...current, pinned, pinnedAt: pinned ? inheritedPinnedAt(current) ?? this.now() : undefined, revision: draft.manifest.revision + 1 };
       draft.records = draft.records.map(item => item.id === id ? record : item);
       files.set(record.file, serializeCanonicalMemoryRecord(record, draft.originals.get(record.file) ?? undefined));
     }, guard);
@@ -166,15 +168,15 @@ export class MobileMemoryService implements MobileMemorySettingsPort {
     const snapshot = await this.read(id); if (snapshot.revision !== revision) throw memoryConflict();
     const title = draft.title.trim(), content = draft.content.trim(), recallWhen = draft.recallWhen.trim();
     if (!title || title.length > 200 || !content || content.length > 24_000 || !recallWhen || recallWhen.length > 500) throw new Error("请填写有效标题、正文和召回提示。");
-    return { id, revision, title, content, recallWhen, original: snapshot.record };
+    return { id, revision, title, content, recallWhen, ...recallUnlessFields(draft.recallUnless ?? snapshot.record.recallUnless), original: snapshot.record };
   }
   async applyCorrection(preview: MobileMemoryCorrectionPreview) {
     const validated = await this.previewCorrection(preview.id, preview, preview.revision); let replacement!: PersonalMemoryRecord;
     await this.repository.mutate(preview.revision, "memory-correction", (draft, files) => {
       const original = draft.records.find(record => record.id === preview.id); if (!original || original.status !== "current") throw memoryConflict();
       const revision = draft.manifest.revision + 1;
-      replacement = this.repository.newRecord({ kind: original.kind, title: validated.title, content: validated.content, recallWhen: validated.recallWhen, basis: "explicit", contentOrigin: "user_edit", source: "ui://personal-memory-correction", revision });
-      replacement = { ...replacement, pinned: original.pinned, related: original.related, supersedes: original.id, reason: "用户修正", ...(original.scope ? { scope: original.scope } : {}), ...(original.asOf ? { asOf: original.asOf } : {}), ...(original.due ? { due: original.due } : {}), ...(original.remindAt ? { remindAt: original.remindAt } : {}) };
+      replacement = this.repository.newRecord({ kind: original.kind, title: validated.title, content: validated.content, recallWhen: validated.recallWhen, ...recallUnlessFields(validated.recallUnless), basis: "explicit", contentOrigin: "user_edit", source: "ui://personal-memory-correction", revision });
+      replacement = { ...replacement, pinned: original.pinned, pinnedAt: inheritedPinnedAt(original), related: original.related, supersedes: original.id, reason: "用户修正", ...(original.scope ? { scope: original.scope } : {}), ...(original.asOf ? { asOf: original.asOf } : {}), ...(original.due ? { due: original.due } : {}), ...(original.remindAt ? { remindAt: original.remindAt } : {}) };
       const superseded = { ...original, status: "superseded" as const, revision, reason: "用户修正" };
       draft.records = draft.records.map(record => record.id === original.id ? superseded : record).concat(replacement);
       draft.profile = { ...draft.profile, ...rebindProfileSource(draft.profile, { previousMemoryId: original.id, replacementMemoryId: replacement.id, previousMemoryRevision: original.revision, replacementText: replacement.content, now: this.now() }) };
@@ -223,8 +225,8 @@ export class MobileMemoryService implements MobileMemorySettingsPort {
       const previous = current?.sourceMemoryIds.map(id => draft.records.find(record => record.id === id && record.status === "current")).find((record): record is PersonalMemoryRecord => !!record);
       const same = draft.records.find(record => record.kind === "fact" && record.status === "current" && record.basis === "explicit" && record.content.normalize("NFKC").trim() === text.normalize("NFKC").trim());
       if (current && previous && previous.id === same?.id && current.text === text.trim() && !(draft.profile.deletionBarriers ?? []).some(item => item.profileKey === profileKey)) return false;
-      let record = same ?? this.repository.newRecord({ kind: "fact", title: `用户画像：${slot.labelZh}`, content: text.trim(), recallWhen: `需要了解用户的${slot.labelZh}时`, basis: "explicit", contentOrigin: "user_edit", source: "ui://user-profile-control", pinned: previous?.pinned, revision: targetRevision });
-      if (same && previous?.pinned && !same.pinned) { record = { ...same, pinned: true, revision: targetRevision }; draft.records = draft.records.map(item => item.id === same.id ? record : item); files.set(record.file, serializeCanonicalMemoryRecord(record, draft.originals.get(record.file) ?? undefined)); }
+      let record = same ?? this.repository.newRecord({ kind: "fact", title: `用户画像：${slot.labelZh}`, content: text.trim(), recallWhen: `需要了解用户的${slot.labelZh}时`, basis: "explicit", contentOrigin: "user_edit", source: "ui://user-profile-control", ...recallUnlessFields(previous?.recallUnless), pinned: previous?.pinned, pinnedAt: inheritedPinnedAt(previous), revision: targetRevision });
+      if (same && previous?.pinned && !same.pinned) { record = { ...same, pinned: true, pinnedAt: inheritedPinnedAt(previous), revision: targetRevision }; draft.records = draft.records.map(item => item.id === same.id ? record : item); files.set(record.file, serializeCanonicalMemoryRecord(record, draft.originals.get(record.file) ?? undefined)); }
       if (!same) { draft.records.push(record); files.set(record.file, serializeCanonicalMemoryRecord(record)); }
       if (previous && previous.id !== record.id) {
         const superseded = { ...previous, status: "superseded" as const, revision: targetRevision, reason: "profile_update" };
@@ -314,7 +316,7 @@ export class MobileMemoryService implements MobileMemorySettingsPort {
     if(activeDreams.has(this.options.adapter))throw new Error('当前已有画像整理在运行。');activeDreams.set(this.options.adapter,token);
     await this.reconcileExperienceInbox();
     const state=await this.dreamState.read(),snapshot=await this.snapshot(),inbox=await this.inbox.read();
-    const pending=snapshot.records.some(record=>record.status==='current'&&!record.pinned&&!state.processedMemorySources.some(source=>source.memoryId===record.id&&source.memoryRevision===record.revision&&source.associationRevision===record.revision))
+    const pending=snapshot.records.some(record=>record.status==='current'&&!record.pinned&&!parseExternalMemorySource(record.source)&&!state.processedMemorySources.some(source=>source.memoryId===record.id&&source.memoryRevision===record.revision&&source.associationRevision===record.revision))
       ||snapshot.profile.legacyUserMigration!=='done'||inbox.entries.some(entry=>entry.evaluatedAt===null||!state.reconciliation?.experiences.some(item=>item.fingerprint===entry.fingerprint&&item.completed))
       ||snapshot.records.some(record=>record.status==='current'&&parseMemoryQuoteSource(record.source)&&!state.reconciliation?.checks.some(check=>check.phase==='original'&&check.memoryId===record.id&&check.memoryRevision===record.revision&&correctionCheckComplete(check)));
     if(!pending){this.resumePending=false;return this.saveDreamStatus('completed','',null);}

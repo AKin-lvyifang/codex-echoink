@@ -1629,7 +1629,8 @@ export function validateApiProvider(provider: Pick<ApiProviderConfig,
     try {
       normalizeApiProviderBaseUrl(
         provider.baseUrl,
-        provider.apiProtocol
+        provider.apiProtocol,
+        providerId
       );
     } catch {
       errors.push(pickErrorCopy(CAUSE.providerUrlInvalid, language));

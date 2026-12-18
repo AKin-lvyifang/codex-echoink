@@ -1657,7 +1657,7 @@ export class PiNativeConversationRuntime {
       && this.options.decisions && this.options.decisions.ready?.() !== false
       && this.options.knowledge?.shouldPreflightChat?.(catalog.conversationId) !== false
       ? this.options.knowledge?.collectChatCandidates?.({ conversationId: catalog.conversationId, question: request.text,
-        signal: candidatesAbort.signal }).catch(() => null)
+        recent: decisionRecent, signal: candidatesAbort.signal }).catch(() => null)
       : undefined;
     const selectedDraft = request.draftId
       ? await this.requireDraftForSubmission(catalog, request.draftId)

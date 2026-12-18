@@ -29,6 +29,7 @@ export interface SearchCatalogEntryV3 {
   readonly status: PersonalMemoryStatus;
   readonly title: string;
   readonly recallWhen: string;
+  readonly recallUnless?: string;
   readonly date: string;
   readonly basis: PersonalMemoryBasis;
   readonly sourceSummary: string;
@@ -114,6 +115,7 @@ export interface BuildIndexCatalogInput {
   readonly status: PersonalMemoryStatus;
   readonly title: string;
   readonly recallWhen: string;
+  readonly recallUnless?: string;
   readonly date: string;
   readonly basis: PersonalMemoryBasis;
   readonly sourceSummary: string;
@@ -134,6 +136,7 @@ export function buildSearchIndexV3(
       status: input.status,
       title: input.title,
       recallWhen: input.recallWhen,
+      ...(input.recallUnless !== undefined ? { recallUnless: input.recallUnless } : {}),
       date: input.date,
       basis: input.basis,
       sourceSummary: input.sourceSummary,

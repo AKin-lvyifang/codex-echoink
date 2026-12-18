@@ -61,7 +61,7 @@ export interface MaintenanceWikiCandidateSnapshot {
 export type MaintenanceCandidateCollection =
   | { status: "ready"; candidates: readonly MaintenanceUnitCandidates[] }
   | { status: "metadata_timeout" };
-export type MaintenanceRelationType = "上位" | "下位" | "原因" | "结果" | "对比" | "应用" | "方法";
+export type MaintenanceRelationType = "上位" | "下位" | "原因" | "结果" | "对比" | "应用" | "方法" | "约束" | "受约束";
 export interface MaintenanceRelatedEntry { type?: MaintenanceRelationType; targetPath: string; reason: string; reverseReason?: string }
 export interface MaintenanceSemanticDecision {
   kind: "new" | "same_point" | "uncertain";

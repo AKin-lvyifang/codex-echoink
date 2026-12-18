@@ -76,8 +76,15 @@ export async function runMemoryLifecycleScenarios(): Promise<void> {
     const primary = (await fixture.repository.write({ operation: "create", kind: "fact", title: "用药安全", recallWhen: "用药", content: "青霉素过敏。".repeat(40), basis: "explicit", pinned: true }, { ...runtime, explicitlyAuthorized: true })).record!;
     const updated = (await fixture.repository.write({ operation: "supersede", targetId: primary.id, title: "用药限制", content: "对青霉素过敏", recallWhen: "用药", basis: "explicit", reason: "更新" }, runtime)).record!;
     assert.equal(updated.pinned, true);
+    assert.ok(primary.pinnedAt && primary.pinnedAt > 0);
+    assert.equal(updated.pinnedAt, primary.pinnedAt);
     const corrected = (await fixture.repository.supersedeFromUserCorrection({ targetId: updated.id, title: "用药禁忌", content: "对青霉素过敏。".repeat(40), recallWhen: "用药", reason: "用户修正", expectedRevision: updated.revision })).record!;
     assert.equal(corrected.pinned, true);
+    const standing = await fixture.repository.loadStandingSnapshot();
+    assert.equal(standing.pinned.length, 1);
+    assert.equal(standing.pinned[0].pinnedAt, primary.pinnedAt);
+    assert.equal(standing.pinned[0].content, corrected.content);
+    assert.ok(!("source" in standing.pinned[0]) && !("agent" in standing));
     const harness = new PersonalMemoryRecallHarness(fixture.repository);
     const prepared = await harness.prepareTurnContext({ ...runtime, query: "安排晚宴菜单", tokenBudget: 1 });
     assert.equal(prepared.core?.[0]?.id, corrected.id);

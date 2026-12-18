@@ -11,7 +11,7 @@ import { renderActivityHeatmap, setActivityHeatmapsActive } from "../settings/ac
 import { knowledgeMaintenanceHistoryTitle, knowledgeMaintenanceHistoryDescription, knowledgeMaintenanceHistoryStatus, knowledgeUpgradeHistorySummary, renderKnowledgeMaintenanceHistoryList, renderKnowledgeMaintenanceRecordDetail, openKnowledgeMaintenancePath } from "../settings/knowledge-maintenance-history";
 import type { KnowledgeMaintenanceRecord } from "../knowledge-base/maintenance-record";
 import type { MaintenanceUpgradePreview, MaintenanceUpgradeSnapshot, MaintenanceUpgradeSurface } from "../knowledge-base/maintenance-upgrade-contract";
-import { maintenanceActivityText, maintenanceTaskStateLabel, maintenanceTaskTitle, type MaintenanceActivity } from "../knowledge-base/maintenance-activity";
+import { memoryOptimizationText, maintenanceActivityText, maintenanceTaskStateLabel, maintenanceTaskTitle, type MaintenanceActivity } from "../knowledge-base/maintenance-activity";
 import { maintenancePageLabel } from "../knowledge-base/maintenance-user-copy";
 import { renderMaintenanceProgressBar } from "../ui/codex-view/knowledge-linking-progress";
 import { ForegroundView } from "../ui/foreground-view";
@@ -236,6 +236,7 @@ export class KnowledgePageView extends ItemView {
   }
   private upgradeResult(upgrade: MaintenanceUpgradeSnapshot): string {
     const done = upgrade.completed;
+    if (done && upgrade.purpose === "optimize-memory") return memoryOptimizationText(done.wiki, done.memory, true, this.plugin.settings.settingsLanguage === "en");
     return done ? this.t(`已补 ${done.sources} 篇资料状态 · ${done.links} 条链接 · ${done.wiki} 页 Wiki 类型`, `${done.sources} source statuses · ${done.links} links · ${done.wiki} Wiki types added`) : "";
   }
   private renderUpgradeBanner(): void {
@@ -256,6 +257,13 @@ export class KnowledgePageView extends ItemView {
       return;
     }
     const ready = upgrade.status === "ready", activity = this.upgradeActivity();
+    if (upgrade.purpose === "optimize-memory") {
+      const result = upgrade.status === "completed" ? this.upgradeResult(upgrade) : "";
+      host.createSpan({ text: result || (activity ? maintenanceActivityText(activity, this.plugin.settings.settingsLanguage === "en")
+        : upgrade.message || this.t("优化记忆", "Optimize memory")) });
+      this.button(host, this.t("查看清单", "View details"), () => this.openPage("upgrade"), "is-secondary").disabled = this.upgradeBusy;
+      return;
+    }
     const additions: string[] = [];
     if (upgrade.counts.sourceStatusCount) additions.push(this.t(`${upgrade.counts.sourceStatusCount} 篇资料待补状态`, `${upgrade.counts.sourceStatusCount} sources need status`));
     if (upgrade.counts.sourceLinkCount) additions.push(this.t(`${upgrade.counts.sourceLinkCount} 篇资料待补链接`, `${upgrade.counts.sourceLinkCount} sources need links`));
@@ -335,7 +343,8 @@ export class KnowledgePageView extends ItemView {
     this.secondaryCleanup?.(); this.secondaryCleanup = null; this.reset(host);
     const page = host.createDiv({ cls: "knowledge-upgrade-page" });
     this.button(page, this.t("返回知识库", "Back to knowledge"), () => this.openPage("overview")).dataset.upgradeAction = "back";
-    page.createEl("h1", { text: this.t("知识库升级检查", "Legacy knowledge upgrade") });
+    const optimizing = upgrade?.purpose === "optimize-memory";
+    page.createEl("h1", { text: optimizing ? this.t("优化记忆", "Optimize memory") : this.t("知识库升级检查", "Legacy knowledge upgrade") });
     const showingPreview = preview && (!upgrade || upgrade.status === "ready" || upgrade.status === "scanning" || upgrade.status === "failed" && !upgrade.recordId);
     if (showingPreview) {
       page.createEl("p", { cls: "knowledge-upgrade-intro", text: this.t("确认后会补上资料状态、Wiki 类型和资料指向 Wiki 的链接。原文、已有属性和旧报告都不改。", "Confirmation adds source statuses, Wiki types and links from sources to Wiki notes. Original text, existing properties and old reports stay unchanged.") });
@@ -375,7 +384,7 @@ export class KnowledgePageView extends ItemView {
       this.upgradePreview = preview;
     } else {
       const status = page.createDiv({ cls: "knowledge-upgrade-progress", attr: { role: "status", "aria-live": "polite" } });
-      status.createEl("strong", { text: activity ? `${maintenanceTaskTitle(activity, this.plugin.settings.settingsLanguage === "en")} · ${maintenanceTaskStateLabel(activity, this.plugin.settings.settingsLanguage === "en")}`
+      if (!optimizing || !activity) status.createEl("strong", { text: activity ? `${maintenanceTaskTitle(activity, this.plugin.settings.settingsLanguage === "en")} · ${maintenanceTaskStateLabel(activity, this.plugin.settings.settingsLanguage === "en")}`
         : this.t(upgrade?.status === "completed" ? "已完成" : upgrade?.status === "running" ? "进行中" : "没做完", upgrade?.status === "completed" ? "Completed" : upgrade?.status === "running" ? "In progress" : "Not finished") });
       if (activity) { status.createDiv({ text: maintenanceActivityText(activity, this.plugin.settings.settingsLanguage === "en") }); renderMaintenanceProgressBar(status, activity); }
       const result = upgrade && this.upgradeResult(upgrade);
@@ -392,7 +401,7 @@ export class KnowledgePageView extends ItemView {
       if (reviewIssues.length) {
         const review = page.createEl("details", { cls: "knowledge-rules knowledge-upgrade-review" });
         review.createEl("summary", { text: this.t("需要你看的清单", "Items to review") });
-        review.createEl("p", { text: this.t("下面这些资料请你再看一眼，也可以之后再整理。原文件都保留了，升级已补好的内容不受影响。", "You can review these notes now or organize them later. Original files are preserved, and completed additions are unaffected.") });
+        if (!optimizing) review.createEl("p", { text: this.t("下面这些资料请你再看一眼，也可以之后再整理。原文件都保留了，升级已补好的内容不受影响。", "You can review these notes now or organize them later. Original files are preserved, and completed additions are unaffected.") });
         for (const issue of reviewIssues) {
           const row = review.createDiv({ cls: "knowledge-upgrade-issue" });
           row.createDiv({ text: `${issue.title || issue.path ? `${maintenancePageLabel(issue.title || issue.path!)}：` : ""}${issue.message}` });
@@ -401,8 +410,8 @@ export class KnowledgePageView extends ItemView {
       const actions = page.createDiv({ cls: "knowledge-upgrade-actions" });
       if (upgrade?.status === "running") this.button(actions, this.t("停止", "Stop"), () => this.upgradeAction("stop"), "is-secondary").dataset.upgradeAction = "stop";
       if (upgrade?.recordId && (upgrade.status === "interrupted" || upgrade.status === "failed")) {
-        if (upgrade.purpose !== "checkup") this.button(actions, this.t("结束升级", "End upgrade"), () => this.upgradeAction("abandon"), "is-secondary").dataset.upgradeAction = "abandon";
-        this.button(actions, this.t("继续升级", "Continue upgrade"), () => this.upgradeAction("resume"), "is-primary").dataset.upgradeAction = "resume";
+        if (upgrade.purpose !== "checkup") this.button(actions, optimizing ? this.t("结束优化", "End optimization") : this.t("结束升级", "End upgrade"), () => this.upgradeAction("abandon"), "is-secondary").dataset.upgradeAction = "abandon";
+        this.button(actions, optimizing ? this.t("继续优化", "Resume optimization") : this.t("继续升级", "Continue upgrade"), () => this.upgradeAction("resume"), "is-primary").dataset.upgradeAction = "resume";
       }
     }
     const error = this.upgradeError || this.snapshot?.errors.upgrade;

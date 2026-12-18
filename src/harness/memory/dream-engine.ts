@@ -1,3 +1,5 @@
+import type { ProposalRun } from "./external-memory-reconciler";
+import { parseExternalMemorySource } from "./external-memory";
 import type { DreamAssociationSelection, DreamRunSummary } from "./dream-state-core";
 import { DreamReconciler } from "./dream-reconciler";
 import type { MemoryOriginalQuotePort } from "./memory-quote-core";
@@ -9,6 +11,7 @@ import { memoryAssociationGraph } from "./memory-association";
 import { memoryLifecycle, type MemoryActivityState } from "./memory-relevance";
 import { prepareMemoryCatalog, memoryDirectoryAllows } from "./memory-catalog";
 import { countPromptTokensAsync, countTextTokensAsync } from "../usage/token-estimator";
+import { validRecallUnless } from "./personal-memory-core";
 import { normalizeDreamUserProfileItems, userProfileMemoryEligible } from "./dream-profile-core";
 /**
  * dream-engine.ts — one Dream invocation drains its initial work snapshot.
@@ -137,7 +140,7 @@ export interface DreamRepositoryPort {
   }>>;
   applyCognitiveUpdate(input: Readonly<{
     userContent?: string;
-    associationUpdates?: readonly Readonly<{ id: string; expectedRevision: number; relatedIds: readonly string[] }>[];
+    associationUpdates?: readonly Readonly<{ id: string; expectedRevision: number; relatedIds: readonly string[]; recallUnless?: string }>[];
     secondaryRecords: readonly SecondaryMemoryRecord[];
     extraChanges: readonly Readonly<{ relativePath: string; content: string }>[];
     detail: string;
@@ -151,6 +154,7 @@ export interface DreamRepositoryPort {
     title: string;
     content: string;
     recallWhen: string;
+    recallUnless?: string;
     basis: PersonalMemoryRecord["basis"];
   }>): Promise<Readonly<{ id: string; revision: number }>>;
 }
@@ -181,6 +185,7 @@ export const DEFAULT_DREAM_ENGINE_CONFIG: DreamEngineConfig = Object.freeze({
 });
 
 export interface DreamEngineDeps {
+  readonly reconcileExternal?: (run: ProposalRun) => Promise<boolean>;
   readonly originalQuotes?: MemoryOriginalQuotePort;
   readonly repository: DreamRepositoryPort;
   readonly profileStore: Pick<UserProfileStateStore, "read">;
@@ -281,13 +286,26 @@ export class DreamEngine {
         this.deps.dreamStateStore.invalidate();
       } catch (error) { reconciliationError = errorMessage(error); }
     }
+    // External reports have no verified internal quotes. Never enqueue them for profile derivation.
+    let externalCommitted = false;
+    if (this.deps.reconcileExternal && !reconciliationError) {
+      try {
+        externalCommitted = await this.deps.reconcileExternal({
+          llm: this.deps.llm, signal: this.controller.signal, tokenBudget: this.config.tokenBudget,
+          request: (llm, input, tokens) => this.callModel(llm, input, tokens)
+        });
+      } catch {
+        // Keep unresolved receipts pending. Provider errors can contain private quotations.
+        if (this.controller.signal.aborted) reconciliationError = "dream_cancelled";
+      }
+    }
     const initial = await this.deps.repository.inspect();
-    const memories = new Set(initial.records.filter(record => record.status === "current" && !record.pinned).map(record => record.id));
+    const memories = new Set(initial.records.filter(record => record.status === "current" && !record.pinned && !parseExternalMemorySource(record.source)).map(record => record.id));
     const experiences = new Set((await this.deps.experienceInboxStore.read()).entries.filter(entry => entry.evaluatedAt === null).map(entry => entry.fingerprint));
     const scope = { memories, experiences };
     const processed = new Set<string>();
     let result = this.finish({ startedAt, processedMemoryIds: [], failedMemoryIds: [], factsCreated: 0, factsReused: 0,
-      factsRetired: 0, decayed: 0, autoDisabled: 0, userUpdated: false, providerUnavailable: false, committed: false, error: null });
+      factsRetired: 0, decayed: 0, autoDisabled: 0, userUpdated: false, providerUnavailable: false, committed: externalCommitted, error: null });
     try {
       if (reconciliationError) {
         this.runSummary = { ...this.runSummary, stopReason: this.controller.signal.aborted || reconciliationError === "dream_cancelled" ? "cancelled" : "failed" };
@@ -301,7 +319,7 @@ export class DreamEngine {
       }
       const currentIds = new Set(initial.records.filter(record => record.status === "current").map(record => record.id));
       const ledger = new Map(previous.processedMemorySources.map(source => [source.memoryId, source]));
-      const hasChangedMemory = initial.records.some(record => record.status === "current" && !record.pinned
+      const hasChangedMemory = initial.records.some(record => record.status === "current" && !record.pinned && !parseExternalMemorySource(record.source)
         && (ledger.get(record.id)?.memoryRevision !== record.revision || ledger.get(record.id)?.associationRevision !== record.revision));
       const needsSourceReconciliation = previous.processedMemorySources.some(source => !currentIds.has(source.memoryId));
       if (!hasChangedMemory && !experiences.size && !needsSourceReconciliation && profile?.legacyUserMigration === "done") {
@@ -427,7 +445,7 @@ export class DreamEngine {
     const profileState = (await profileStore.read())
       ?? this.emptyProfile(startedAt);
     const secondaryRecords = [...(await secondaryStore.loadAll())];
-    const currentRecords = inspected.records.filter((record) => record.status === "current");
+    const currentRecords = inspected.records.filter(record => record.status === "current" && !parseExternalMemorySource(record.source));
     const validMemoryIds = new Set(currentRecords.map((record) => record.id));
     const invalidatedProductRunIds = invalidatedMemoryProductRunIds(inspected.records);
     const validProfileSourceIds = new Set(validMemoryIds);
@@ -530,7 +548,7 @@ export class DreamEngine {
     const profileItems: Array<DreamProfileInput["items"][number]> = [];
     const processedSources: Array<{ memoryId: string; memoryRevision: number }> = [];
     const candidatesByParent = new Map<string, SecondaryFactCandidate[]>();
-    const associationUpdates: Array<{ id: string; expectedRevision: number; relatedIds: readonly string[] }> = [];
+    const associationUpdates: Array<{ id: string; expectedRevision: number; relatedIds: readonly string[]; recallUnless?: string }> = [];
     const associationChecked = new Map<string, number>();
     const associationSelections: Array<{ -readonly [K in keyof DreamAssociationSelection]: DreamAssociationSelection[K] }> = [];
     const previousProcessed = new Map(dreamState.processedMemorySources.map(source => [source.memoryId, source]));
@@ -552,7 +570,7 @@ export class DreamEngine {
       const queryText = `${record.title} ${record.content}`, queryTerms = new Set(lexicalTokens(queryText));
       const graph = memoryAssociationGraph(inspected.records);
       const catalog = await prepareMemoryCatalog(currentRecords.filter(candidate => candidate.id !== record.id && memoryDirectoryAllows(candidate))
-        .map(candidate => ({ id: candidate.id, title: candidate.title, recallWhen: candidate.recallWhen, kind: candidate.kind, date: candidate.date,
+        .map(candidate => ({ id: candidate.id, title: candidate.title, recallWhen: candidate.recallWhen, recallUnless: candidate.recallUnless, kind: candidate.kind, date: candidate.date,
           summary: Array.from(candidate.content).slice(0, 200).join(""),
           activity: inspected.activity ? memoryLifecycle(candidate, inspected.activity, this.now()).activity : 0,
           score: lexicalTokens(`${candidate.title} ${candidate.content}`).filter(term => queryTerms.has(term)).length,
@@ -598,12 +616,13 @@ export class DreamEngine {
         }
 
         const relatedIds = parsed.relatedIds; receipt.selectedIds = relatedIds;
-        const changed = JSON.stringify([...(record.related ?? [])].sort()) !== JSON.stringify([...relatedIds].sort());
+        const exclusion = record.recallUnless === undefined && parsed.recallUnless !== undefined ? { recallUnless: parsed.recallUnless } : {};
+        const changed = exclusion.recallUnless !== undefined || JSON.stringify([...(record.related ?? [])].sort()) !== JSON.stringify([...relatedIds].sort());
         const resultingRevision = changed ? commitRevision : record.revision;
         if (changed) {
-          associationUpdates.push({ id: record.id, expectedRevision: record.revision, relatedIds });
+          associationUpdates.push({ id: record.id, expectedRevision: record.revision, relatedIds, ...exclusion });
           const position = currentRecords.findIndex(candidate => candidate.id === record.id);
-          currentRecords[position] = { ...record, related: relatedIds, revision: resultingRevision };
+          currentRecords[position] = { ...record, ...exclusion, related: relatedIds, revision: resultingRevision };
         }
         associationChecked.set(record.id, resultingRevision);
 
@@ -662,7 +681,7 @@ export class DreamEngine {
       const queryText = associationOnlyRecords.map(record => `${record.title} ${record.content}`).join("\n");
       const queryTerms = new Set(lexicalTokens(queryText));
       const directory = currentRecords.filter(record => memoryDirectoryAllows(record)).map(record => ({
-        id: record.id, title: record.title, recallWhen: record.recallWhen, kind: record.kind, date: record.date,
+        id: record.id, title: record.title, recallWhen: record.recallWhen, recallUnless: record.recallUnless, kind: record.kind, date: record.date,
         summary: Array.from(record.content).slice(0, 200).join(""),
         activity: inspected.activity ? memoryLifecycle(record, inspected.activity, this.now()).activity : 0,
         score: lexicalTokens(`${record.title} ${record.content}`).filter(term => queryTerms.has(term)).length,
@@ -1164,7 +1183,8 @@ export function buildDreamPrompts(
     "",
     "本次结构化输出协议：",
     "固定记忆和用户手动编辑的画像由用户维护，不得修改固定状态或覆盖手动画像。",
-    "1. 始终只输出一个 JSON 对象，键为 secondaryFacts、userProfileItems、relatedIds（缺一即失败）；无变化时三个数组为空；不要 Markdown 围栏、注释或解释。",
+    "1. 始终只输出一个 JSON 对象，必填键为 secondaryFacts、userProfileItems、relatedIds，另可给字符串 recallUnless。无变化时三个数组为空；不要 Markdown 围栏、注释或解释。",
+    "仅当本条一级记忆缺少 recallUnless 时，一并用一句话写何时不用这条记忆。只写有依据、容易与适用情形混淆的例外，拿不准给空字符串，不编造偏好。最多 500 字。",
     `2. secondaryFacts：0-${SECONDARY_MAX_CANDIDATES} 条临时候选（宁缺毋滥，没有可靠推理就输出空数组），作为未来相关查询召回这条记忆的桥梁概念（上位类别、具体实例、属性、场景、常见联想）。`,
     `3. 每条 secondaryFact 必须包含：{"title":≤${SECONDARY_TITLE_MAX_CHARS}字, "content":≤${SECONDARY_CONTENT_MAX_CHARS}字且使用不确定语气如"可能/也许相关/可参考", "recallWhen":≤${SECONDARY_RECALL_WHEN_MAX_CHARS}字, "matchTerms":≤${SECONDARY_MAX_MATCH_TERMS}个完整词或短语且每个≤${SECONDARY_MATCH_TERM_MAX_CHARS}字（禁止单个汉字）, "relation":"category|instance|attribute|context|associated", "supportLevel":"direct|strong_inference|weak_inference"（direct=记忆直接陈述，strong_inference=强推理，weak_inference=弱联想）, "reason":≤${SECONDARY_REASON_MAX_CHARS}字, "evidence":≤${SECONDARY_EVIDENCE_MAX_CHARS}字，说明该事实如何由这条一级记忆推导}。任一字段缺失或越界整条丢弃，不截断。`,
     "4. 允许带「可能、也许相关、可参考」等不确定口径的保守推理（包括饮食禁忌关联到相关食物类别这类生活化桥接）；但禁止：把推理表述为用户亲口说过的话；给出确定诊断、确定因果或确定身份结论；把二级事实写成一级事实口径；生成三级或更深的推理链。",
@@ -1179,6 +1199,7 @@ export function buildDreamPrompts(
       basis: record.basis,
       title: record.title,
       recallWhen: record.recallWhen,
+      recallUnless: record.recallUnless,
       content
     }
   });
@@ -1212,7 +1233,7 @@ export function buildDreamProfileSources(
   experiences: readonly DreamPublicExperience[],
   maxInputChars: number
 ): readonly DreamProfileSource[] {
-  const sources: DreamProfileSource[] = memories.map((record) => {
+  const sources: DreamProfileSource[] = memories.filter(record => !parseExternalMemorySource(record.source)).map((record) => {
     const sourceGroup = memorySourceGroup(record.source, record.id);
     const content = record.content.slice(0, maxInputChars);
     return Object.freeze({
@@ -1414,6 +1435,7 @@ export interface ParsedDreamFact {
 }
 
 export interface ParsedDreamOutput {
+  readonly recallUnless?: string;
   readonly facts: readonly ParsedDreamFact[];
   readonly relatedIds: readonly string[];
   readonly profileItems: Array<{ section: UserProfileSection; profileKey: string; text: string }>;
@@ -1433,7 +1455,7 @@ export function parseDreamOutput(raw: string, allowedIds: readonly string[] = []
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const root = parsed as Record<string, unknown>;
-  const allowedKeys = new Set(associationOnly ? ["relatedIds"] : ["secondaryFacts", "userProfileItems", "relatedIds"]);
+  const allowedKeys = new Set(associationOnly ? ["relatedIds"] : ["secondaryFacts", "userProfileItems", "relatedIds", "recallUnless"]);
   if (!Array.isArray(root.relatedIds) || root.relatedIds.length > 5 || new Set(root.relatedIds).size !== root.relatedIds.length
     || root.relatedIds.some(id => typeof id !== "string" || !allowedIds.includes(id))) return null;
   if (!associationOnly && (!Array.isArray(root.secondaryFacts) || !Array.isArray(root.userProfileItems))) return null;
@@ -1465,7 +1487,8 @@ export function parseDreamOutput(raw: string, allowedIds: readonly string[] = []
 
   const profileItems = normalizeDreamUserProfileItems(root.userProfileItems);
 
-  return Object.freeze({ facts, profileItems, relatedIds: root.relatedIds as string[] });
+  return Object.freeze({ facts, profileItems, relatedIds: root.relatedIds as string[],
+    ...(validRecallUnless(root.recallUnless) ? { recallUnless: root.recallUnless.trim() } : {}) });
 }
 
 function sha256Text(text: string): string {

@@ -84,7 +84,7 @@ Promise<void> {
       tool: wrappedWriteTool,
       toolCallId: "agent-loop-valid-write",
       arguments: {
-        request: JSON.stringify(createArguments("fact").request)
+        request: JSON.stringify({ ...createArguments("fact").request, recallUnless: "仅要求翻译时" })
       },
       beforeToolCall: async (event, signal) => {
         order.push("validated");
@@ -106,6 +106,7 @@ Promise<void> {
     assert.equal(prepareCalls, 1);
     assert.equal(executeCalls, 1, "the validated memory_write executes exactly once");
     assert.equal(lastToolExecution(validEvents)?.isError, false);
+    assert.equal((await fixture.repository.inspect()).records[0].recallUnless, "仅要求翻译时");
 
     const invalidCases = [
       { name: "invalid-json", request: "not-json" },

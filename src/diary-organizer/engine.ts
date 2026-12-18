@@ -1,3 +1,4 @@
+import { redactDecisionText } from "../security/local-secrets";
 import { diaryLifeEvidence, isDiaryMood, type DiaryMood } from "./life-extraction";
 import { CAUSE } from "../core/error-copy";
 import { diaryFingerprint, matchDiaryItem, sameCandidate } from "./identity";
@@ -326,10 +327,15 @@ export class DiaryOrganizerEngine {
     const entries: { id: string; text: string; date: string; candidate: string }[] = [];
     const expenses: { id: string; text: string; existing: string; date: string; candidate: string }[] = [], todoPairs: { id: string; a: string; b: string }[] = [];
     const pairOwner = new Map<string, { index: number; match: string }>();
+    const safeContent = redactDecisionText(content, true);
     for (const [index, candidate] of candidates.entries()) {
       if (candidate.type === "finance") {
         if (!Number.isSafeInteger(candidate.amountCents) || candidate.amountCents <= 0 || !validDiaryDate(candidate.date) || typeof candidate.merchant !== "string") continue;
-        const context = diaryCandidateContext(candidate, content) || candidate.quote;
+        // Mask before selecting the surrounding 100 characters, even when the
+        // quotation starts inside a credential. Local validation keeps the raw diary.
+        const position = content.indexOf(candidate.quote);
+        const quote = position < 0 ? redactDecisionText(candidate.quote) : safeContent.slice(position, position + candidate.quote.length);
+        const context = diaryCandidateContext({ ...candidate, quote }, safeContent) || quote;
         // 日记日期和抽出的这笔一起给，判断模型才能对上“昨晚打车 35”和已有的“11-07 23:40”。
         const facts = { date: diaryDate, candidate: `${candidate.merchant} ${yuan(candidate.amountCents)} 元 · ${candidate.date}` };
         if (entries.length < 20) entries.push({ id: `e${index}`, text: context, ...facts });

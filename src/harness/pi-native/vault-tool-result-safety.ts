@@ -2,7 +2,7 @@ import { getDesktopUtil } from "../../platform/desktop-runtime";
 
 export const ECHOINK_LOCAL_SECRETS_V1 =
   "echoink-local-secrets-v1" as const;
-import { redactEchoInkLocalSecretsV1 } from "../../security/local-secrets";
+import { redactExternalText, redactEchoInkLocalSecretsV1, replaceKnownSecrets } from "../../security/local-secrets";
 
 const { TextDecoder } = getDesktopUtil();
 export { REDACTED_SECRET, redactEchoInkLocalSecretsV1 } from "../../security/local-secrets";
@@ -32,6 +32,7 @@ export interface SecureVaultToolResultInput {
   readonly effectType: "read" | "user_write";
   readonly egressPolicy: string;
   readonly value: unknown;
+  readonly mcpToken?: string;
   readonly sizeLimitBytes: number;
   readonly egress: VaultToolResultEgressPort;
 }
@@ -50,14 +51,25 @@ export interface SecureVaultToolResult {
 export async function secureVaultToolResult(
   input: Readonly<SecureVaultToolResultInput>
 ): Promise<Readonly<SecureVaultToolResult>> {
-  let serialized = serializeToolResult(input.value);
-  const failure = failureEnvelope(input.value);
+  // Redact unescaped strings rather than editing JSON quotes. Keep vault-relative
+  // references resolvable even when a subdirectory contains non-Latin characters.
+  const mcp = input.egressPolicy === "echoink-external-mcp-v1";
+  // Chat materials are already JSON. Applying credential patterns to escaped quotes corrupts the envelope.
+  const chatJson = input.toolId === "knowledge_chat_resource" && typeof input.value === "string" && input.value.startsWith("{");
+  const structured = mcp || chatJson;
+  let serialized = structured ? JSON.stringify(chatJson ? JSON.parse(input.value) : input.value, (key, value: unknown) => {
+    if (typeof value !== "string") return value;
+    if (["vaultRelativePath", "path", "file", "referenceId"].includes(key) && !/^(?:[a-z]:|[/\\]|~\/)/iu.test(value))
+      return redactEchoInkLocalSecretsV1(replaceKnownSecrets(value, [input.mcpToken ?? ""]));
+    return redactExternalText(value, input.mcpToken);
+  }) : serializeToolResult(input.value);
+  const failure = !structured && failureEnvelope(input.value);
   if (failure) {
     serialized = serializeToolResult({ ...failure, ...(input.value as Record<string, unknown>) });
     // Keep a valid, actionable failure when a readback body exhausts the budget.
     if (Buffer.byteLength(serialized, "utf8") > input.sizeLimitBytes) serialized = serializeToolResult({ ...failure, readbackOmitted: true });
   }
-  const redacted = redactEchoInkLocalSecretsV1(serialized);
+  const redacted = structured ? serialized : redactEchoInkLocalSecretsV1(serialized);
   const limited = truncateUtf8(redacted, input.sizeLimitBytes);
   const byteLength = Buffer.byteLength(limited.text, "utf8");
   await input.egress.assertAllowed(Object.freeze({

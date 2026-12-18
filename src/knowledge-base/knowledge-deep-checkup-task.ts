@@ -3,6 +3,7 @@ import {
   deepFindingSuppressed,
   parseDeepCheckupFindings,
   type DeepCheckupDocument,
+  type DeepCheckupFinding,
   type DeepCheckupSnapshot,
   type DeepCheckupTask,
 } from "./knowledge-deep-checkup";
@@ -38,6 +39,27 @@ export class KnowledgeDeepCheckupTaskService {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   }
+  private conflicts?: Map<string, DeepCheckupFinding[]>;
+  private revision = 0;
+  get recallRevision(): number { return this.revision; }
+
+  /** Index persisted pairs only. Recall verifies the matching endpoints, never the full diagnosis. */
+  async contradictionsFor(paths: readonly string[]): Promise<DeepCheckupFinding[]> {
+    await this.ready;
+    if (!this.conflicts) {
+      this.conflicts = new Map();
+      for (const batch of this.task?.batches ?? []) for (const finding of batch.findings ?? []) {
+        if (finding.kind !== "contradiction" || finding.paths.length !== 2) continue;
+        for (const path of finding.paths) {
+          const list = this.conflicts.get(path) ?? [];
+          list.push(finding);
+          this.conflicts.set(path, list);
+        }
+      }
+    }
+    return [...new Set(paths.flatMap(path => this.conflicts!.get(path) ?? []))];
+  }
+
   async snapshot(): Promise<DeepCheckupSnapshot> {
     await this.ready;
     const task = this.task;
@@ -169,6 +191,8 @@ export class KnowledgeDeepCheckupTaskService {
     await this.persist();
   }
   private async persist() {
+    this.conflicts = undefined;
+    this.revision++;
     await this.host.save(structuredClone(this.task!));
     for (const listener of this.listeners) listener();
   }

@@ -115,6 +115,7 @@ export interface DreamCorrectionMutation {
   readonly title?: string;
   readonly content?: string;
   readonly recallWhen?: string;
+  readonly recallUnless?: string;
   readonly fields?: Readonly<Pick<PersonalMemoryRecord, "scope" | "asOf" | "due" | "remindAt">>;
   readonly derived?: Readonly<{
     facts: readonly import("./secondary-memory-store").SecondaryFactCandidate[];

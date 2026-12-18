@@ -14,7 +14,8 @@ import { FilePhase3MaintenanceStateStore, ProductionPiKnowledgeMaintenanceToolPo
 import { emptyKnowledgeFolderBindings, registerKnowledgeFolderBindings } from "../knowledge-base/root-paths";
 import { createMaintenanceSectionSnapshot } from "../knowledge-base/maintenance-section-patch";
 import { MAINTENANCE_KNOWLEDGE_TYPES } from "../knowledge-base/maintenance-knowledge-types";
-import { applyMaintenanceRelatedEntries } from "../knowledge-base/maintenance-p2-planning";
+import { KnowledgeAgentIndex } from "../knowledge-base/knowledge-agent-index";
+import { applyMaintenanceRelatedEntries, readMaintenanceRelatedBlock, maintenancePlanRelations } from "../knowledge-base/maintenance-p2-planning";
 import { isMaintenanceSourceProcessed } from "../knowledge-base/maintenance-source-state";
 import { releaseMaintenancePages } from "../knowledge-base/maintenance-page-lock";
 import { createKnowledgeMaintenanceResultEnvelope } from "../knowledge-base/knowledge-maintenance-result";
@@ -25,7 +26,7 @@ import { maintenanceVisibleCopyIsSafe } from "../knowledge-base/maintenance-user
 import type { MaintenanceKnowledgeType, MaintenanceKnowledgeUnit } from "../knowledge-base/maintenance-p2-contract";
 import type { MaintenanceP1Action, MaintenanceWritingItem } from "../knowledge-base/maintenance-p1-contract";
 const revision = (text: string) => `sha256:${createHash("sha256").update(text).digest("hex")}`;
-const page = (title: string, type: MaintenanceKnowledgeType = "概念", aliases: string[] = []) => `---\n类型: ${type}\naliases: ${JSON.stringify(aliases)}\n---\n# ${title}\n${title}的独立定义与适用范围。\n\n## 自定义知识正文\n这里说明${title}的证据、边界及可复用要点。\n\n## 相关条目\n\n`;
+const page = (title: string, type: MaintenanceKnowledgeType = "概念", aliases: string[] = []) => `---\n类型: ${type}\n何时需要: 需要核对此知识点的定义时。\n何时不需要: 询问无关概念时。\naliases: ${JSON.stringify(aliases)}\n---\n# ${title}\n${title}的独立定义与适用范围。\n\n## 自定义知识正文\n这里说明${title}的证据、边界及可复用要点。\n\n## 相关条目\n\n`;
 
 export async function runKnowledgeMaintainP2Tests(root: string): Promise<void> {
   const report: unknown[] = [];
@@ -394,6 +395,58 @@ export async function runKnowledgeMaintainP2Tests(root: string): Promise<void> {
     f.ok(await f.call({stage:"resume"},sourcePaths.slice(20)));
     assert.deepEqual(f.writes,writes); assert.equal((await fs.stat(path.join(f.vault,target))).mtimeMs,stat.mtimeMs);
     await fs.writeFile(path.join(root,"updated-page-sample.md"),second);
+  });
+  await scenario("mandatory-rule-bidirectional-repeat", async f => {
+    const paths = ["raw/报销.md", "raw/上限.md"];
+    await f.write(paths[0], "# 申请说明\n提交出差报销时必须遵守费用上限。\n");
+    await f.write(paths[1], "# 限额规定\n住宿报销每晚不得超过五百元。\n");
+    const flow = await f.unit("flow", paths[0], "报销流程", "方法 / 流程");
+    const rule = await f.unit("rule", paths[1], "费用上限");
+    flow.aliases = ["费用申请", "差旅费怎么报", "怎么用"];
+    rule.aliases = ["出差住宿最多能报多少", "怎么用"];
+    f.ok(await f.decompose(paths, [flow, rule]));
+    const a = f.item("flow", "wiki/报销流程.md", [paths[0]], [flow.id]);
+    const b = f.item("rule", "wiki/费用上限.md", [paths[1]], [rule.id]);
+    const reason = "申请住宿报销必须遵守费用上限。", reverseReason = "上限限定了报销流程可申请的金额。";
+    a.knowledge!.related = [{ targetPath: b.targetPath, type: "约束", reason, reverseReason }];
+    b.knowledge!.related = [{ targetPath: a.targetPath, type: "对比", reason: reverseReason, reverseReason: reason }];
+    assert.throws(() => maintenancePlanRelations([a,b]), /互相矛盾/u);
+    delete b.knowledge!.related;
+    f.ok(await f.call({stage:"plan",writingPlan:[a,b]}, paths));
+    const draft = page(flow.title, flow.type).replace("需要核对此知识点的定义时。", "准备申请差旅报销时。").replace("询问无关概念时。", "预订酒店时。");
+    assert.notEqual((await f.call({stage:"write",pageId:a.id,content:draft.replace(/^何时不需要:.*$/mu,"")}, paths)).status,"completed");
+    assert.ok(!f.writes.includes(a.targetPath));
+    f.ok(await f.call({stage:"write",pageId:a.id,content:draft}, paths));
+    f.ok(await f.call({stage:"write",pageId:b.id,content:page(rule.title)}, paths));
+    const before = await Promise.all([a,b].map(item => f.read(item.targetPath)));
+    assert.ok(before[0].includes("费用申请") && before[0].includes("差旅费怎么报") && !before[0].includes("怎么用"));
+    for (const [i, source] of before.entries()) {
+      const entries = readMaintenanceRelatedBlock(source)!.entries;
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0].targetPath, i ? a.targetPath : b.targetPath);
+      assert.equal(entries[0].type, i ? "受约束" : "约束");
+      assert.equal(entries[0].reason, i ? reverseReason : reason);
+      assert.equal(applyMaintenanceRelatedEntries(source, maintenancePlanRelations([a,b]).get([a,b][i].targetPath)!, source), source);
+      assert.match(source, /何时需要: .+\n何时不需要: .+/u);
+    }
+    assert.equal(readMaintenanceRelatedBlock("# 说明\n- 约束：[[费用上限]] — 普通双链。"), null);
+    assert.equal(readMaintenanceRelatedBlock(before[0].replace("- 约束：[[", "- [["))!.entries[0].type, undefined);
+    assert.throws(() => readMaintenanceRelatedBlock(before[0].replace("<!-- echoink-related:END -->", "")), /标记损坏/u);
+    assert.throws(() => readMaintenanceRelatedBlock(before[0] + before[0]), /标记损坏/u);
+    const writes = [...f.writes];
+    f.ok(await f.call({stage:"resume"},paths));
+    await f.restart();
+    f.conversation("mandatory-rule-next-run");
+    const repeated = await f.call({ stage: "inspect", view: "pages" }, paths);
+    f.ok(repeated);
+    assert.deepEqual(repeated.processedSourcePaths?.slice().sort(), paths.slice().sort());
+    assert.equal(repeated.maintenanceResult?.status, "noop");
+    assert.deepEqual(await Promise.all([a,b].map(item => f.read(item.targetPath))),before);
+    assert.deepEqual(f.writes,writes);
+    const index = new KnowledgeAgentIndex({ vaultPath:f.vault, storageRootPath:f.privateRoot });
+    const hit = (await index.search({query:flow.title,kinds:["wiki"]})).hits.find(hit => hit.vaultRelativePath === a.targetPath);
+    assert.equal(hit?.recallWhen,"准备申请差旅报销时。");
+    assert.equal(hit?.skipWhen,"预订酒店时。");
   });
   await scenario("uncertain-mutual-related-preserved-after-defer", async f => {
     const old = "wiki/协议.md", oldBody = "# 协议\n协议是参与者共同遵循的交互约定。\n\n## 相关条目\n手写关系：仍应保留。\n";

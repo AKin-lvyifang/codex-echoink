@@ -1,3 +1,4 @@
+import { safeWikiSpan } from "./wiki-recall-page";
 import { knowledgeRootRole, resolveKnowledgePath, knowledgePathRole } from "./root-paths";
 import { KNOWLEDGE_SEARCH_KINDS, type KnowledgeSearchKind } from "./search/contracts";
 import type { KnowledgeBodySearchPort } from "./vault-body-search";
@@ -132,6 +133,7 @@ interface KnowledgeCandidate {
 }
 
 export interface KnowledgeRetrievalCandidatePolicy {
+  readonly chatRecall?: boolean;
   readonly kinds?: readonly KnowledgeSearchKind[];
   /** Candidate-only restriction; explicitly requested sources keep their read path. */
   readonly allowsCandidate?: (relativePath: string) => boolean;
@@ -253,7 +255,8 @@ export class KnowledgeReferenceBuilder {
           normalized.vaultRelativePath,
           true
         );
-        const expectedExcerpt = sliceKnowledgeSourceSpan(snapshot.lines, normalized);
+        const expectedExcerpt = snapshot.sourceType === "wiki" && normalized.wiki?.redacted
+          ? safeWikiSpan(snapshot.lines, normalized) : sliceKnowledgeSourceSpan(snapshot.lines, normalized);
         const expectedId = knowledgeSpanReferenceId(snapshot.vaultRelativePath, snapshot.contentRevision, normalized);
         if (
           snapshot.contentRevision !== normalized.contentRevision
@@ -561,6 +564,7 @@ export class KnowledgeRetriever {
     }
     const searchPage = (cursor?: string) => this.agentIndex!.search({
       query: searchQuestion,
+      ...(policy.chatRecall ? { chatRecall: true } : {}),
       signal: request.signal,
       limit: Math.max(0, limit - references.length),
       ...(policy.kinds ? { kinds: [...policy.kinds] } : {}),
@@ -1381,7 +1385,7 @@ function normalizeKnowledgeReferenceLimit(limit: number | undefined): number {
   return Math.min(MAX_KNOWLEDGE_REFERENCES, Math.floor(limit));
 }
 
-function uniqueExplicitKnowledgePaths(paths: readonly string[]): string[] {
+export function uniqueExplicitKnowledgePaths(paths: readonly string[]): string[] {
   const result = new Set<string>();
   for (const relativePath of paths) {
     result.add(normalizeKnowledgeRelativePath(relativePath, true));

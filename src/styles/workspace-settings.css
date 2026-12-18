@@ -2599,6 +2599,35 @@ body:not(.is-mobile) .echoink-workbench .wb-modules > .wb-button > .echoink-plug
 .echoink-settings-aligned .echoink-mcp-server-settings textarea.echoink-mcp-server-setup { display: block; width: calc(100% - 36px); margin: 12px 18px; resize: vertical; font-family: var(--font-monospace); white-space: pre-wrap; overflow-wrap: anywhere; }
 .echoink-mcp-server-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding: 0 18px 16px; }
 .echoink-mcp-server-settings [hidden] { display: none; }
+.echoink-mcp-group { border-top: 1px solid var(--background-modifier-border); }
+.echoink-mcp-group-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 26px; padding: 18px 18px 4px; font-size: 13px; font-weight: 600; line-height: 1.55; color: var(--text-normal); }
+.echoink-mcp-row { display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 13px 18px; }
+.echoink-mcp-row + .echoink-mcp-row { border-top: 1px solid var(--background-modifier-border); }
+.echoink-mcp-row-copy { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.echoink-mcp-row-name { font-size: 13px; color: var(--text-normal); overflow-wrap: anywhere; }
+.echoink-mcp-row-sub { font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
+.echoink-mcp-row-error { font-size: 12px; color: var(--text-error); overflow-wrap: anywhere; }
+.echoink-mcp-empty { min-height: 0; }
+.echoink-mcp-path { font-family: var(--font-monospace); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal; }
+.echoink-mcp-path.is-empty { font-family: inherit; }
+.echoink-mcp-code { font-family: var(--font-monospace); font-weight: 600; color: var(--text-normal); letter-spacing: .12em; font-variant-numeric: tabular-nums; }
+.echoink-mcp-url { font-family: var(--font-monospace); color: var(--text-normal); user-select: text; }
+.echoink-mcp-row-actions { display: flex; align-items: center; gap: 4px; flex: none; }
+.echoink-mcp-binding:hover, .echoink-mcp-binding:focus-within { background: var(--background-modifier-hover); }
+.echoink-mcp-binding .echoink-settings-inline-confirm { flex-basis: 100%; }
+.echoink-mcp-binding.has-echoink-inline-confirm { flex-wrap: wrap; }
+.echoink-mcp-form { flex-direction: column; align-items: stretch; gap: 10px; }
+.echoink-mcp-form-file { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.echoink-mcp-form-file .echoink-mcp-path { flex: 1; min-width: 0; }
+.echoink-mcp-form-file button, .echoink-mcp-row > button { flex: none; }
+.echoink-mcp-form-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.echoink-file-confirm-facts { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 6px 12px; margin: 0 0 12px; font-size: 13px; }
+.echoink-file-confirm-facts dt { color: var(--text-muted); }
+.echoink-file-confirm-facts dd { margin: 0; color: var(--text-normal); overflow-wrap: anywhere; }
+.echoink-file-confirm-facts dd.is-mono { font-family: var(--font-monospace); font-size: 12px; }
+.echoink-file-confirm-note { margin: 0 0 12px; font-size: 12px; color: var(--text-muted); }
+.echoink-file-confirm-label { margin: 12px 0 4px; font-size: 12px; font-weight: 600; color: var(--text-normal); }
+.echoink-file-confirm-text { max-height: 200px; overflow: auto; margin: 0; padding: 10px 12px; border: 1px solid var(--background-modifier-border); border-radius: 8px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Desktop weather selection stays inside the existing General settings group. */
 .echoink-settings-demo .echoink-weather-city-control { display: flex; gap: 8px; align-items: center; min-width: 0; max-width: 320px; }
 .echoink-settings-demo .echoink-weather-city-control input { min-width: 0; width: 100%; }

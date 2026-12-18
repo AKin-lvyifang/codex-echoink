@@ -1,3 +1,4 @@
+import { redactDecisionText, redactEchoInkLocalSecretsV1 } from "../../security/local-secrets";
 import { PersonalMemoryAccessError } from './personal-memory-error';
 import { memoryDirectoryAllows } from './memory-catalog';
 import { memoryAssociationGraph, relatedMemoryTargets, MEMORY_ASSOCIATION_ADMISSION_THRESHOLD, type MemoryAssociationJudgment, type MemoryAssociationOrigin } from './memory-association';
@@ -122,6 +123,7 @@ export async function prepareMemoryTurnSearch(
         kind: record.kind,
         title: record.title,
         recallWhen: record.recallWhen,
+        ...(record.recallUnless ? { recallUnless: record.recallUnless } : {}),
         summary: record.summary,
         date: record.date,
         ...identityFor(record.id),
@@ -153,7 +155,11 @@ export async function prepareMemoryTurnSearch(
     // production selector over a primary-only ranking: candidate count is not
     // a valid proxy because the token-budget selector can skip one oversized
     // record and still admit smaller records that follow it.
-    const primaryOnlyCandidates = Object.freeze(eligible
+    // Without secondary scores, reuse the ranked identities and both conditions.
+    // The selector still gets its separate primary-only pass, without association hints.
+    const primaryOnlyCandidates = secondaryBest.size === 0
+      ? Object.freeze(catalogCandidates.map(({ related, secondaryMatches, ...primary }) => Object.freeze(primary)))
+      : Object.freeze(eligible
       .map((record) => {
         const lifecycle = rankMemory(scorePrimary(record), metadataById.get(record.id)!, activity, now, query, "automatic");
         return { record, primaryScore: lifecycle.score, ...lifecycle };
@@ -170,6 +176,7 @@ export async function prepareMemoryTurnSearch(
         kind: record.kind,
         title: record.title,
         recallWhen: record.recallWhen,
+        ...(record.recallUnless ? { recallUnless: record.recallUnless } : {}),
         summary: record.summary,
         date: record.date,
         ...identityFor(record.id),
@@ -250,6 +257,7 @@ export async function prepareMemoryTurnSearch(
         kind: record.kind,
         title: record.title,
         recallWhen: record.recallWhen,
+        ...(record.recallUnless ? { recallUnless: record.recallUnless } : {}),
         summary: summarize(full.content),
         date: record.date,
         ...identityFor(id),
@@ -271,7 +279,7 @@ export async function prepareMemoryTurnSearch(
       items: Object.freeze(items),
       associationSources: Object.freeze(associationSources),
       directory: Object.freeze(index.catalog.filter(record => memoryDirectoryAllows(metadataById.get(record.id)!, request)).map(record => ({
-        id: record.id, title: record.title, recallWhen: record.recallWhen, kind: record.kind, date: record.date,
+        id: record.id, title: record.title, recallWhen: record.recallWhen, recallUnless: record.recallUnless, kind: record.kind, date: record.date,
         summary: record.summary, activity: rankMemory(0, metadataById.get(record.id)!, activity, now, query, "search").activity }))),
       pendingSecondaryHits: Object.freeze(pendingSecondaryHits)
     });
@@ -323,7 +331,9 @@ export function searchItemIdentity(record: Omit<PersonalMemoryRecord, "content">
   return {
     status: record.status,
     basis: record.basis,
-    sourceSummary: summarize(summarizeSource(record.source)),
+    // Keep local provenance usable. Selection DTOs exclude this field and MCP
+    // redacts provenance at its own boundary.
+    sourceSummary: compactSummary(redactEchoInkLocalSecretsV1(summarizeSource(record.source))),
     ...(record.contentOrigin ? { contentOrigin: record.contentOrigin } : {}),
     ...(record.scope ? { scope: record.scope } : {}),
     ...(record.asOf ? { asOf: record.asOf } : {}),
@@ -357,7 +367,11 @@ export function toSecondaryMatchView(
 }
 
 export function summarize(content: string): string {
-  const compact = content.replaceAll(/\s+/gu, " ").trim();
+  return compactSummary(redactDecisionText(content));
+}
+
+function compactSummary(text: string): string {
+  const compact = text.replaceAll(/\s+/gu, " ").trim();
   return compact.length <= 240 ? compact : `${compact.slice(0, 237)}…`;
 }
 
