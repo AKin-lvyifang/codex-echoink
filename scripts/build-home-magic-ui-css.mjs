@@ -8,6 +8,7 @@ import prefixSelector from "postcss-prefix-selector";
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const sourceDir = path.join(rootDir, "src", "home", "magic-ui");
 const stylesPath = path.join(rootDir, "styles.css");
+const loadedMarker = "body { --echoink-styles-loaded: 1; }";
 const checkOnly = process.argv.includes("--check");
 const scope = ".echoink-home-magic-ui";
 const startMarker = "/* ECHOINK_HOME_MAGIC_UI_CSS_START */";
@@ -122,6 +123,7 @@ const agentStart = "/* ECHOINK_AGENT_WORKBENCH_CSS_START */";
 const agentEnd = "/* ECHOINK_AGENT_WORKBENCH_CSS_END */";
 const agentCss = await Promise.all(["company-reports.css", "run-reports.css", "agent-tasks.css", "agent-role-groups.css", "agent-editor.css", "agent-approval.css", "knowledge-system-move.css", "workbench.css", "workbench-notices.css", "journal-page.css", "journal-format.css", "todo-page.css", "project-page.css", "knowledge-page.css", "knowledge-map.css", "knowledge-checkup.css", "knowledge-preference-wizard.css", "english-diary-page.css", "pdf-reading-page.css", "news-page.css", "module-navigation.css", "agent-settings.css", "memory-page.css", "memory-map.css", "memory-brain.css"].map(name => readFile(path.join(rootDir, "src/styles", name), "utf8")));
 agentCss.push(await readFile(path.join(rootDir, "src/styles/workbench-life.css"), "utf8"));
+agentCss.push(await readFile(path.join(rootDir, "src/styles/finance-merchant-icons.css"), "utf8"));
 const agentGenerated = `${agentStart}\n${agentCss.map(css => css.trim()).join("\n\n")}\n${agentEnd}`;
 const agentIndex = styles.indexOf(agentStart);
 const agentCurrent = agentIndex < 0 ? "" : styles.slice(agentIndex, styles.indexOf(agentEnd, agentIndex) + agentEnd.length);
@@ -149,6 +151,9 @@ const ipadIndex = styles.indexOf(ipadStart);
 const ipadCurrent = ipadIndex < 0 ? "" : styles.slice(ipadIndex, styles.indexOf(ipadEnd, ipadIndex) + ipadEnd.length);
 
 if (checkOnly) {
+  if (!styles.trimEnd().endsWith(loadedMarker) || styles.indexOf(loadedMarker) !== styles.lastIndexOf(loadedMarker)) {
+    throw new Error("The stylesheet completion marker must appear exactly once, at the end of styles.css");
+  }
   if (ipadCurrent !== ipadGenerated) throw new Error("Generated iPad pages CSS is stale");
   if (iphoneCurrent !== iphoneGenerated) throw new Error("Generated iPhone pages CSS is stale");
   if (agentCurrent !== agentGenerated) throw new Error("Generated Agent workbench CSS is stale");
@@ -163,6 +168,8 @@ if (checkOnly) {
   next = agentCurrent ? next.replace(agentCurrent, agentGenerated) : `${next.trimEnd()}\n\n${agentGenerated}\n`;
   next = iphoneCurrent ? next.replace(iphoneCurrent, iphoneGenerated) : `${next.trimEnd()}\n\n${iphoneGenerated}\n`;
   next = ipadCurrent ? next.replace(ipadCurrent, ipadGenerated) : `${next.trimEnd()}\n\n${ipadGenerated}\n`;
+  // Move the marker past hand-written rules added since the previous build.
+  next = `${next.replaceAll(loadedMarker, "").trimEnd()}\n\n${loadedMarker}\n`;
   if (next !== styles) await writeFile(stylesPath, next, "utf8");
   console.log("Home Magic UI CSS: updated");
 }

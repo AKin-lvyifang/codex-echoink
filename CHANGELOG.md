@@ -1,5 +1,43 @@
 # Changelog
 
+## 2.10.3 - 2026-12-18
+<!-- release-type: fix -->
+### 2.10.3 · 更新后界面排版乱了，可以一键修复
+
+### 中文
+
+类型：修复
+
+#### 更新内容
+
+更新时如果样式文件没下完整，EchoInk 的按钮和文字可能会挤在一起。现在，EchoInk 启动时会自动检查样式，发现文件缺失或没下完就会提醒你。我们也压缩了几个记账用的商家图标，让样式文件更小。
+
+#### 如何使用
+
+看到「EchoInk 样式文件下载不完整」时，点「修复」。EchoInk 会从 GitHub 重新下载当前版本的样式文件，自动重载插件，恢复正常排版。如果下载失败，等网络稳定后再点一次。
+
+#### 下载与升级
+
+在 Obsidian 的第三方插件页检查更新。手动升级时，从本页下载 `main.js`、`manifest.json` 和 `styles.css`，替换插件目录里的同名文件，保留 `data.json`。需要 Obsidian 1.11.4 或更新版本。
+
+### English
+
+**2.10.3 · Fix a broken layout after an update in one click**
+
+Type: Fixes
+
+#### What's new
+
+If an update leaves the stylesheet missing or incomplete, buttons and text can bunch together. EchoInk now checks for this when it starts and lets you know if anything is missing. We also compressed a few merchant icons in Finance to make the stylesheet smaller.
+
+#### How to use
+
+When you see “EchoInk styles are incomplete,” select **Repair**. EchoInk downloads the stylesheet for your installed version from GitHub and reloads the plugin to restore the layout. If the download fails, try again when your connection is stable.
+
+#### Download and upgrade
+
+Check for updates in Obsidian’s Community plugins settings. To upgrade manually, download `main.js`, `manifest.json` and `styles.css` from this release and replace those files in the plugin folder. Keep `data.json`. Requires Obsidian 1.11.4 or later.
+
 ## 2.10.2 - 2026-12-18
 <!-- release-type: feat -->
 ### 2.10.2 · 外挂记忆，换个 AI 也记得你的偏好

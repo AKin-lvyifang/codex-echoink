@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://obsidian.md/plugins?id=codex-echoink"><img src="https://img.shields.io/badge/dynamic/json?logo=obsidian&color=7C3AED&label=downloads&query=%24%5B%22codex-echoink%22%5D.downloads&url=https%3A%2F%2Fraw.githubusercontent.com%2Fobsidianmd%2Fobsidian-releases%2Fmaster%2Fcommunity-plugin-stats.json&style=flat-square" alt="Obsidian 社区插件下载量"></a>
-  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.2"><img src="https://img.shields.io/badge/version-2.10.2-0EA5E9?style=flat-square" alt="版本 2.10.2"></a>
+  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.3"><img src="https://img.shields.io/badge/version-2.10.3-0EA5E9?style=flat-square" alt="版本 2.10.3"></a>
   <img src="https://img.shields.io/badge/platform-Desktop%20%2B%20Mobile%20Beta-16A34A?style=flat-square" alt="桌面端与移动端 Beta">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20base%20%2B%20Commercial%20PRO-475569?style=flat-square" alt="MIT 基础版 + 商业许可 PRO，范围见 LICENSE"></a>
 </p>
@@ -140,7 +140,7 @@
 - **笔记默认留在本地**：对话、知识、记忆、日记和财务记录保存在你的 Vault。只有你开启云同步后，所选范围内的文件才会加密上传到 echoink.cn。
 - **AI 请求发给你选择的模型服务**，只带该请求所需的内容：用自己的 API Key 时直连该服务，选择小echo 时经 echoink.cn 转发并扣除 AI 点数。
 - **会联网到 echoink.cn 的功能**：账号登录与 PRO 授权、云同步、小echo、智能判断、主动生成日记人格、资讯、PRO Skill 下载、专家浏览与下载、投稿与审核回执、聘请上报和收录状态检查、可选的天气、工作台签到与礼物领取、你登录后主动上报的问题报告，以及检查更新和版本说明。PRO 需要 EchoInk 账号，用自备模型的对话和知识库不需要。
-- **可选的第三方服务**：联网搜索（Tavily 或 DeepSeek，默认关闭）和 MinerU PDF 解析，账号与费用各自另计。
+- **可选的第三方服务**：联网搜索（Tavily 或 DeepSeek，默认关闭）和 MinerU PDF 解析，账号与费用各自另计。点「修复」时，EchoInk 会从 GitHub 下载当前版本的样式文件。
 - **电脑端可以访问 Vault 外的文件**，范围取决于你选择的权限；也会运行你配置的本机 MCP 命令。外挂记忆可在你逐个确认后更新所选助手的全局说明文件。
 - **统计与公开展示**：EchoInk 不做插件端遥测。桌面 GitHub Star 提示的选择仅保存在本机。聘请成功后由官网按账号为该专家计数，目录公开显示汇总人数。
 
@@ -170,7 +170,7 @@
 
 ## 最近更新
 
-**2.10.2**（2026-12-18）新增外挂记忆，让不同 AI 助手沿用你的偏好。自定义模型支持公网 HTTP。完整记录见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/AKin-lvyifang/codex-echoink/releases)。
+**2.10.3**（2026-12-18）更新后样式文件没下完整，启动时会提示你一键修复。完整记录见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/AKin-lvyifang/codex-echoink/releases)。
 
 ## 许可
 

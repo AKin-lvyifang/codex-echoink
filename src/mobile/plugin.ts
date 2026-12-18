@@ -1,4 +1,5 @@
 import { WorkbenchNotices } from "../membership/workbench-notices";
+import { registerStylesheetCheck } from "../ui/stylesheet-check";
 import { subscribeVaultFileChanges } from "../platform/vault-events";
 import { settingsErrorText } from "../core/error-copy";
 import { ReleaseUpdateController } from "../settings/release-update";
@@ -196,6 +197,7 @@ export default class EchoInkMobilePlugin extends Plugin {
           state.newTaskDrafts[agentId] = draft;
         }).then(() => this.openIPadAgent({ kind: "agent", agentId })).catch(error => this.openFailureNotice(error));
       } });
+      registerStylesheetCheck(this, this.settings.settingsLanguage);
     } catch (error) { this.failureNotice(error, "EchoInk 未能启动。请在 Obsidian 设置 → 第三方插件 中关闭并重新开启 EchoInk；如问题持续，请重新安装插件。", "EchoInk could not start. In Obsidian Settings → Community plugins, turn EchoInk off and on again; if the problem persists, reinstall the plugin.", 10000); throw error; }
   }
   /** Fixed plain sentence for the user; the raw error goes to the run report. */

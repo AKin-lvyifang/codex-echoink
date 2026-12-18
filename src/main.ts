@@ -1,4 +1,5 @@
 import { WorkbenchNotices } from "./membership/workbench-notices";
+import { registerStylesheetCheck } from "./ui/stylesheet-check";
 import { setXiaoechoLanguageProbe } from "./membership/xiaoecho-catalog";
 import { ReleaseUpdateController } from "./settings/release-update";
 import { forkPrefillText, syncForkSource, type RemoteConversationSummary, type SyncConversationMessage } from "./sync/conversations";
@@ -586,6 +587,7 @@ export default class CodexForObsidianPlugin extends Plugin {
       this.diaryOrganizer = new DiaryOrganizerService(this);
       await this.diaryOrganizer.initialize();
     }
+    registerStylesheetCheck(this, this.settings.settingsLanguage);
   }
 
   onunload(): void {

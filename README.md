@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://obsidian.md/plugins?id=codex-echoink"><img src="https://img.shields.io/badge/dynamic/json?logo=obsidian&color=7C3AED&label=downloads&query=%24%5B%22codex-echoink%22%5D.downloads&url=https%3A%2F%2Fraw.githubusercontent.com%2Fobsidianmd%2Fobsidian-releases%2Fmaster%2Fcommunity-plugin-stats.json&style=flat-square" alt="Downloads from Obsidian community plugins"></a>
-  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.2"><img src="https://img.shields.io/badge/version-2.10.2-0EA5E9?style=flat-square" alt="Version 2.10.2"></a>
+  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.3"><img src="https://img.shields.io/badge/version-2.10.3-0EA5E9?style=flat-square" alt="Version 2.10.3"></a>
   <img src="https://img.shields.io/badge/platform-Desktop%20%2B%20Mobile%20Beta-16A34A?style=flat-square" alt="Desktop and Mobile Beta">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20base%20%2B%20Commercial%20PRO-475569?style=flat-square" alt="MIT base + Commercial PRO — see LICENSE"></a>
 </p>
@@ -140,7 +140,7 @@ You can bring your own model API key on any plan. Signed-in accounts can also re
 - **Your notes stay local by default.** Conversations, knowledge, memory, journals, and finances are stored in your vault. Only if you turn on Cloud Sync are files in the selected scope encrypted and uploaded to echoink.cn.
 - **AI requests go to the model service you choose**, with only the content needed for that request: directly to that service with your own API key, or through echoink.cn using AI credits when you choose xiaoecho.
 - **echoink.cn is used for** account sign-in and PRO authorization, Cloud Sync, xiaoecho, smart judgment, Diary Persona when you choose to generate it, news, PRO Skill downloads, expert browsing, downloads, submissions and review receipts, hire reporting and online availability checks, optional weather, workbench check-ins and gift claims, problem reports you choose to send after signing in, and update checks and release notes. PRO requires an EchoInk account; chat and knowledge with your own model do not.
-- **Optional third-party services:** web search (Tavily or DeepSeek, off by default) and MinerU PDF parsing, each with its own account and billing.
+- **Optional third-party services:** web search (Tavily or DeepSeek, off by default) and MinerU PDF parsing, each with its own account and billing. Selecting **Repair** downloads the stylesheet for the installed version from GitHub.
 - **On desktop, EchoInk can access files outside the vault** according to the permission mode you select, and can run the local MCP commands you configure. External memory can update selected assistants’ global instructions after you confirm each file.
 - **Statistics and public counts.** EchoInk does not collect client-side telemetry. The desktop GitHub Star prompt remembers your choice on this device. After a successful hire, the website counts each account once per expert and shows the total in the catalog.
 
@@ -170,7 +170,7 @@ The plugin file exceeds Obsidian Sync Standard's 5 MB per-file limit. Install or
 
 ## What's new
 
-**2.10.2** (2026-12-18) — Bring your preferences to other AI assistants with external memory. Custom models now accept public HTTP endpoints. See the [changelog](CHANGELOG.md) and [releases](https://github.com/AKin-lvyifang/codex-echoink/releases).
+**2.10.3** (2026-12-18) — EchoInk now detects missing or incomplete styles after an update and offers a one-click repair. See the [changelog](CHANGELOG.md) and [releases](https://github.com/AKin-lvyifang/codex-echoink/releases).
 
 ## License
 

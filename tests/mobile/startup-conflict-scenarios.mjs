@@ -3,6 +3,7 @@ const editorRequire = createRequire(import.meta.url);
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import { createHash, webcrypto } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { createHost, FixtureTFile } from "./host.mjs";
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -12,7 +13,7 @@ const hash = value => createHash("sha256").update(value).digest("hex");
 
 /** Current production bootstrap, not a handcrafted Store-only startup substitute. */
 export async function mobileStartupConflictScenarios({ code, dom, test, FileView }) {
-  function fixture(tablet) {
+  function fixture(tablet, overrides = {}) {
     const host = createHost(), commands = [], views = [], notices = [];
     host.app.workspace.containerEl = dom.window.document.body;
     let saved = { autoOpenHome: false };
@@ -35,7 +36,8 @@ export async function mobileStartupConflictScenarios({ code, dom, test, FileView
         assert.equal(id, "obsidian");
         return { Platform: { isMobileApp: true, isMobile: !tablet, isTablet: tablet }, Plugin,
           ItemView: class {}, FileView, Component: class {}, Modal: class {}, TFile: FixtureTFile, TFolder: class {},
-          Notice: class { constructor(message) { notices.push(String(message)); } }, requestUrl() { throw new Error("unexpected startup Provider request"); } };
+          Notice: class { constructor(message) { notices.push(String(message)); } }, requestUrl() { throw new Error("unexpected startup Provider request"); },
+          ...overrides };
       }
     });
     vm.runInContext(code, context);
@@ -55,6 +57,45 @@ export async function mobileStartupConflictScenarios({ code, dom, test, FileView
     await first.onload(); await close(first);
     f.commands.length = 0; f.views.length = 0; f.notices.length = 0; f.mutations.length = 0;
     return { f, path: first.store.statePath };
+  }
+  for (const tablet of [false, true]) {
+    await test(`production stylesheet repair: ${tablet ? "iPad" : "iPhone"}`, async () => {
+      const css = await readFile(new URL("../../styles.css", import.meta.url), "utf8");
+      const requests = [], reloads = [], messages = [];
+      const f = fixture(tablet, {
+        Notice: class { constructor(content, duration) { messages.push({ content, duration }); } },
+        async requestUrl({ url }) {
+          if (!url?.endsWith("/styles.css")) throw new Error("Offline fixture");
+          requests.push(url);
+          return { status: 200, text: requests.length === 1 ? css.slice(0, -3) : css };
+        }
+      });
+      const plugin = f.create();
+      plugin.manifest.version = "2.10.3-beta.1";
+      f.app.plugins = {
+        async disablePlugin(id) { reloads.push(["disable", id, f.files.get("plugin/styles.css") === css]); },
+        async enablePlugin(id) { reloads.push(["enable", id]); return true; }
+      };
+      try {
+        await plugin.onload();
+        await new Promise(resolve => setTimeout(resolve, 1100));
+        assert.deepEqual(requests, [], "startup must not fetch a stylesheet");
+        const notice = messages.find(message => message.content.querySelector?.("button"));
+        assert.equal(notice?.duration, 0);
+        const button = notice.content.querySelector("button");
+        button.click(); button.click();
+        await tick();
+        assert.equal(requests.length, 1, "no duplicate download or automatic retry");
+        assert.equal(f.files.has("plugin/styles.css"), false, "reject an incomplete last rule");
+        assert.deepEqual(reloads, []);
+        assert.match(notice.content.textContent, /网络不稳/u);
+        button.click();
+        await tick();
+        const url = "https://github.com/AKin-lvyifang/codex-echoink/releases/download/2.10.3-beta.1/styles.css";
+        assert.deepEqual(requests, [url, url]);
+        assert.deepEqual(reloads, [["disable", "codex-echoink", true], ["enable", "codex-echoink"]]);
+      } finally { await close(plugin); }
+    });
   }
   for (const tablet of [false,true]) for (const legacy of ["green","violet",undefined,"unknown"]) {
     await test(`production appearance migration and unload: ${tablet ? "iPad" : "iPhone"}/${legacy ?? "missing"}`, async () => {

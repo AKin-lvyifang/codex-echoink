@@ -68,6 +68,8 @@ The complete disclosures for the EchoInk Agent plugin. A short summary is in the
 
 ## Data sent to third-party services
 
+- **Stylesheet repair.** The startup check runs locally. Only when you select **Repair** does EchoInk request `styles.css` for the installed version from GitHub, save it in the plugin folder and reload the plugin. The request URL includes the plugin version. No notes or plugin settings are uploaded.
+
 - **Model requests:** Your selected model service receives the prompts, notes, attachments, memory, and tool results needed for the current AI request. Model services may require their own account and charge separately; image input requires a vision-capable model.
 
 - **Automatic journal organization.** When enabled, EchoInk sends journal entries being organized to the current model to extract to-dos and, on desktop, mood and health records. The selected model’s privacy and billing terms apply.
