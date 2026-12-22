@@ -126,7 +126,7 @@ export async function run() {
     const envelope = await call(tools, "long-line", "Spruce");
     const item = envelope.data.notes.items[0], range = envelope.deliveredRanges[0];
     const dto = requests.find(input => input.notes).notes[0];
-    assert.ok(dto.excerpt.includes("Spruce") && dto.excerpt.length <= 200);
+    assert.ok(dto.excerpt.includes("Spruce") && dto.excerpt.length <= 2000);
     assert.ok(item.excerpt.includes("Spruce：集合点改到西门。"));
     assert.equal(documents.find(doc => doc.id === "R2").content.slice(range.columnStart,range.columnEnd), item.excerpt);
     console.log("单行第1601字符、判断窗口和交付列一致 PASS");

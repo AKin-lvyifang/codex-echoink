@@ -2244,7 +2244,7 @@ export class CodexView extends ItemView {
           interactionId: pending.interactionId
         })
       : null;
-    const confirmationBinding = session.bodyAuthority === "pi_session_only"
+    const approval = session.bodyAuthority === "pi_session_only"
       ? this.pendingApprovalBinding(session)
       : null;
     this.interactionDock.render(this.interactionDockEl, {
@@ -2260,10 +2260,11 @@ export class CodexView extends ItemView {
             }
           }
         : {}),
-      ...(confirmationBinding
+      ...(approval
         ? {
             confirmation: {
-              binding: confirmationBinding,
+              binding: approval.binding,
+              transcript: { messages: this.messagesEl, messageId: approval.messageId },
               onResolved: () => this.renderInteractionDock(session)
             }
           }
@@ -2292,16 +2293,7 @@ export class CodexView extends ItemView {
         productRunId,
         toolCallId
       });
-      if (binding) {
-        const inline = Array.from(this.messagesEl?.querySelectorAll<HTMLElement>(".codex-smooth-ai-approval-card") ?? [])
-          .find((card) => card.dataset.approvalMessageId === message.id
-            && !card.hidden
-            && !card.closest<HTMLElement>(".codex-ai-elements-chain-of-thought")?.hidden
-            && card.querySelector<HTMLButtonElement>(".is-approve")?.disabled === false);
-        // The inline record owns this exact live approval; virtualized-away
-        // records still use the Composer dock as their reachable fallback.
-        return inline ? null : binding;
-      }
+      if (binding) return { binding, messageId: message.id };
     }
     return null;
   }

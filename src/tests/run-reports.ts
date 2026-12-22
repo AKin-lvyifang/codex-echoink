@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { SessionManager, VERSION, CURRENT_SESSION_VERSION } from "@earendil-works/pi-coding-agent";
 import { FileConversationCatalog } from "../harness/pi-native/file-conversation-catalog";
 import { FileProductRunStore } from "../harness/pi-native/file-product-run-store";
-import { createDurablePiSession, persistPiActiveLeaf, assertPiSessionPreAssistantDurable } from "../harness/pi-native/pi-session-durability";
+import { createDurablePiSession, persistPiActiveLeaf, assertPiSessionPreAssistantDurable, PiSessionDurabilityError } from "../harness/pi-native/pi-session-durability";
 import { collectDesktopRunReport } from "../run-reports/desktop-collector";
 import { collectMobileRunReport } from "../run-reports/mobile-collector";
 import { configuredReportSecrets, describeSnapshot, reportWithoutConversation, freezeReport, redactReportValue, RUN_REPORT_LIMIT, type RunReport } from "../run-reports/report";
@@ -83,6 +83,34 @@ export async function runReportTests(document: Document): Promise<void> {
     const snapshot = recorder.snapshot(); assert.equal(snapshot.length, 200); assert.equal(snapshot[0].source, "source-5");
     assert.ok(!snapshot[0].message.includes("test credential")); assert.ok(Buffer.byteLength(snapshot[0].stack!) <= 2048); assert.ok(Buffer.byteLength(snapshot[0].cause!) <= 2048);
     snapshot[0].message = "changed"; assert.notEqual(recorder.snapshot()[0].message, "changed"); recorder.reset(); assert.equal(recorder.snapshot().length, 0);
+  });
+  await test("aggregate start and cleanup errors retain only redacted code and message", () => {
+    const fakeKey = "synthetic-private-credential";
+    const recorder = new RunErrorRecorder(() => ({ secrets: [fakeKey], vaultPath: "/fixture/vault" }));
+    const first = new PiSessionDurabilityError({
+      code: "pi_session_readback_mismatch",
+      message: `Pi Session file changed during strict inspection ${fakeKey}: /fixture/vault/session.jsonl`
+    });
+    const second = Object.assign(new Error(`ENOSPC: no space left on device, write ${fakeKey}`), {
+      code: "ENOSPC", headers: { "X-Fixture": "private-header" }, body: "private-body", cause: "private-cause"
+    });
+    const aggregate = new AggregateError([
+      first, second, { body: "private-body" }, new Error("X-Test: private-header\nprivate-body")
+    ], "start failed");
+    recorder.record("desktop.turn", aggregate);
+    recorder.record("desktop.runtime", new Error("wrapped", { cause: aggregate }));
+    const records = recorder.snapshot();
+    const snapshot = freezeReport(reportWithoutConversation(environment, records));
+    for (const record of records) {
+      assert.deepEqual(record.errors?.map(error => error.code), ["pi_session_readback_mismatch", "ENOSPC", "unknown", "unknown"]);
+      assert.match(record.errors![0].message, /file changed during strict inspection/u);
+      assert.match(record.errors![1].message, /no space left on device/u);
+    }
+    assert.match(snapshot.json, /pi_session_readback_mismatch/u);
+    for (const forbidden of [fakeKey, "/fixture/vault", "private-header", "private-body", "private-cause"]) {
+      assert.ok(!JSON.stringify(records).includes(forbidden));
+      assert.ok(!snapshot.json.includes(forbidden));
+    }
   });
   await test("desktop collection includes every branch and diagnostic without mutating source files, handles corrupt tail", async () => {
     const root = await realpath(await mkdtemp(path.join(tmpdir(), "echoink-run-report-")));

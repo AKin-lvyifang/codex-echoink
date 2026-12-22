@@ -215,13 +215,13 @@ export async function runChatKnowledgeCandidatesTests(): Promise<void> {
   await run("full secret redaction precedes UTF-16 clipping and leaves hit intact", async () => {
     const original = hit("notes/secret-source.md", {
       title: `${"题".repeat(110)} sk-abcdefghijklmnopqrstuvwxyz0123456789 end`,
-      excerpt: `${"文".repeat(190)} Bearer abcdefghijklmnopqrstuvwxyz0123456789 end`
+      excerpt: `${"文".repeat(1990)} Bearer abcdefghijklmnopqrstuvwxyz0123456789 end`
     });
     const source = fakeIndex([page([original])]);
     const result = await collect(source.index);
     const { note, hit: preserved } = result.candidates[0];
     assert.equal(note.title, redactEchoInkLocalSecretsV1(original.title).slice(0, 120));
-    assert.equal(note.excerpt, redactEchoInkLocalSecretsV1(original.excerpt!).slice(0, 200));
+    assert.equal(note.excerpt, redactEchoInkLocalSecretsV1(original.excerpt!).slice(0, 2000));
     assert(!note.title.includes("sk-"));
     assert(!note.excerpt.includes("abc"));
     assert.strictEqual(preserved, original);
@@ -229,14 +229,14 @@ export async function runChatKnowledgeCandidatesTests(): Promise<void> {
     assert(original.excerpt!.includes("Bearer abcdefghijklmnopqrstuvwxyz"));
     assert(!JSON.stringify(note).includes(original.vaultRelativePath));
 
-    const unicode = fakeIndex([page([hit("notes/unicode.md", { title: "🙂".repeat(80), excerpt: "🙂".repeat(120) })])]);
+    const unicode = fakeIndex([page([hit("notes/unicode.md", { title: "🙂".repeat(80), excerpt: "🙂".repeat(1020) })])]);
     const unicodeNote = (await collect(unicode.index)).candidates[0].note;
     assert.equal(unicodeNote.title.length, 120);
-    assert.equal(unicodeNote.excerpt.length, 200);
-    const boundary = fakeIndex([page([hit("notes/unicode-boundary.md", { title: `${"题".repeat(119)}🙂`, excerpt: `${"文".repeat(199)}🙂` })])]);
+    assert.equal(unicodeNote.excerpt.length, 2000);
+    const boundary = fakeIndex([page([hit("notes/unicode-boundary.md", { title: `${"题".repeat(119)}🙂`, excerpt: `${"文".repeat(1999)}🙂` })])]);
     const boundaryNote = (await collect(boundary.index)).candidates[0].note;
     assert.equal(boundaryNote.title, "题".repeat(119));
-    assert.equal(boundaryNote.excerpt, "文".repeat(199));
+    assert.equal(boundaryNote.excerpt, "文".repeat(1999));
     const noExcerpt = fakeIndex([page([hit("notes/no-excerpt.md", { excerpt: undefined })])]);
     assert.equal((await collect(noExcerpt.index)).candidates[0].note.excerpt, "");
   });

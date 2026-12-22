@@ -50,6 +50,76 @@ export async function runPiSessionDurabilityTests(): Promise<void> {
   await withTemporaryRoot(assertInvalidLeafPointerFailsClosed);
   await assertSessionOperationsWithoutLinkCounts();
   await withTemporaryRoot(assertSharedSessionFileIsAccepted);
+  for (const stage of ["first", "append", "before-position"] as const) {
+    await withTemporaryRoot(root => assertCheckpointAfterTimestampChange(root, stage));
+  }
+  await withTemporaryRoot(assertConflictingCheckpointRejected);
+}
+
+async function assertCheckpointAfterTimestampChange(
+  sessionRoot: string, stage: "first" | "append" | "before-position"
+): Promise<void> {
+  const options = { api: API, sessionRoot, cwd: sessionRoot };
+  const { sessionFile, sessionManager } = createDurablePiSession(options);
+  const reopen = () => openDurablePiSession({ ...options, sessionFile }).sessionManager;
+  // A fresh public manager has no prior verification in EchoInk's cache.
+  const manager = stage === "first" ? SessionManager.open(sessionFile, sessionRoot, sessionRoot) : sessionManager;
+  const save = (m: SessionManager) => persistPiActiveLeaf({ sessionRoot, sessionManager: m });
+  const append = (m: SessionManager, content: string) => m.appendMessage({ role: "user", content, timestamp: Date.now() });
+  const ids = [append(manager, "first")];
+  const touch = () => fs.utimesSync(sessionFile, 1000, 1000);
+  if (stage === "first") {
+    // The binary read opens the file after the initial stat. Keep all I/O real.
+    const open = fs.openSync;
+    fs.openSync = (file, flags, mode) => {
+      if (file === sessionFile && flags === "r") {
+        fs.openSync = open;
+        touch();
+      }
+      return open(file, flags, mode);
+    };
+    try {
+      assertPiSessionPreAssistantDurable({ sessionRoot, sessionManager: manager, expectedEntryIds: ids });
+    } finally {
+      fs.openSync = open;
+    }
+  } else {
+    save(manager);
+    ids.push(append(manager, "second"));
+    if (stage === "append") {
+      const entries = manager.getEntries.bind(manager);
+      manager.getEntries = () => { manager.getEntries = entries; touch(); return entries(); };
+    } else {
+      const leaf = manager.getLeafId.bind(manager);
+      manager.getLeafId = () => { manager.getLeafId = leaf; touch(); return leaf(); };
+    }
+  }
+  save(manager);
+  assert.equal(fs.statSync(sessionFile).mtimeMs, 1000000);
+  const reopened = reopen();
+  assert.deepEqual(reopened.getBranch().map(entry => entry.id), ids);
+  ids.push(append(reopened, "continue"));
+  save(reopened);
+  assert.deepEqual(reopen().getBranch().map(entry => entry.id), ids);
+}
+
+async function assertConflictingCheckpointRejected(sessionRoot: string): Promise<void> {
+  const { sessionFile, sessionManager } = createDurablePiSession({ api: API, sessionRoot, cwd: sessionRoot });
+  sessionManager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+  const checkpoint = persistPiActiveLeaf({ sessionRoot, sessionManager });
+  const before = await readFile(checkpoint);
+  sessionManager.appendMessage({ role: "user", content: "second", timestamp: Date.now() });
+  const entries = sessionManager.getEntries.bind(sessionManager);
+  sessionManager.getEntries = () => {
+    sessionManager.getEntries = entries;
+    fs.writeFileSync(sessionFile, fs.readFileSync(sessionFile, "utf8").replace('"second"', '"edited"'));
+    fs.utimesSync(sessionFile, 1000, 1000);
+    return entries();
+  };
+  const error = captureDurabilityError(() => persistPiActiveLeaf({ sessionRoot, sessionManager }));
+  assert.equal(error.code, "pi_session_readback_mismatch");
+  assert.match(error.message, /memory and JSONL differ/u);
+  assert.deepEqual(await readFile(checkpoint), before);
 }
 
 async function assertSessionOperationsWithoutLinkCounts(): Promise<void> {

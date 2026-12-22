@@ -877,6 +877,8 @@ class Deferred {
   }
 }
 
+export { withFixture as withVaultDomainFixture };
+
 async function withFixture(
   assertion: (fixture: Fixture) => Promise<void>
 ): Promise<void> {

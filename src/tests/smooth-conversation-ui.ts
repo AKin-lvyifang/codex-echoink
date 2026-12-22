@@ -692,9 +692,13 @@ async function assertInlineApprovalDockIntegration(): Promise<void> {
     pendingInteractionsBySession: new Map(), messagesEl, interactionDockEl: dockEl,
     interactionDock: new InteractionDockController(), scheduleMeasureVirtualRows() {}
   });
-  view.renderInteractionDock(session);
   const inline = messagesEl.findByClass("codex-smooth-ai-approval-card")!;
   assert.ok(inline);
+  messagesEl.getBoundingClientRect = () => ({ top: 0, bottom: 640, left: 0, right: 420, width: 420, height: 640 });
+  for (const button of [...inline.findAllByClass("is-approve"), ...inline.findAllByClass("is-reject")]) {
+    button.getBoundingClientRect = () => ({ top: 560, bottom: 592, left: 200, right: 272, width: 72, height: 32 });
+  }
+  view.renderInteractionDock(session);
   assert.equal(messagesEl.findAllByClass("is-approve").length, 1);
   assert.equal(dockEl.findAllByClass("is-approve").length, 0, "an inline live approval suppresses its duplicate dock controls");
   inline.hidden = true;

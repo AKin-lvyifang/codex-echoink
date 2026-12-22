@@ -78,7 +78,7 @@ async function matrix(mode) {
         if (mode === "on") {
           const notes = sent.at(-1);
           assert.equal(notes.length, 6);
-          assert.ok(notes.every(item => item.excerpt.length <= 400));
+          assert.ok(notes.every(item => item.excerpt.length <= 2000));
           assert.match(notes[0].excerpt, /领域：办理.*\n何时需要：发起申请.*\n何时不需要：只查日期/u);
           assert.ok(!JSON.stringify(notes).includes("wiki/"));
           assert.match(notes[1].excerpt, /办理之前要看上限/u);
@@ -222,7 +222,7 @@ async function governedDelivery() {
   const alpha = form("Alpha", "East", 3), beta = form("Beta", "West", 3);
   const rules = [note("Common", "共同上限" + block(link("受约束", "Alpha"))),
     ...["East","West"].flatMap(side => [0,1,2].map(n => note(side+n, "单项限制")))];
-  await withHost(async ({ tools, ports, access, fixture, requests }) => {
+  await withHost(async ({ tools, ports, access, fixture, requests, index }) => {
     access.memory = false;
     const client = ports.context.decisions(), collect = ports.context.noteCandidates;
     let scores = {};
@@ -249,8 +249,18 @@ async function governedDelivery() {
     const both = await ask("round-robin", { Alpha: 0.99, Beta: 0.96 });
     assert.ok(!both.data.cached);
     assert.equal(requests.at(-1).length, 7);
-    assert.deepEqual(titles(both.data.notes.items), ["Alpha","Beta","Common","West0","East0","West1"]);
-    assert.ok(both.data.notes.reasons.includes("selection_limit"));
+    assert.deepEqual(titles(both.data.notes.items), ["Alpha","Common","East0","East1","Beta","West0","West1"]);
+    assert.ok(!both.data.notes.reasons.includes("selection_limit"));
+    setDecisionClient(client);
+    try {
+      const chat = createProductionPiKnowledgeRuntime({ vaultRootPath: fixture.vaultPath, knowledgeAgentIndex: index,
+        knowledgePreferences: {}, usage: {} });
+      const request = { question: "CounterDesk", conversationId: "c", decisionTurnId: "chat-order", explicitPaths: [],
+        includeUnrefined: false, knowledgePickApproved: true };
+      const result = await chat.retrieveChat({ ...request, candidates: chat.collectChatCandidates(request) });
+      assert.deepEqual(titles(result.references), ["Alpha","Beta","Common","West0","East0","West1","East1"]);
+      console.log("PASS shared rule order, MCP", titles(both.data.notes.items), "chat", titles(result.references));
+    } finally { setDecisionClient(null); }
     const direct = await ask("direct", { Common: 0.95 }, "CounterDesk Common");
     assert.deepEqual(titles(direct.data.notes.items), ["Common"]);
     assert.ok(!direct.data.notes.items[0].wiki?.via);
@@ -281,6 +291,9 @@ async function governedDelivery() {
     assert.equal(stale.data.notes.status, "partial");
     assert.doesNotMatch(JSON.stringify(stale), /Alpha|East/u);
     assert.equal(stale.data.notes.items.find(item => item.title === "Common").wiki.via.source, beta.path);
+    assert.deepEqual(titles(stale.data.notes.items).slice(0, 2), ["Beta", "Common"]);
+    assert.deepEqual(stale.deliveredRanges.map(row => row.path), stale.data.notes.items.map(item => item.vaultRelativePath));
+    assert.deepEqual(stale.sourceVersions.map(row => row.path), stale.data.notes.items.map(item => item.vaultRelativePath));
     console.log("PASS 主项未过线、独立资格、反向跳过、多来源去重及改绑、按来源轮流分配、字节截断不缓存");
   }, [alpha,beta,...rules], []);
   await withHost(async ({ access, tools, requests }) => {
@@ -346,7 +359,194 @@ async function scoreProvenance() {
   }, [note("Portal","办理申请。" + block(link("约束","Counter","Portal 每天一次。"))),note("Counter",text)], []);
 }
 
+async function decisionExcerpts() {
+  const full = "Cobalt 申请步骤\n\n## 复核\n".padEnd(995, "甲") + "末尾的说明";
+  const long = ("前".repeat(2490) + "\n## 流程\nCobalt 申请\n## 例外\n" + "后".repeat(550) + "隔节关键句").padEnd(5000, "尾");
+  const source = note("Process", "---\n领域: 办理\n何时需要: 申请时\n何时不需要: 查询时\n---\n" +
+    long + block(link("约束", "Rules", "提交前核对期限")));
+  const rule = note("Rules", "---\n类型待确认: true\n---\n开头的要求\n\n## 步骤\n" + "规".repeat(2600));
+  const alias = { ...note("Handbook", "---\n内部字段: PRIVATE_HEADER\n---\n起始内容\n\n## 后续\n" + "例".repeat(2400), "raw"), aliases: ["Cobalt"] };
+  const plain = (id, content) => ({ id, path: id + ".md", content, aliases: [] });
+  // Credentials and local paths straddle both ends of the centred window.
+  const masked = (value) => "文".repeat(1400) + value.padEnd(200, "X") + "\n" + "甲".repeat(899)
+    + "Cobalt" + "乙".repeat(900) + " " + value.padEnd(200, "Y") + "\n" + "文".repeat(1400);
+  const opening = note("Opening", "---\n作者: PRIVATE_AUTHOR\n---\n" + "字".repeat(2120) + "Cobalt\n## 补充\n跨节说明" + "尾".repeat(2600));
+  const pages = [plain("Short", full), plain("Long", long), source, rule, alias, opening,
+    plain("Secret", masked("sk-PRIVATE_CREDENTIAL_")), plain("Path", masked("/Users/PRIVATE_NAME/file/"))];
+  await withHost(async ({ access, tools, requests, body, index, fixture, ports }) => {
+    access.memory = false;
+    Object.defineProperty(body, "contradictionsFor", { value: async () => [{ paths: [source.path, rule.path],
+      revisions: { [source.path]: digest(source.content), [rule.path]: digest(rule.content) } }] });
+    const runtime = createProductionPiKnowledgeRuntime({ vaultRootPath: fixture.vaultPath, knowledgeAgentIndex: index,
+      knowledgePreferences: {}, usage: {} });
+    setDecisionClient(ports.context.decisions());
+    try {
+      const result = await tools.call("get_context", { task: "Cobalt" }, "wire");
+      assert.equal(result.ok, true);
+      const request = { question: "Cobalt", conversationId: "c", decisionTurnId: "wire-chat", explicitPaths: [],
+        includeUnrefined: false, knowledgePickApproved: true };
+      await runtime.retrieveChat({ ...request, candidates: runtime.collectChatCandidates(request) });
+      assert.equal(requests.length, 2);
+      for (const { notes } of requests) {
+        const excerpts = Object.fromEntries(notes.map(item => [item.title, item.excerpt]));
+        console.log("knowledge wire", Object.fromEntries(notes.map(item => [item.title, item.excerpt.length])),
+          "cross-section", excerpts.Long?.includes("隔节关键句"), excerpts.Process?.includes("隔节关键句"));
+        assert.equal(notes.length, pages.length);
+        noLeak(notes);
+        assert.doesNotMatch(JSON.stringify(notes), /X{8}|Y{8}/u);
+        assert.ok(notes.every(item => item.excerpt.length <= 2000));
+        assert.equal(excerpts.Short.length, 1000);
+        assert.equal(excerpts.Short, full);
+        for (const title of ["Long", "Process", "Rules", "Handbook", "Secret", "Path"]) {
+          assert.equal(excerpts[title].length, 2000, title);
+        }
+        for (const title of ["Long", "Process"]) {
+          assert.match(excerpts[title], /Cobalt[^]*## 例外[^]*隔节关键句/u);
+          assert.ok(Math.abs(excerpts[title].indexOf("Cobalt") - 1000) < 50);
+        }
+        assert.match(excerpts.Process, /^领域：办理\n何时需要：申请时\n何时不需要：查询时\n/u);
+        assert.match(excerpts.Opening, /Cobalt\n## 补充\n跨节说明/u);
+        assert.ok(excerpts.Handbook.startsWith("起始内容\n\n## 后续"));
+        assert.ok(excerpts.Rules.startsWith("开头的要求\n\n## 步骤"));
+        assert.ok(excerpts.Rules.endsWith("约束：提交前核对期限\n类型待确认 内容矛盾，尚未处理"));
+      }
+      assert.ok(result.data.notes.reasons.includes("excerpt_truncated"));
+    } finally { setDecisionClient(null); }
+  }, pages, [], () => 0);
+  await withHost(async ({ access, tools }) => {
+    access.memory = false;
+    const { data } = await tools.call("get_context", { task: "Cobalt" }, "whole-miss");
+    assert.equal(data.notes.status, "complete");
+    assert.ok(!data.notes.reasons.includes("excerpt_truncated"));
+  }, [plain("Short", full)], [], () => 0);
+  console.log("PASS chat + MCP sent full short note, centred long notes, linked lead and warnings, no secrets or paths");
+}
+
+async function judgedNoteLimits() {
+  const checkBudget = result => {
+    assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 24000);
+    const { items } = result.data.notes;
+    const bytes = items.reduce((total, item, i) => total +
+      Buffer.byteLength(JSON.stringify([item, result.deliveredRanges[i], result.sourceVersions[i]])), 0);
+    assert.ok(bytes <= 24000);
+    assert.deepEqual(result.deliveredRanges.map(row => row.path), items.map(item => item.vaultRelativePath));
+    assert.deepEqual(result.sourceVersions.map(row => row.path), items.map(item => item.vaultRelativePath));
+    return bytes;
+  };
+  const counts = [];
+  for (const n of [20, 21]) {
+    const pages = Array.from({ length: n }, (_, i) => note("Brief" + i, "Copper 说明" + i));
+    await withHost(async ({ access, tools, ports, fixture, index }) => {
+      access.memory = false;
+      const result = await tools.call("get_context", { task: "Copper" }, "short-" + n);
+      const { items, total, remaining, reasons } = result.data.notes;
+      console.log("MCP short", n, "delivered", items.length, "bytes", checkBudget(result), "remaining", remaining, reasons);
+      counts.push([total, items.length, remaining, reasons.includes("selection_limit")]);
+      if (n === 21) {
+        const runtime = createProductionPiKnowledgeRuntime({ vaultRootPath: fixture.vaultPath, knowledgeAgentIndex: index,
+          knowledgePreferences: {}, usage: {} });
+        setDecisionClient(ports.context.decisions());
+        try {
+          const request = { question: "Copper", conversationId: "c", decisionTurnId: "chat-limit", explicitPaths: [],
+            includeUnrefined: false, knowledgePickApproved: true };
+          const chat = await runtime.retrieveChat({ ...request, candidates: runtime.collectChatCandidates(request) });
+          assert.equal(chat.references.length, 10);
+          console.log("PASS chat short", n, "delivered", chat.references.length);
+        } finally { setDecisionClient(null); }
+      }
+    }, pages, [], () => 0.95);
+  }
+  const pages = Array.from({ length: 8 }, (_, i) => note("Long" + i, "Jasper 申请" + "文".repeat(1500)
+    + (i < 2 ? block(link("约束", "Shared", "来源" + i)) : "")));
+  await withHost(async ({ access, tools }) => {
+    access.memory = false;
+    const result = await tools.call("get_context", { task: "Jasper" }, "long");
+    const { items, total, reasons } = result.data.notes;
+    console.log("MCP long", total, titles(items), "bytes", checkBudget(result), reasons);
+    assert.equal(total, 9);
+    assert.ok(reasons.includes("byte_limit"));
+    assert.equal(items[0].excerpt.length, 1200);
+    assert.deepEqual(titles(items).slice(0, 2), ["Long0", "Shared"]);
+    assert.equal(items[1].wiki.via.source, pages[0].path);
+    assert.equal(titles(items).filter(t => t === "Shared").length, 1);
+  }, [...pages, note("Shared", "审批须知")], [], (_, { title }) => title === "Shared" ? 0.01 : title === "Long0" ? 0.99 : 0.8);
+  assert.deepEqual(counts, [[20, 20, 0, false], [21, 20, 1, true]]);
+}
+
+export async function maskedMatch() {
+  for (const [count, padding] of [[1, 1982], [100, 1500]]) {
+    const content = "token=x\n".repeat(count) + "字".repeat(padding) + " Galena";
+    await withHost(async ({ access, tools, requests }) => {
+      access.memory = false;
+      const result = await tools.call("get_context", { task: "Galena" }, "mask-first");
+      const again = await tools.call("get_context", { task: "Galena" }, "mask-again");
+      const { excerpt } = requests[0].notes[0];
+      const { status, reasons } = result.data.notes;
+      console.log("Galena", { input: content.length, length: excerpt.length, match: excerpt.indexOf("Galena"),
+        status, reasons, cached: !!again.data.cached });
+      assert.equal(excerpt.length, Math.min(content.length, 2000));
+      assert.ok(excerpt.endsWith(" Galena"));
+      assert.doesNotMatch(excerpt, /token=x/u);
+      if (content.length > 2000) {
+        assert.equal(status, "partial");
+        assert.ok(reasons.includes("excerpt_truncated"));
+        assert.ok(!again.data.cached);
+        assert.equal(requests.length, 2);
+      } else {
+        assert.equal(excerpt, content.replaceAll("token=x", "token=*"));
+        assert.equal(status, "complete");
+        assert.ok(!reasons.includes("excerpt_truncated"));
+      }
+    }, [note("Masked", content)], [], () => 0.1);
+  }
+}
+
+export async function nestedConstraints() {
+  const pages = [note("Alpha", "Topaz 申请" + block(link("约束", "Beta"))),
+    note("Beta", "Topaz 说明" + block(link("约束", "Rule"))), note("Rule", "限制"),
+    ...Array.from({ length: 18 }, (_, i) => note("Other" + i, "Topaz 补充"))];
+  const score = (_, { title }) => ({ Alpha: 0.99, Beta: 0.8, Rule: 0.1 })[title] ?? 0.9;
+  for (const cycle of [false, true]) {
+    if (cycle) pages[1].content = "Topaz 说明" + block(link("约束", "Alpha"), link("约束", "Rule"));
+    await withHost(async ({ access, tools }) => {
+      access.memory = false;
+      const { data } = await tools.call("get_context", { task: "Topaz" }, "nested");
+      const { items, remaining, reasons } = data.notes;
+      console.log("nested", { cycle, first: titles(items).slice(0, 3), count: items.length, remaining, reasons });
+      assert.deepEqual(titles(items).slice(0, 3), ["Alpha", "Beta", "Rule"]);
+      assert.equal(items[2].wiki.via.source, pages[1].path);
+      assert.equal(items.length, 20);
+      assert.equal(new Set(titles(items)).size, 20);
+      assert.equal(remaining, 1);
+      assert.ok(reasons.includes("selection_limit"));
+    }, pages, [], score);
+  }
+}
+
+export async function completeContextBudget() {
+  const pages = Array.from({ length: 20 }, (_, i) => note("Brief" + i, "Copper " + "字".repeat(256)));
+  await withHost(async ({ access, tools }) => {
+    access.memory = false;
+    const result = await tools.call("get_context", { task: "Copper" }, "qa");
+    const { items, remaining, reasons, status } = result.data.notes;
+    const full = Buffer.byteLength(JSON.stringify(result));
+    console.log("Copper", { full, count: items.length, remaining, status, reasons });
+    assert.ok(full <= 24000, `complete envelope is ${full} bytes`);
+    assert.equal(items.length, 19);
+    assert.equal(remaining, 1);
+    assert.equal(status, "partial");
+    assert.ok(result.truncated && reasons.includes("byte_limit"));
+    for (const list of [result.sourceVersions, result.deliveredRanges])
+      assert.deepEqual(list.map(entry => entry.path), items.map(item => item.vaultRelativePath));
+  }, pages, [], () => 0.95);
+}
+
 export async function runWikiRecallTests() {
+  await maskedMatch();
+  await nestedConstraints();
+  await completeContextBudget();
+  await judgedNoteLimits();
+  await decisionExcerpts();
   await scoreProvenance();
   await localConstraintLimits();
   await governedDelivery();

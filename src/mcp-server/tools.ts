@@ -6,7 +6,7 @@ import type { PersonalMemoryRepository } from "../harness/memory/personal-memory
 import { PERSONAL_MEMORY_KINDS, type PersonalMemoryRuntimeContext } from "../harness/memory/personal-memory-contracts";
 import type { PiKnowledgeReference } from "../harness/pi-native/contracts";
 import { PersonalMemoryRecallHarness } from "../harness/memory/personal-memory-recall-harness";
-import { assembleContext, boundedRead, readNotes, recheckContext, type ContextPack, CONTEXT_BUDGET_BYTES, jsonBytes } from "./context-pack";
+import { assembleContext, boundedRead, readNotes, recheckContext, trimLastContextNote, type ContextPack, CONTEXT_BUDGET_BYTES, jsonBytes } from "./context-pack";
 import type { ChatKnowledgeCandidatesResult } from "../knowledge-base/chat-knowledge-candidates";
 import type { DecisionClient } from "../membership/decision-client";
 import { recentTopic, redactExternalText } from "../security/local-secrets";
@@ -120,6 +120,7 @@ export class EchoInkMcpReadTools {
       const maskSourceLine = (line: string) => redactExternalText(line, token, true);
       const scope = this.ports.knowledge.scopeKey();
       const memoryAtStart = this.ports.access().memory, knowledgeAtStart = this.ports.access().knowledge;
+      let context: ContextPack | undefined;
       let data: Record<string, unknown>, references: readonly PiKnowledgeReference[] = [], sourceVersions: readonly unknown[] = [], deliveredRanges: readonly unknown[] = [], truncated = false;
       if (name === "propose_memory") {
         const signal = this.grants.signal;
@@ -138,7 +139,8 @@ export class EchoInkMcpReadTools {
         data = { ...receipt, message: messages[receipt.status] };
       } else if (name === "get_context") {
         if (!this.ports.context) throw Object.assign(new Error("Context pack unavailable"), { code: "permission_denied" });
-        ({ data, sourceVersions, deliveredRanges, truncated } = await this.context(args, requestId, assertRequest));
+        context = await this.context(args, requestId, assertRequest);
+        ({ data, sourceVersions, deliveredRanges, truncated } = context);
       } else if (name === "search_knowledge") {
         const page = await this.ports.knowledge.search(normalizePiKnowledgeReadToolArguments("knowledge_search", args));
         const result = searchToolResult({ ...page, hits: page.hits.map(hit => hit.maskedExcerpt === undefined ? hit
@@ -208,9 +210,18 @@ export class EchoInkMcpReadTools {
       };
       check();
       if (name === "explore_concept" && !this.ports.access().memory) { delete data.relatedMemories; delete data.memoryStatus; }
-      const envelope = { ...base, ok: true, data, sourceVersions, deliveredRanges, truncated };
-      const secured = await secureVaultToolResult({ toolId: name, effectType: name === "propose_memory" ? "user_write" : "read", egressPolicy: "echoink-external-mcp-v1", mcpToken: token, value: envelope,
-        sizeLimitBytes: name === "propose_memory" ? VAULT_WRITE_TOOL_RESULT_LIMIT_BYTES : VAULT_READ_TOOL_RESULT_LIMIT_BYTES, egress: { assertAllowed: check } });
+      const sizeLimitBytes = context ? CONTEXT_BUDGET_BYTES : name === "propose_memory" ? VAULT_WRITE_TOOL_RESULT_LIMIT_BYTES : VAULT_READ_TOOL_RESULT_LIMIT_BYTES;
+      const secure = (limit = sizeLimitBytes) => secureVaultToolResult({ toolId: name, effectType: name === "propose_memory" ? "user_write" : "read",
+        egressPolicy: "echoink-external-mcp-v1", mcpToken: token, sizeLimitBytes: limit, egress: { assertAllowed: check },
+        value: { ...base, ok: true, data, sourceVersions, deliveredRanges, truncated } });
+      let secured = await secure();
+      // Measure the complete redacted response. Trim only this caller's copy, never re-run selection.
+      while (secured.truncated && context && trimLastContextNote(context)) {
+        ({ sourceVersions, deliveredRanges, truncated } = context);
+        secured = await secure();
+      }
+      // With no notes left, preserve standing memory under the original read limit.
+      if (secured.truncated && context) secured = await secure(VAULT_READ_TOOL_RESULT_LIMIT_BYTES);
       check();
       if (secured.truncated) return { ...base, ok: false, truncated: true, error: { code: "result_too_large", message: "Reduce the requested range or page size and retry." } };
       return JSON.parse(secured.text) as McpToolEnvelope;

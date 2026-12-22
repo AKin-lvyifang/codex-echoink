@@ -16,6 +16,8 @@ import type {
   PiProviderRuntimeConfigPort
 } from "../pi/production-pi-model-resolver";
 import type { ApiProviderProtocol } from "../../settings/provider-presets";
+import { runErrors } from "../../run-reports/recent-errors";
+import { providerFailureCodeFromError } from "../pi/provider-failure";
 import { stableToolOrder } from "../pi/prompt-cache";
 import { finishLimitedSocialReply, shortSocialOutputLimitAsync } from "../short-social-turn";
 import type { XiaoechoPurpose } from "../../membership/xiaoecho-turn";
@@ -291,6 +293,7 @@ function controlledProviderStream(
 ): AssistantMessageEventStream {
   const output = createAssistantMessageEventStream();
   void (async () => {
+    let execution: PiNativeProviderExecutionContext | undefined;
     try {
       if (
         requestedModel.provider !== registeredModel.provider
@@ -313,7 +316,7 @@ function controlledProviderStream(
       ) {
         throw new Error("provider_configuration_changed");
       }
-      const execution = captureExecutionContext(
+      execution = captureExecutionContext(
         options.currentExecutionContext()
       );
       const providerContext = buildPiNativeProviderContext(
@@ -389,15 +392,24 @@ function controlledProviderStream(
       options.assertResponseAllowed?.();
       if (terminal) output.push(terminal);
     } catch (error) {
+      const safeCode = streamOptions?.signal?.aborted
+        ? "controlled_transport_aborted"
+        : safeProviderAdapterError(error);
+      if (safeCode === "controlled_transport_failed") {
+        // Reading the execution context can itself fail while saving the leaf.
+        // Do not read it again or pass the original exception to the recorder.
+        try {
+          runErrors.record("desktop.provider", new Error(safeCode, { cause: providerFailureCategory(error) }), {
+            code: safeCode, conversationId: execution?.conversationId, runId: execution?.runId
+          });
+        } catch {
+          // Diagnostic collection must not prevent the terminal stream event.
+        }
+      }
       output.push({
         type: "error",
         reason: streamOptions?.signal?.aborted ? "aborted" : "error",
-        error: providerErrorMessage(
-          registeredModel,
-          streamOptions?.signal?.aborted
-            ? "controlled_transport_aborted"
-            : safeProviderAdapterError(error)
-        )
+        error: providerErrorMessage(registeredModel, safeCode)
       });
     }
   })();
@@ -567,6 +579,29 @@ function providerErrorMessage(
     errorMessage: safeCode,
     timestamp: Date.now()
   };
+}
+
+function providerFailureCategory(error: unknown): string {
+  for (const cause of [error, error instanceof Error ? error.cause : undefined]) {
+    const providerCode = providerFailureCodeFromError(cause);
+    if (providerCode) return providerCode;
+    const code = cause && typeof cause === "object" && "code" in cause ? cause.code : undefined;
+    switch (code) {
+      case "pi_session_readback_mismatch":
+      case "pi_session_path_unsafe":
+      case "pi_session_jsonl_invalid":
+      case "pi_session_active_leaf_invalid":
+      case "pi_session_api_incompatible":
+      case "provider_execution_unbound":
+        return code;
+      case "ETIMEDOUT": case "UND_ERR_CONNECT_TIMEOUT": return "provider_request_timeout";
+      case "ECONNRESET": case "ECONNREFUSED": case "ENOTFOUND": case "EAI_AGAIN":
+        return "provider_network_error";
+    }
+    if (cause instanceof Error && cause.name === "TimeoutError") return "provider_request_timeout";
+  }
+  if (error instanceof Error && /^(?:fetch failed|failed to fetch)$/iu.test(error.message)) return "provider_network_error";
+  return "unknown";
 }
 
 function safeProviderAdapterError(error: unknown): string {

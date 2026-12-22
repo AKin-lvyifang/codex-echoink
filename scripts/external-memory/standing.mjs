@@ -39,7 +39,43 @@ function compareContent() {
   console.log("纯重排、换行和库修订不变版，已确认项超过 800 字完整，观察项、正文第 81 字改变换版，画像及 JSON 超限保护 PASS");
 }
 
+const copper = [{ id: "mem1", title: "Copper 偏好", content: "Copper 报告先列风险" }];
+const requestId = "7bc8d458-8fc7-4214-b45a-f50b174e8b9b";
+
+export async function tenPinsWithoutNotes() {
+  await withHost(async ({ tools, fixture }) => {
+    for (let i = 0; i < 10; i++) await pin(fixture, "固定" + i, "常".repeat(732) + " " + i);
+    const result = await tools.call("get_context", { task: "Copper" }, requestId);
+    const bytes = Buffer.byteLength(JSON.stringify(result));
+    console.log("10 pins", bytes, result.ok, result.error?.code);
+    assert.ok(result.ok && bytes > 24000 && bytes <= 32000);
+    assert.equal(result.data.notes.items.length, 0);
+    assert.equal(result.data.memories.items.length, 1);
+    assert.equal(result.data.pinned.length, 10);
+  }, [], copper, () => 0.95);
+}
+
+export async function cachedPinWithoutNotes() {
+  await withHost(async ({ tools, fixture, requests }) => {
+    const content = "常".repeat(7480);
+    await pin(fixture, "固定偏好", content);
+    for (const i of [0, 1]) {
+      const result = await tools.call("get_context", { task: "Copper" }, requestId.slice(0, -1) + i);
+      const bytes = Buffer.byteLength(JSON.stringify(result));
+      console.log("7480 chars", i, bytes, result.ok, result.error?.code);
+      assert.ok(result.ok && bytes <= 32000);
+      assert.equal(bytes > 24000, i === 1);
+      assert.equal(!!result.data.cached, i === 1);
+      assert.equal(result.data.pinned[0].content, content);
+      assert.equal(result.data.memories.items.length, 1);
+    }
+    assert.equal(requests.length, 1);
+  }, [], copper, () => 0.95);
+}
+
 export async function run(root) {
+  await tenPinsWithoutNotes();
+  await cachedPinWithoutNotes();
   compareContent();
   await withHost(async ({ tools, ports, fixture, access, requests }) => {
     const { repository } = fixture;

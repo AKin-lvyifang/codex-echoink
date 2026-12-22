@@ -3,6 +3,7 @@ import { bindRowGroups } from "../ui/variable-row-groups";
 import { VisibleCards } from "../ui/visible-cards";
 import { installObsidianDom } from "./obsidian-dom";
 import { runTaskCardDenialTests } from "./task-card-denial";
+import { runApprovalEntryTests } from "./approval-entry";
 import { PiTurnInteractionBroker } from "../plugin/pi-turn-interaction-broker";
 import { PiAgentApprovalBroker } from "../plugin/pi-agent-approval-broker";
 import assert from "node:assert/strict";
@@ -65,6 +66,7 @@ export async function runAgentTaskTests(root: string): Promise<void> {
   const f = await createAgentRunFixture(path.join(root, "runtime"), createHost);
   f.plugin.app.vault = { getRoot: () => ({ children: [] }), getAbstractFileByPath: () => null };
   try {
+    await runApprovalEntryTests(dom.window.document);
     moveTaskListBetweenWindows(dom.window.document);
     await previewVisibility(dom.window.document, f.settings.agentRegistry.agents.find(agent => agent.id === "sol")!);
     await windowedTaskList(dom.window.document, f.settings.agentRegistry.agents.find(agent => agent.id === "sol")!, domHarness.flush);

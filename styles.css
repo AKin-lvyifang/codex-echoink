@@ -28849,6 +28849,25 @@ body:not(.is-mobile) .echoink-agent-editor-identity-group .echoink-agent-editor-
 @media (prefers-reduced-motion: reduce) { .echoink-agent-editor-effort::before { transition: none; } }
 
 /* Readable approval body; original state and action buttons stay on their existing card. */
+.codex-smooth-ai-approval-actions.is-docked {
+  visibility: hidden;
+}
+
+.codex-approval-hint {
+  color: var(--text-muted);
+  font-size: var(--echoink-conversation-font-status);
+  line-height: var(--echoink-conversation-line-status);
+}
+
+.codex-interaction-confirmation-card + .codex-approval-hint {
+  margin-top: var(--echoink-conversation-space-1);
+}
+
+/* Leave room to scroll the inline controls back into view in a short pane. */
+.echoink-task-detail > .codex-interaction-dock .codex-ai-elements-confirmation.has-readable-approval {
+  max-height: min(36vh, 320px);
+}
+
 .codex-ai-elements-confirmation.has-readable-approval.codex-smooth-ai-approval-card {
   display: flex;
   flex-direction: column;

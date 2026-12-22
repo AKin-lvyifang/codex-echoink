@@ -23,6 +23,7 @@ export interface InteractionDockRenderInput {
   }>;
   readonly confirmation?: Readonly<{
     binding: Readonly<PiAgentApprovalDecisionBinding>;
+    transcript?: { messages: HTMLElement; messageId: string };
     onResolved(): void;
   }>;
   readonly onStale: () => void;
@@ -64,10 +65,46 @@ export class InteractionDockController {
       return;
     }
     if (input.confirmation) {
-      this.renderConfirmation(container, input, input.confirmation.binding, input.language ?? "zh-CN");
+      if (input.confirmation.transcript) this.syncTranscriptApproval(container, input, true);
+      else this.renderConfirmation(container, input, input.confirmation.binding, input.language ?? "zh-CN");
       return;
     }
     this.hide(container);
+  }
+
+  /** A scroll can clip the buttons without changing the virtual row window. */
+  refreshApproval(sessionId: string): void {
+    const last = this.lastRender;
+    if (!last?.input.confirmation?.transcript || last.input.sessionId !== sessionId || last.input.question) return;
+    this.syncTranscriptApproval(last.container, last.input, false);
+  }
+
+  private syncTranscriptApproval(container: HTMLElement, input: InteractionDockRenderInput, initial: boolean): void {
+    const { binding, transcript } = input.confirmation!;
+    const { messages, messageId } = transcript!;
+    const card = Array.from(messages.querySelectorAll<HTMLElement>(".codex-smooth-ai-approval-card"))
+      .find(element => element.dataset.approvalMessageId === messageId);
+    const actions = card?.querySelector<HTMLElement>(".codex-smooth-ai-approval-actions");
+    const inline = !!actions && !card?.hidden && !card?.closest<HTMLElement>(".codex-ai-elements-chain-of-thought")?.hidden
+      && approvalButtonsInView(messages, actions);
+    // Preserve the row's size so handing off a partially clipped button cannot
+    // change its own measured position. Only one pair may receive focus/clicks.
+    if (actions && actions.inert !== !inline) {
+      actions.inert = !inline;
+      actions.toggleClass("is-docked", !inline);
+    }
+    if (!initial && container.hasClass("is-confirmation") === !inline) return;
+    const language = input.language ?? "zh-CN";
+    if (inline) {
+      this.hide(container);
+      container.addClass("is-visible");
+    } else {
+      this.renderConfirmation(container, input, binding, language);
+    }
+    container.createDiv({
+      cls: "codex-approval-hint",
+      text: conversationUiText(language, "请先批准或拒绝这次修改", "Please approve or reject this change first.")
+    });
   }
 
   dispose(): void {
@@ -425,7 +462,7 @@ export class InteractionDockController {
     };
     elements.rejectButton.onclick = decide("reject");
     elements.approveButton.onclick = decide("approve");
-    if (firstPresentation) {
+    if (firstPresentation && !input.confirmation?.transcript) {
       window.setTimeout(() => elements.approveButton?.focus(), 0);
     }
     input.onScheduleMeasure();
@@ -474,6 +511,17 @@ export class InteractionDockController {
     delete container.dataset.interactionId;
     this.activeSurfaceKey = "";
   }
+}
+
+function approvalButtonsInView(messages: HTMLElement, actions: HTMLElement): boolean {
+  const viewport = messages.getBoundingClientRect();
+  return [".is-approve", ".is-reject"].every(selector => {
+    const button = actions.querySelector<HTMLButtonElement>(selector);
+    if (!button || button.disabled || button.hidden) return false;
+    const rect = button.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && rect.top >= viewport.top && rect.bottom <= viewport.bottom
+      && rect.left >= viewport.left && rect.right <= viewport.right;
+  });
 }
 
 function questionStateKey(

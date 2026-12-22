@@ -27,7 +27,7 @@ export async function runChatKnowledgePickTests(): Promise<void> {
   assert.equal(preparationText(submissions.records.get("p")!.stages.at(-1)!, "zh"), "挑选相关笔记…");
   submissions.stage("p", { stage: "knowledge", status: "completed", notePaths: ["wiki/a.md", "wiki/a.md"] });
   assert.equal(preparationText(submissions.records.get("p")!.stages.at(-1)!, "zh"), "读了 1 篇相关笔记");
-  console.log("PASS chat knowledge pick: validation, last quota, delivery/budget, fallbacks, cancellation, real 1500ms timeout, one progress row");
+  console.log("PASS chat knowledge pick: validation, last quota, delivery/budget, fallbacks, cancellation, real 3300ms timeout, one progress row");
 }
 
 async function quotaAndValidation() {
@@ -48,11 +48,12 @@ async function quotaAndValidation() {
   assert.equal(c.ready(), false);
   assert.equal(c.ready("last"), true);
   const input = { turnId: "last", text: "查我的笔记", recent: ["1", "2", "3", "4"],
-    notes: [{ id: "n0", title: "标题", excerpt: "摘录", path: "/local/never-send" }] };
+    notes: [{ id: "n0", title: "标题", excerpt: "摘".repeat(2000) + "越界", path: "/local/never-send" }] };
   assert.deepEqual(await c.judgeKnowledge(input), { probabilities: { n0: 0.65 }, threshold: 0.65 });
   assert.equal((await c.judgeMemory({ turnId: "last", text: "问题", memories: [{ id: "m", title: "记忆", recallWhen: "" }] }))?.selected[0], "m");
   const sent = seen.find(item => item.endpoint.endsWith("/knowledge"))!.body;
   assert.equal(sent.turnId, "last");
+  assert.equal(sent.notes[0].excerpt, "摘".repeat(2000));
   assert.deepEqual(sent.recent, ["2", "3", "4"]);
   assert.deepEqual(Object.keys(sent.notes[0]), ["id", "title", "excerpt"]);
   for (const bad of [{ probabilities: {}, threshold: 0.65 }, { probabilities: { n0: -1 }, threshold: 0.65 },
@@ -150,7 +151,7 @@ async function productionDelivery() {
 async function hardTimeout() {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const server = createServer((_req, res) => {
-    timer = setTimeout(() => { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify({ probabilities: { n0: 1 }, threshold: 0.65, quota })); }, 2_000);
+    timer = setTimeout(() => { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify({ probabilities: { n0: 1 }, threshold: 0.65, quota })); }, 4_000);
   });
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   const original = KnowledgeRetriever.prototype.retrieve;
@@ -176,8 +177,8 @@ async function hardTimeout() {
       candidates: Promise.resolve({ candidates: [{ note: { id: "n0", title: "标题", excerpt: "摘录" }, hit: { vaultRelativePath: "wiki/a.md" } as never }], pages: 1, scannedHits: 1, stopReason: "exhausted" }) });
     assert.equal(result.status, "no_evidence"); assert.equal(fallbackCalls, 1, "the actual production preflight falls back at the hard deadline");
     const elapsed = performance.now() - start;
-    assert.ok(elapsed >= 1_450 && elapsed < 1_850, `real server exceeded 1500ms: ${elapsed}`);
-    console.log(`1500ms timeout measured ${elapsed.toFixed(1)}ms (server delays 2000ms)`);
+    assert.ok(elapsed >= 3_250 && elapsed < 3_750, `real server exceeded 3300ms: ${elapsed}`);
+    console.log(`3300ms timeout measured ${elapsed.toFixed(1)}ms (server delays 4000ms)`);
   } finally { setDecisionClient(null); KnowledgeRetriever.prototype.retrieve = original;
     if (timer) clearTimeout(timer); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
 }

@@ -604,6 +604,26 @@ export function openDurablePiSession(
 export function assertPiSessionPreAssistantDurable(
   options: AssertPiSessionReadbackOptions
 ): ValidPiSessionJsonlInspection {
+  return verifyWithReadbackRetry(options, verifyFullSession);
+}
+
+/** A full fallback inside the append check shares the same single retry. */
+function verifyWithReadbackRetry<T>(
+  options: AssertPiSessionReadbackOptions,
+  verify: (options: AssertPiSessionReadbackOptions) => T
+): T | ValidPiSessionJsonlInspection {
+  try {
+    return verify(options);
+  } catch (error) {
+    if (!(error instanceof UnstableSessionSnapshot)) throw error;
+    assertSameFileIdentity(error.filePath, error.identity);
+    return verifyFullSession(options);
+  }
+}
+
+function verifyFullSession(
+  options: AssertPiSessionReadbackOptions
+): ValidPiSessionJsonlInspection {
   assertManagerPublicShape(options.sessionManager);
   if (!options.sessionManager.isPersisted()) {
     throw durabilityError(
@@ -689,10 +709,14 @@ export function assertPiSessionPreAssistantDurable(
 export function assertPiSessionAppendsDurable(
   options: AssertPiSessionReadbackOptions
 ): void {
+  verifyWithReadbackRetry(options, verifySessionAppends);
+}
+
+function verifySessionAppends(options: AssertPiSessionReadbackOptions): void {
   const manager = options.sessionManager;
   const previous = verifiedAppends.get(manager);
   if (!previous) {
-    assertPiSessionPreAssistantDurable(options);
+    verifyFullSession(options);
     return;
   }
   const root = resolveSessionRoot(options.sessionRoot, false);
@@ -714,7 +738,7 @@ export function assertPiSessionAppendsDurable(
   const knownIds = { has: (id: string) => !pendingIds.has(id) && manager.getEntry(id) !== undefined };
   for (const entry of appended) {
     if (validatePhysicalEntry(entry, 2, knownIds)) {
-      assertPiSessionPreAssistantDurable(options);
+      verifyFullSession(options);
       return;
     }
     pendingIds.delete(entry.id);
@@ -729,7 +753,7 @@ export function assertPiSessionAppendsDurable(
     ))
   ) {
     // Unexpected rewrites/corruption retain the full diagnostic path.
-    assertPiSessionPreAssistantDurable(options);
+    verifyFullSession(options);
     return;
   }
   if (expected.length > 0) {
@@ -745,7 +769,7 @@ export function assertPiSessionAppendsDurable(
       }
       assertStableFileSnapshot(previous.sessionFile, identity, identity.size);
       if (offset !== actual.length || !actual.equals(expected)) {
-        assertPiSessionPreAssistantDurable(options);
+        verifyFullSession(options);
         return;
       }
     } finally {
@@ -1368,6 +1392,15 @@ function assertSameFileIdentity(
   }
 }
 
+class UnstableSessionSnapshot extends PiSessionDurabilityError {
+  constructor(readonly filePath: string, readonly identity: PiSessionFileIdentity) {
+    super({
+      code: "pi_session_readback_mismatch",
+      message: `Pi Session file changed during strict inspection: ${filePath}`
+    });
+  }
+}
+
 function assertStableFileSnapshot(
   filePath: string,
   expected: PiSessionFileIdentity,
@@ -1382,10 +1415,7 @@ function assertStableFileSnapshot(
     || actual.ctimeMs !== expected.ctimeMs
     || actual.size !== bytesRead
   ) {
-    throw durabilityError(
-      "pi_session_readback_mismatch",
-      `Pi Session file changed during strict inspection: ${filePath}`
-    );
+    throw new UnstableSessionSnapshot(filePath, expected);
   }
 }
 

@@ -12,6 +12,8 @@ import { AssistantMessageEventStream, getSupportedThinkingLevels, InMemoryCreden
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { createAgentSession, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { ControlledVaultResourceLoader } from "../../harness/pi-native/controlled-resources";
+import { PiSessionDurabilityError } from "../../harness/pi-native/pi-session-durability";
+import { runErrors } from "../../run-reports/recent-errors";
 import {
   createPiNativeControlledProvider,
   createPiNativeModelFromCatalog,
@@ -34,6 +36,7 @@ export async function runPiNativeControlledProviderTests(): Promise<void> {
   await assertImageContentSurvivesControlledProviderProjection();
   await assertThrownOverflowRemainsVisibleToAgentSession();
   await assertUnknownProviderFailuresRemainSanitized();
+  await assertLocalProviderFailureDiagnostics();
   await assertResponseRevocationStopsFauxStream();
   await assertResponseFinalBoundaryFailsClosed();
   await assertFauxStreamWithoutGuardIsUnchanged();
@@ -354,6 +357,39 @@ Promise<void> {
 async function assertUnknownProviderFailuresRemainSanitized(): Promise<void> {
   const result = await runThrowingProvider("rate limit with secret detail");
   assert.equal(result.errorMessage, "controlled_transport_failed");
+}
+
+async function assertLocalProviderFailureDiagnostics(): Promise<void> {
+  const model = providerModel(), config = providerConfig();
+  const privateText = "sk-fakecredential1234567 X-Test: private-header private-body";
+  const local = new PiSessionDurabilityError({
+    code: "pi_session_readback_mismatch", message: privateText
+  });
+  const network = new TypeError(privateText, { cause: Object.assign(new Error(privateText), { code: "ECONNRESET" }) });
+  let dispatched = 0;
+  for (const [failure, category] of [
+    [local, "pi_session_readback_mismatch"], [network, "provider_network_error"],
+    [Object.assign(new Error(privateText), { code: privateText }), "unknown"]
+  ] as const) {
+    const provider = createPiNativeControlledProvider({
+      config: { read: async () => config }, model,
+      currentExecutionContext: () => {
+        if (failure === local) throw failure;
+        return { runId: "run", conversationId: "conversation", turnId: "turn", correlationId: "correlation" };
+      },
+      controlledStream: { authorityId: "fixture", storeSetId: "fixture",
+        stream: () => { dispatched++; throw failure; } }
+    });
+    const result = await provider.stream(model, emptyContext(), {}).result();
+    assert.equal(result.errorMessage, "controlled_transport_failed");
+    if (failure === local) assert.equal(dispatched, 0);
+    const record = runErrors.snapshot().at(-1);
+    assert.equal(record?.code, "controlled_transport_failed");
+    assert.equal(record?.cause, category);
+    if (failure !== local) assert.equal(record?.conversationId, "conversation");
+    assert.doesNotMatch(JSON.stringify({ record, result }), /fakecredential|private-header|private-body/u);
+  }
+  assert.equal(dispatched, 2);
 }
 
 async function assertExecutableAgentToolsProjectToProviderMetadata():

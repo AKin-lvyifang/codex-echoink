@@ -1,4 +1,5 @@
 import { redactDecisionText, redactExternalText } from "../security/local-secrets";
+import { KNOWLEDGE_EXCERPT_LIMIT } from "../membership/decision-client";
 import { currentCandidates, verifiedRecallPages, type RecallVersion } from "../knowledge-base/wiki-recall";
 import { constraintSources, missingLocalConstraints, selectJudgedKnowledge, withDeliveredSources, type WikiItem } from "../knowledge-base/knowledge-selection";
 import type { ChatKnowledgeCandidate } from "../knowledge-base/chat-knowledge-candidates";
@@ -10,6 +11,7 @@ import type { McpDecisionPort, McpReadPorts } from "./tools";
 export const CONTEXT_BUDGET_BYTES = 24_000;
 export const jsonBytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value) ?? "").length;
 type NoteCheck = { path: string; checks: RecallVersion[]; constraints?: ChatKnowledgeCandidate["constraints"] };
+type PackedNotes = { items: WikiItem[]; total: number; remaining: number; status: string; reasons: string[] };
 export interface ContextPack {
   /** Local dependencies only. They are never serialized into the MCP response. */
   noteChecks?: NoteCheck[];
@@ -79,6 +81,29 @@ function passage(candidate: ChatKnowledgeCandidate, snapshot: KnowledgeAgentRead
   return { ...source, ...span, excerpt: sliceKnowledgeSourceSpan(lines, span, line => redactExternalText(line, token, true)), hasMore: sourceSpanHasMore(lines, span) };
 }
 
+// Apply MCP's count and byte limits only after grouping each rule with its
+// first selected source. A rule may also have qualified as a direct hit.
+function withAdjacentConstraints<T extends Pick<WikiItem, "wiki">>(
+  selected: T[], pathOf: (item: T) => string, sources: readonly Pick<NoteCheck, "path" | "constraints">[]
+) {
+  const pending = new Map(selected.map(item => [pathOf(item), item]));
+  const links = new Map(sources.map(source => [source.path, source.constraints]));
+  const ordered: T[] = [];
+  function append(item: T) {
+    const path = pathOf(item);
+    if (!pending.delete(path)) return;
+    ordered.push(item);
+    // Only direct hits bring their own constraints, even when placed early.
+    if (item.wiki?.via) return;
+    for (const { targetPath } of links.get(path) ?? []) {
+      const rule = pending.get(targetPath);
+      if (rule) append(rule);
+    }
+  }
+  for (const item of selected) if (item.wiki?.via?.type !== "约束") append(item);
+  return ordered;
+}
+
 export async function readNotes(ports: McpReadPorts, task: string, recent: string[] | undefined,
   requestId: string, client: McpDecisionPort | null, signal: AbortSignal, check: () => void) {
   const search = await ports.context!.noteCandidates(task, recent, signal);
@@ -107,11 +132,13 @@ export async function readNotes(ports: McpReadPorts, task: string, recent: strin
   if (judgmentTimeout) reasons.add("knowledge_judgment_timeout");
   else if (!judgment && candidates.length && client) reasons.add("judgment_unavailable");
   if (judgment && !selected.length && candidates.some(({ hit, decisionTruncated }) =>
-    decisionTruncated || hit.title.length > 120 || (hit.excerpt?.length ?? 0) > 200)) reasons.add("excerpt_truncated");
+    decisionTruncated || hit.title.length > 120 || (hit.excerpt?.length ?? 0) > KNOWLEDGE_EXCERPT_LIMIT)) reasons.add("excerpt_truncated");
   // Reserve room for the first direct match and every unjudged neighbour before longer direct passages.
   const neighbors = selected.filter(item => item.wiki?.via);
   const ordinary = selected.filter(item => !item.wiki?.via);
-  const picked = judgment ? selected.slice(0, 6) : [...ordinary.slice(0, 1), ...neighbors, ...ordinary.slice(1)];
+  const picked = judgment
+    ? withAdjacentConstraints(selected, item => item.hit.vaultRelativePath, constraintSources(selected)).slice(0, 20)
+    : [...ordinary.slice(0, 1), ...neighbors, ...ordinary.slice(1)];
   if (picked.length < selected.length) reasons.add("selection_limit");
   const items: (ReturnType<typeof passage> & { wiki?: ChatKnowledgeCandidate["wiki"] })[] = [];
   const checks = new Map<string, NoteCheck>();
@@ -134,7 +161,10 @@ export async function readNotes(ports: McpReadPorts, task: string, recent: strin
     }
   }
   check();
-  const delivered = withDeliveredSources(items, constraintSources(picked));
+  let delivered = withDeliveredSources(items, constraintSources(picked));
+  if (judgment && items.length < picked.length) {
+    delivered = withAdjacentConstraints(delivered, item => item.vaultRelativePath, [...checks.values()]);
+  }
   if (delivered.length < items.length) reasons.add("skipped");
   return { items: delivered, checks, reasons, judged: !!judgment, unjudged: !judgment && candidates.length > 0, total: selected.length,
     coverage: search.coverage, stopReason: search.stopReason };
@@ -224,16 +254,35 @@ export function assembleContext(memory: Outcome<PersonalMemoryPreparedTurnContex
 /** Keep receipts aligned with surviving pages. A replacement reason must still fit the original allocation. */
 function retainSources(pack: ContextPack, items: WikiItem[], stale = new Set<string>()) {
   let kept = withDeliveredSources(items.filter(item => !stale.has(item.vaultRelativePath)), pack.noteChecks ?? []);
+  if (stale.size && (pack.data.notes as { selection: string }).selection === "judged") {
+    kept = withAdjacentConstraints(kept, item => item.vaultRelativePath, pack.noteChecks ?? []);
+  }
   const available = jsonBytes(items);
   while (kept.length && jsonBytes(kept) > available) {
     kept = withDeliveredSources(kept.slice(0, -1), pack.noteChecks ?? []);
   }
-  const paths = new Set(kept.map(item => item.vaultRelativePath));
-  const keep = (entry: unknown) => !entry || typeof entry !== "object" || !("path" in entry) || paths.has(String(entry.path));
-  pack.sourceVersions = pack.sourceVersions.filter(keep);
-  pack.deliveredRanges = pack.deliveredRanges.filter(keep);
-  pack.noteChecks = pack.noteChecks?.filter(keep);
+  const order = new Map(kept.map((item, i) => [item.vaultRelativePath, i]));
+  // A shared rule can move to a later source. Keep the corresponding receipts
+  // in delivery order, after any pathless memory receipts.
+  const rank = (entry: unknown) => entry && typeof entry === "object" && "path" in entry ? order.get(String(entry.path)) : -1;
+  const align = <T>(entries: T[]) => entries.filter(entry => rank(entry) !== undefined).sort((a, b) => rank(a)! - rank(b)!);
+  pack.sourceVersions = align(pack.sourceVersions);
+  pack.deliveredRanges = align(pack.deliveredRanges);
+  if (pack.noteChecks) pack.noteChecks = align(pack.noteChecks);
   items.splice(0, items.length, ...kept);
+}
+
+/** The final envelope also includes the request id, status, guidance and any standing data. */
+export function trimLastContextNote(pack: ContextPack): boolean {
+  const notes = pack.data.notes as PackedNotes | undefined;
+  if (!notes?.items.length) return false;
+  notes.items.pop();
+  retainSources(pack, notes.items);
+  notes.remaining = notes.total - notes.items.length;
+  if (notes.status === "complete") notes.status = "partial";
+  if (!notes.reasons.includes("byte_limit")) notes.reasons.push("byte_limit");
+  pack.truncated = true;
+  return true;
 }
 
 /** Runs after both branches settle and on cache hits. Never keep a stale edge, path or receipt. */
@@ -243,7 +292,7 @@ export async function recheckContext(pack: ContextPack, ports: McpReadPorts, sig
     ports.context?.body ?? ports.knowledge, path => ports.knowledge.allowsPath(path), signal);
   const stale = new Set(dependencies.filter(item => item.checks.some(check => !valid.has(check.vaultRelativePath))).map(item => item.path));
   if (!stale.size) return true;
-  const notes = pack.data.notes as { items: WikiItem[]; total: number; remaining: number; status: string; reasons: string[] };
+  const notes = pack.data.notes as PackedNotes;
   retainSources(pack, notes.items, stale);
   notes.remaining = Math.max(0, notes.total - notes.items.length);
   notes.status = "partial";

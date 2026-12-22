@@ -118,13 +118,15 @@ export interface DecisionClientOptions {
 export const DEFAULT_DECISION_THRESHOLDS: Readonly<DecisionThresholds> = Object.freeze({
   memory: 0.9, financeWrite: 0.8, financeWriteBlock: 0.2, fresh: 0.5, knowledge: 0.5, knowledgePick: 0.65
 });
-const DEFAULT_TIMEOUTS = { status: 8_000, turn: 1_200, memory: 8_000, knowledge: 1_500, financeImport: 30_000, diary: 20_000 } as const;
+export const KNOWLEDGE_EXCERPT_LIMIT = 2_000;
+const DEFAULT_TIMEOUTS = { status: 8_000, turn: 1_200, memory: 8_000, knowledge: 3_300, financeImport: 30_000, diary: 20_000 } as const;
 const TEXT_LIMIT = 2_000, RECENT_LIMIT = 500, RECENT_COUNT = 3, SKILL_LIMIT = 60, MEMORY_LIMIT = 1_000;
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const probability = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 ? value : undefined;
-function clip(value: string, max: number): string {
-  const safe = redactDecisionText(value);
+export { clip as clipDecisionText };
+function clip(value: string, max: number, keepColumns = false): string {
+  const safe = redactDecisionText(value, keepColumns);
   // A partial marker would be masked again at send time, exceeding the field
   // budget. Reserve the complete marker when the cut falls inside one.
   const marker = safe.length > max ? safe.lastIndexOf(REDACTED_SECRET, max - 1) : -1;
@@ -352,7 +354,9 @@ export class DecisionClient {
     if (input.signal?.aborted || !input.notes.length || input.notes.length > 30
       || new Set(input.notes.map(note => note.id)).size !== input.notes.length) return null;
     // Explicit DTO: never forward local paths, hits or reference metadata.
-    const notes = input.notes.map(note => ({ id: note.id, title: clip(note.title, 120), excerpt: clip(note.excerpt, 400) }));
+    // Keep the same width at both masking passes so a short masked field
+    // cannot expand into the match or the reserved Wiki warnings.
+    const notes = input.notes.map(note => ({ id: note.id, title: clip(note.title, 120), excerpt: clip(note.excerpt, KNOWLEDGE_EXCERPT_LIMIT, true) }));
     const json = await this.post("/api/decisions/knowledge", {
       requestId: this.uuid(), turnId: input.turnId, conversationId: input.conversationId, text: clip(input.text, TEXT_LIMIT), recent: this.recent(input.recent, true), notes
     }, options?.timeoutMs ?? this.timeout("knowledge"), { turnId: input.turnId, signal: input.signal,
@@ -419,7 +423,7 @@ export class DecisionClient {
     // Also cover unbounded diary / import text and future nested fields. Keep protocol IDs usable.
     const safeBody: unknown = JSON.parse(JSON.stringify(body, (key, value: unknown) =>
       typeof value === "string" && !["id", "turnId", "conversationId", "requestId"].includes(key)
-        ? redactDecisionText(value) : value));
+        ? redactDecisionText(value, key === "excerpt") : value));
     const response = await this.call(path, "POST", safeBody, token, timeoutMs, options.signal, options.onFailure);
     if (!response) return null;
     if (response.status === 200 && isRecord(response.json)) {

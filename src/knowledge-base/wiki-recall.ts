@@ -1,3 +1,4 @@
+import { clipDecisionText, KNOWLEDGE_EXCERPT_LIMIT } from "../membership/decision-client";
 import { redactDecisionText } from "../security/local-secrets";
 import { sha256Hex } from "../utils/sha256";
 import type { ChatKnowledgeCandidate } from "./chat-knowledge-candidates";
@@ -14,7 +15,7 @@ export interface WikiRecallLabels {
   redacted?: boolean;
 }
 type Wiki = { snapshot: KnowledgeAgentReadResult; info: WikiPageInfo };
-type Reader = Pick<KnowledgeBodySearchPort, "read" | "allowsPath">;
+type Reader = Pick<KnowledgeBodySearchPort, "read" | "allowsPath" | "scopeKey" | "wikiPages">;
 const version = (file: RecallVersion): RecallVersion => ({ vaultRelativePath: file.vaultRelativePath, contentRevision: file.contentRevision, kind: file.kind });
 
 function clip(value: string, limit: number): string {
@@ -24,7 +25,7 @@ function clip(value: string, limit: number): string {
 
 // Only compact, redacted metadata enters the remote DTO. Paths and evidence versions stay local.
 function safeField(text: string, limit: number): string {
-  return clip(redactDecisionText(text)
+  return clipDecisionText(redactDecisionText(text)
     .replace(/\[\[([^\]|]*)(?:\|([^\]]+))?\]\]/gu, (_, target: string, label?: string) => label || target.split("/").at(-1) || "")
     .replace(/[^\s，。；、【】]*[/\\][^\s，。；、【】]*\.(?:md|markdown)\b/giu, "[笔记]")
     .replace(/[\r\n]+/gu, " "), limit);
@@ -47,15 +48,56 @@ function safeHeader(info: WikiPageInfo, title: string) {
   return value;
 }
 
-function wikiNote(candidate: ChatKnowledgeCandidate, info: WikiPageInfo) {
+/** Mask before cutting. Equal-width masking preserves the original match coordinates. */
+export function decisionWindow(text: string, match?: KnowledgeAgentSearchHit["match"], limit = KNOWLEDGE_EXCERPT_LIMIT,
+  keepColumns = !!match) {
+  const safe = redactDecisionText(text, keepColumns);
+  if (!match || safe.length <= limit) return clip(safe, limit);
+  const center = Math.floor((match.start + match.end) / 2);
+  let start = Math.max(0, Math.min(safe.length - limit, center - Math.floor(limit / 2)));
+  if (/[\uDC00-\uDFFF]/u.test(safe[start])) start++;
+  return clip(safe.slice(start), limit);
+}
+
+// Search evidence is section-local. Rebase its UTF-16 match onto the permitted
+// body, keeping the original evidence and the short delivery lead unchanged.
+function decisionNote(candidate: ChatKnowledgeCandidate, snapshot: KnowledgeAgentReadResult, info?: WikiPageInfo,
+  searchHit = candidate.hit) {
   const { hit, wiki } = candidate;
-  const { prefix, title, truncated } = safeHeader(info, hit.title);
+  const { prefix, title, truncated } = info ? safeHeader(info, hit.title)
+    : { prefix: "", title: candidate.note.title, truncated: false };
   const relation = wiki?.via ? `${wiki.via.type}：${wiki.via.reason}` : "";
-  const extra = [relation, ...wiki?.warnings ?? []].filter(Boolean).join(" ");
-  const passage = clip(candidate.safeLead ?? redactDecisionText(candidate.note.excerpt), 200);
-  const excerpt = prefix + passage + (extra ? "\n" + extra : "");
-  if (truncated || excerpt.length > 400) candidate.decisionTruncated = true;
-  return { id: candidate.note.id, title, excerpt: clip(excerpt, 400) };
+  const extra = [relation, wiki?.warnings?.join(" ")].filter(Boolean).join("\n");
+  const suffix = extra ? "\n" + extra : "";
+  const limit = KNOWLEDGE_EXCERPT_LIMIT - prefix.length - suffix.length;
+  const lines = snapshot.content.split(/\r\n|\r|\n/u);
+  let first = 1;
+  if (!info && lines[0].trim() === "---") {
+    const end = lines.findIndex((line, i) => i > 0 && /^(?:---|\.\.\.)\s*$/u.test(line));
+    first = end < 0 ? lines.length + 1 : end + 2;
+  }
+  // A search span may start in frontmatter even though the match is in the
+  // first paragraph. wikiBodyHit then substitutes a short lead for delivery.
+  const before = searchHit.excerpt?.slice(0, searchHit.match?.start ?? 0).split("\n") ?? [""];
+  const line = (searchHit.lineStart ?? 1) + before.length - 1;
+  const column = before.at(-1)!.length + (before.length === 1 ? searchHit.columnStart ?? 0 : 0);
+  const body: string[] = [];
+  let length = 0, match: KnowledgeAgentSearchHit["match"];
+  for (const range of info?.ranges ?? [{ start: first, end: lines.length }]) {
+    for (let n = range.start; n <= range.end; n++) {
+      if (n === line && searchHit.match) {
+        const start = length + column;
+        match = { start, end: start + searchHit.match.end - searchHit.match.start };
+      }
+      body.push(lines[n - 1]);
+      length += lines[n - 1].length + 1;
+    }
+  }
+  const text = body.join("\n");
+  // Keep the same width through final delivery, including on a lead without a match.
+  const passage = decisionWindow(text, match, limit, true);
+  return { ...candidate, decisionTruncated: !!candidate.decisionTruncated || truncated || text.length > limit,
+    note: { id: candidate.note.id, title, excerpt: prefix + passage + suffix } };
 }
 
 function rawRequested(question: string, path: string): boolean {
@@ -93,7 +135,11 @@ export async function prepareWikiRecall(input: {
 }) {
   const { body, allowed, signal, question } = input;
   const direct = input.candidates;
-  if (!body?.wikiPages || !direct.some(c => c.hit.kind === "wiki")) return { candidates: direct, incomplete: false };
+  if (!body?.wikiPages || !direct.some(c => c.hit.kind === "wiki")) {
+    // Use the live snapshot for cross-section excerpts, without re-reading
+    // every ordinary note during speculative candidate collection.
+    return { candidates: body ? direct.map(item => ({ ...item, checks: [version(item.hit)] })) : direct, incomplete: false };
+  }
   const scope = body.scopeKey();
   const pages = new Map<string, Wiki>();
   let incomplete = false;
@@ -210,9 +256,12 @@ export async function prepareWikiRecall(input: {
         } catch { signal?.throwIfAborted(); incomplete = true; }
       }
     }
-    if (candidate.wiki) candidate.note = wikiNote(candidate, pages.get(path)!.info);
-    candidate.note.id = `n${keep.length}`;
-    keep.push(candidate);
+    const page = pages.get(path);
+    const item = candidate.wiki && page
+      ? decisionNote(candidate, page.snapshot, page.info, direct.find(source => source.hit.vaultRelativePath === path)?.hit)
+      : candidate;
+    item.note.id = `n${keep.length}`;
+    keep.push(item);
   }
   return { candidates: keep, incomplete };
 }
@@ -240,16 +289,21 @@ export async function currentCandidates(candidates: ChatKnowledgeCandidate[], re
   const files = reader && checks.length ? await verifiedRecallPages(checks, reader, allowed, signal) : undefined;
   const valid = candidates.filter(({ hit, checks }) => checks?.length
     ? checks.every(check => files?.get(check.vaultRelativePath)?.contentRevision === check.contentRevision)
-    : allowed(hit.vaultRelativePath));
+    : allowed(hit.vaultRelativePath)).map(item => {
+    // Reuse the pre-send version check. Ordinary notes need no extra reads during ranking.
+    const file = files?.get(item.hit.vaultRelativePath);
+    return file && file.kind !== "wiki" ? decisionNote(item, file) : item;
+  });
   if (!valid.some(item => item.wiki?.via?.type === "约束")) return { current: valid, files };
   const linked = withDeliveredSources(valid.map(item => ({
     item, vaultRelativePath: item.hit.vaultRelativePath, wiki: item.wiki
   })), constraintSources(valid));
-  const current = linked.map(({ item, wiki }) => {
-    if (!wiki?.via || item.wiki?.via?.source === wiki.via.source) return item;
+  const current = linked.flatMap(({ item, wiki }) => {
+    if (!wiki?.via || item.wiki?.via?.source === wiki.via.source) return [item];
     // The original source is no longer available. Never submit its old reason.
-    const excerpt = clip((item.safeLead ?? "") + "\n约束：" + wiki.via.reason, 400);
-    return { ...item, wiki, note: { ...item.note, excerpt } };
+    const file = files?.get(item.hit.vaultRelativePath);
+    if (!file || !reader?.wikiPages) return [];
+    return [decisionNote({ ...item, wiki }, file, reader.wikiPages.read(file, reader.scopeKey()))];
   });
   return { current, files };
 }

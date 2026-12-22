@@ -220,6 +220,7 @@ export interface MessageListRenderInput {
   shouldFollowBottom?: () => boolean;
   isTurnRunning?: () => boolean;
   onProcessDisclosureToggle?: () => void;
+  onViewportRendered?: () => void;
   /** Persistent transcript decorations must be restored before row measurement. */
   onAfterRenderRows?: (root: HTMLElement, rows: readonly MessageListRenderedRow[]) => void;
   options?: MessageListRenderOptions;
@@ -685,6 +686,7 @@ export class CodexMessageListRenderer {
       this.restoreReadingAnchor(readingAnchor);
     }
     this.markRevealedMessage();
+    if (viewportOnly) env.onViewportRendered?.();
   }
 
   measureVisibleVirtualRows(messagesEl: HTMLElement, virtualListEl: HTMLElement, forceBottom = false, options: { rerender?: boolean } = {}): boolean {

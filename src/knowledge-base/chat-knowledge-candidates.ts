@@ -1,5 +1,5 @@
 import { recentTopic, redactDecisionText } from "../security/local-secrets";
-import { prepareWikiRecall, type RecallVersion, type WikiRecallLabels } from "./wiki-recall";
+import { decisionWindow, prepareWikiRecall, type RecallVersion, type WikiRecallLabels } from "./wiki-recall";
 import { knowledgeRecallCandidateAllowed } from "./folder-organization";
 import type { KnowledgeAgentIndex, KnowledgeAgentSearchHit, KnowledgeAgentSearchResult } from "./knowledge-agent-index";
 import { getKnowledgeFolderBindings } from "./root-paths";
@@ -17,7 +17,7 @@ export interface ChatKnowledgeCandidate {
   constraints?: { targetPath: string; reason: string }[];
   /** A verified Wiki lead, redacted before any column limit is applied. */
   safeLead?: string;
-  /** A rejected candidate with clipped Wiki guidance cannot establish a complete miss. */
+  /** A rejected candidate with clipped guidance or body cannot establish a complete miss. */
   decisionTruncated?: boolean;
   checks?: RecallVersion[];
   bounds?: { start: number; end: number };
@@ -155,7 +155,7 @@ export async function collectChatKnowledgeCandidates(
           id: `n${candidates.length}`,
           // Redact the complete field first: secrets can cross a clipping point.
           title: noteText(hit.title, 120),
-          excerpt: decisionExcerpt(hit)
+          excerpt: decisionWindow(hit.maskedExcerpt ?? hit.excerpt ?? "", hit.match)
         },
         hit
       });
@@ -191,17 +191,6 @@ function countBudget(value: number | undefined, fallback: number): number {
 function noteText(value: string, limit: number): string {
   const clipped = redactDecisionText(value).slice(0, limit);
   return /[\uD800-\uDBFF]$/u.test(clipped) ? clipped.slice(0, -1) : clipped;
-}
-
-/** Keep the original hit position even if the matched word is itself sensitive. */
-function decisionExcerpt(hit: KnowledgeAgentSearchHit): string {
-  const raw = hit.maskedExcerpt ?? hit.excerpt ?? "";
-  if (!hit.match) return noteText(raw, 200);
-  const safe = hit.maskedExcerpt ?? redactDecisionText(raw, true);
-  const { start: offset, end } = hit.match;
-  let start = Math.max(0, Math.min(safe.length - 200, offset - Math.max(0, Math.floor((200 - (end - offset)) / 2))));
-  if (/[\uDC00-\uDFFF]/u.test(safe[start])) start++;
-  return noteText(safe.slice(start, start + 200), 200);
 }
 
 function checkAbort(signal?: AbortSignal): void {

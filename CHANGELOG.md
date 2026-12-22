@@ -1,5 +1,47 @@
 # Changelog
 
+## 2.10.4 - 2026-12-22
+<!-- release-type: improve -->
+### 2.10.4 · 挑笔记时看得更全
+
+![EchoInk 2.10.4 挑笔记时看得更全](https://raw.githubusercontent.com/AKin-lvyifang/codex-echoink/2.10.4/assets/releases/echoink-agent-2.10.4-release.png)
+
+### 中文
+
+类型：体验改进
+
+#### 更新内容
+
+- **挑笔记时，每篇最多看 2000 字。** 短笔记能放下就看全文。长笔记围绕命中的位置往前后看，下一节里的关键句也能看到。
+- **MCP 一次最多带上 20 篇笔记。** 选中主页面时，会把关联的约束页一起交给助手。多篇笔记共用同一条规则，只带一次。笔记较长时，实际返回的篇数会少一些。
+
+#### 如何使用
+
+在 EchoInk 对话里照常提问。已通过 MCP 接入的助手可以调用 `get_context`。比如复盘一次活动时，助手拿到「活动复盘方法」，也能一起看到它关联的「成交额口径」。
+
+#### 下载与升级
+
+在 Obsidian 的第三方插件页检查更新。手动升级时，从本页下载 `main.js`、`manifest.json` 和 `styles.css`，替换插件目录里的同名文件，保留 `data.json`。需要 Obsidian 1.11.4 或更新版本。
+
+### English
+
+**2.10.4 · More context when choosing notes**
+
+Type: Improved
+
+#### What's new
+
+- **EchoInk considers up to 2,000 characters per note.** Short notes fit in full. For longer notes, EchoInk looks on both sides of the match, even across section headings.
+- **MCP can return up to 20 notes at once.** Your assistant also receives the rules linked to selected pages. Shared rules appear only once. Longer passages can reduce the number of notes returned.
+
+#### How to use
+
+Ask a question in EchoInk as usual, or have your MCP-connected assistant call `get_context`. For example, when reviewing a campaign, your assistant can get the review checklist along with its linked rules for calculating revenue.
+
+#### Download and upgrade
+
+Check for updates in Obsidian’s Community plugins settings. To upgrade manually, download `main.js`, `manifest.json` and `styles.css` from this release and replace the matching files in your plugin folder. Keep `data.json`. Requires Obsidian 1.11.4 or later.
+
 ## 2.10.3 - 2026-12-18
 <!-- release-type: fix -->
 ### 2.10.3 · 更新后界面排版乱了，可以一键修复

@@ -9,6 +9,7 @@ import { settleStaleRunningMessages } from "../../core/message-state";
 import { SessionMessageStore, type SessionMessageInput } from "./session-message-store";
 import { CodexMessageListRenderer, type MessageListRenderedRow } from "./message-list";
 import { MessageScrollFollowController, type MessageRenderScheduleOptions } from "./message-scroll-follow";
+import type { InteractionDockController } from "./interaction-dock";
 import { piEntryIdFromProjectedMessageId, piToolCallIdFromProjectedMessageId } from "../../harness/pi-native/pi-chat-ui-projector";
 
 export interface CodexMessageHost {
@@ -27,6 +28,7 @@ export interface CodexMessageHost {
   jumpToLatestEl: HTMLButtonElement;
   taskPlanDockEl: HTMLElement;
   interactionDockEl: HTMLElement;
+  readonly interactionDock?: Pick<InteractionDockController, "refreshApproval">;
   inputEl: HTMLTextAreaElement;
   messageListRenderer: CodexMessageListRenderer;
   messageScrollFollow: MessageScrollFollowController;
@@ -162,6 +164,7 @@ export function renderMessages(host: CodexMessageHost, options: MessageRenderSch
     shouldFollowBottom: () => !host.messagesBottomFollowPaused && !host.messageScrollFollow.animating,
     isTurnRunning: () => host.running,
     onProcessDisclosureToggle: () => host.messageScrollFollow.pauseFromUser(),
+    onViewportRendered: () => host.interactionDock?.refreshApproval(session.id),
     onAfterRenderRows: (root, rows) => { host.renderExpertDecorations?.(session, root, rows); host.renderComposerTransfers?.(); },
     options: renderOptions
   });
@@ -274,6 +277,7 @@ export function renderMessagesIfActive(host: CodexMessageHost, session: StoredSe
 export function handleMessagesScroll(host: CodexMessageHost): void {
   const options = host.messageScrollFollow.handleScroll(host.isMessagesAtBottom(), host.messagesEl.scrollTop);
   if (host.messageListRenderer.needsVirtualRowsRender()) host.scheduleRenderMessages({ ...options, viewportOnly: true });
+  else host.interactionDock?.refreshApproval(host.plugin.settings.activeSessionId);
   updateJumpToLatestVisibility(host);
 }
 
@@ -322,6 +326,7 @@ export function measureVisibleVirtualRows(host: CodexMessageHost, forceBottom = 
   const changed = host.messageListRenderer.measureVisibleVirtualRows(host.messagesEl, host.virtualListEl, forceBottom, { rerender: false });
   host.messageScrollFollow.recordAutomaticScroll(previousScrollTop, host.messagesEl.scrollTop);
   if (changed && host.messageListRenderer.needsVirtualRowsRender()) host.scheduleRenderMessages({ forceBottom, fromScroll: !forceBottom, viewportOnly: true });
+  else host.interactionDock?.refreshApproval(host.plugin.settings.activeSessionId);
   return changed;
 }
 
