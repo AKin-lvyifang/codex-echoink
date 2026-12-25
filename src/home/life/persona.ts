@@ -10,8 +10,11 @@ export class LifePersona {
     this.body = parent.createDiv({ cls: "echoink-life-persona-body" });
   }
 
-  show(state: DiaryPersonaState | undefined, now: Date): void {
+  get visible() { return !this.body.hidden; }
+
+  show(state: DiaryPersonaState | undefined, now: Date, entries: number): void {
     const month = monthKey(now), result = state?.results[month], previous = state?.results[previousMonthKey(month)];
+    this.body.hidden = !result && entries < 7;
     const quote = result?.dims.flatMap(dim => dim.quotes).find(quote => quote.text.trim());
     const key = JSON.stringify([month, result, previous?.type]);
     if (this.key === key) return;

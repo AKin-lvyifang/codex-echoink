@@ -61,6 +61,15 @@ const renameFixture = (f, from, to, directory = false) => {
   f.app.vault.trigger("rename", directory ? new FixtureFolder(to) : f.app.vault.getAbstractFileByPath(to), from);
 };
 
+await test("Life upcoming includes overdue tasks without changing Work today", async () => {
+  const today = localWorkbenchDate(Date.now());
+  const f = await make({ "EchoInk/待办.md": todoText("逾期") + `- [ ] 今日\n  - 截止日期: ${today}\n- [ ] 未排期\n` });
+  const snapshot = await f.workbench.load();
+  assert.equal(snapshot.todayTodos.map(todo => todo.title).join(), "今日");
+  assert.equal(snapshot.upcomingTodos.map(todo => todo.title).join(), "逾期,今日");
+  assert.equal(f.counts().requests, 0); f.close();
+});
+
 await test("unconfigured or not-yet-observed facts are silent unknowns, not persistent errors", async () => {
   const f = await make({}, { englishDiary: { enabled: true } });
   f.services.accountService = { checkCapability: () => true, subscribe: () => () => {} };
@@ -286,11 +295,15 @@ await test("Inbox recovers a parked replacement before calculating arrivals", as
 });
 await test("text Raw current versions honor persisted digest/maintenance state and isolate binary limitations", async () => {
   const f = await make({ "raw/a.md": "资料a", "raw/b.md": "资料b", "raw/c.md": "资料c", "raw/附件.pdf": "binary" });
+  assert.equal(f.workbench.cachedPendingRawCount(), undefined);
   const snapshot = await f.workbench.load(), signal = snapshot.signals.find(item => item.id === 7); assert.ok(signal);
   assert.ok(!signal.source.objects.includes("raw/附件.pdf")); assert.equal(snapshot.issues.length, 0);
+  assert.equal(f.workbench.cachedPendingRawCount(), 3);
   const body = "资料a";
   f.files.set("plugin/pi-agent-product-v1/knowledge/processed-sources.json", JSON.stringify({ schemaVersion: 1, entries: { "raw/a.md": { fingerprint: `sha256:${new TextEncoder().encode(body).length}:${sha256Hex(body)}` } } }));
-  f.workbench.invalidate(); assert.ok(!(await f.workbench.load()).signals.some(item => item.id === 7)); f.close();
+  f.workbench.invalidate(); assert.equal(f.workbench.cachedPendingRawCount(), undefined);
+  assert.ok(!(await f.workbench.load()).signals.some(item => item.id === 7));
+  assert.equal(f.workbench.cachedPendingRawCount(), 2); f.close();
 });
 await test("isolation comes from complete resolved links in bound wiki/project scope, never file count", async () => {
   const f = await make(Object.fromEntries(Array.from({ length: 5 }, (_, index) => [`wiki/${index}.md`, `笔记${index}`])));

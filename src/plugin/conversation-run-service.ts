@@ -1,3 +1,4 @@
+import { recordDesktopTurn } from "./life-service";
 import { CONVERSATION_TASK_METADATA_KEYS } from "../agents/task-metadata";
 import { parseSyncForkSource } from "../sync/conversations";
 import { sessionForDataSave } from "./settings-store";
@@ -459,7 +460,10 @@ export class ConversationRunService {
     });
     const context: CodexViewTurnContext = {
       onPreparationStage: update => this.composerSubmissions.stage(item.id, update),
-      onPiUserEntryAccepted: accepted => this.composerSubmissions.accept(item.id, { userEntryId: accepted.piUserEntryId, turnId: accepted.piProductRunId }),
+      onPiUserEntryAccepted: accepted => {
+        this.composerSubmissions.accept(item.id, { userEntryId: accepted.piUserEntryId, turnId: accepted.piProductRunId });
+        recordDesktopTurn(plugin, accepted);
+      },
       onComposerTransferError: (_id, message) => { this.resumeErrors.set(id, message); },
       onPiRunAccepted: async () => {
         if (!plugin.settings.workbenchOnboardingDismissed) {

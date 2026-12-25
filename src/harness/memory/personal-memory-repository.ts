@@ -1,3 +1,4 @@
+import type { LifeMemoryReceipt } from "../../home/life/corrections";
 import { checkProposalLimits, cleanProposal, EXTERNAL_INBOX, externalMemorySource, normalizedProposalText, parseExternalInbox,
   parseExternalMemorySource, retireProposal, type ExternalProposal, type ExternalProposalView, type ProposalDecision, type ProposalReceipt } from "./external-memory";
 import { redactDecisionText } from "../../security/local-secrets";
@@ -1744,6 +1745,36 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
           ...item, sourceMemoryIds: Object.freeze([...item.sourceMemoryIds])
         })))
       });
+    });
+  }
+
+  async saveLifePreference(id: string, content: string, explicit: boolean): Promise<LifeMemoryReceipt | null> {
+    await this.initialize();
+    return this.withMutation(async () => {
+      await this.assertManagedTreeSafe();
+      await this.refreshPrimaryCachesBeforeWrite();
+      const manifest = await this.readManifest();
+      await this.assertFixedFilesMatchManifest(manifest);
+      const records = await this.readAllRecords(manifest), source = "ui://life-correction/" + assertSafeId(id);
+      if (records.some(row => row.status === "current" && (row.source === source || row.content === content))) return null;
+      const record = this.newRecord({ kind: "view", title: "Life 解读偏好", content, recallWhen: "解读用户的情绪和睡眠记录时",
+        basis: explicit ? "explicit" : "observed", contentOrigin: "user_edit", targetRevision: manifest.revision + 1, source });
+      await this.commitCreatedRecord(manifest, records, record, {});
+      return { source, id: record.id, revision: record.revision, content: record.content };
+    });
+  }
+  async undoLifePreference(receipt: LifeMemoryReceipt): Promise<void> {
+    if (!receipt.source.startsWith("ui://life-correction/")) return;
+    await this.initialize();
+    await this.withMutation(async () => {
+      await this.assertManagedTreeSafe();
+      await this.refreshPrimaryCachesBeforeWrite();
+      const manifest = await this.readManifest();
+      const records = await this.readAllRecordsFromDisk(manifest);
+      const row = records.find(record => record.id === receipt.id);
+      if (!row || row.source !== receipt.source || row.revision !== receipt.revision || row.status !== "current"
+        || row.content !== receipt.content || row.title !== "Life 解读偏好" || row.recallWhen !== "解读用户的情绪和睡眠记录时") return;
+      await this.forgetRecordWithSource(manifest, records, row.id, "撤销 Life 解读偏好", row.source);
     });
   }
 

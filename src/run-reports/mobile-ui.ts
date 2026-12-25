@@ -96,6 +96,16 @@ export function mobileReportActions(ctx: IPhonePageContext | IPadPageContext, ta
         else void exportFile(host, capture(host, taskId, surface)).catch(ctx.error);
       } catch (error) { ctx.error(error); } finally { pending = false; }
     };
+    const life = host.runtime.life;
+    if (life && surface === "iphone") {
+      const excluded = life.isConversationExcluded(taskId);
+      const en = host.settings().settingsLanguage === "en";
+      mobileButton(doc, menu, excluded ? (en ? "Include in automatic journal" : "允许写入自动日记")
+        : (en ? "Exclude from automatic journal" : "不写入自动日记"), () => {
+        ctx.shell.closeSheet();
+        void life.setConversationExcluded(taskId, !excluded).catch(ctx.error);
+      });
+    }
     mobileButton(doc, menu, "导出运行记录", () => choose(false)); mobileButton(doc, menu, "上报问题", () => choose(true));
     ctx.shell.openSheet({ title: "会话运行记录", content: menu });
   }));

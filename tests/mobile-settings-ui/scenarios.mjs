@@ -48,12 +48,66 @@ export async function runMobileSettingsScenarios(api, win) {
   };
   try {
    await plugin.open();
-   await test('seven independent settings categories and native central reuse',async()=>{
+   await test('independent settings categories and native central reuse',async()=>{
     await plugin.showPage('settings'); await plugin.showPage('settings');
     const text=root.textContent;
     for(const name of ['通用','模型','Agent','记忆','能力','模块','账号与会员']) assert.ok(text.includes(name),name);
     if(tablet) assert.equal(fixture.leaves.filter(leaf=>leaf.view.getViewType()==='echoink-ipad-settings-shell').length,1);
     assert.ok(!root.querySelector('.em-sidebar'),'old eight-group sidebar is not the formal settings root');
+   });
+   if (!tablet && width === 390) await test('Life edits the profile, restores failed writes and controls automatic journaling', async () => {
+    const original = runtime.life;
+    const state = { settings: { ...settings.workbenchLife, birthDate: '1990-01-01', retirementAge: 62 },
+     watch: { state: 'locked' }, autoDiaryEnabled: true, isAutoDiaryWriter: false, isXiaoecho: true, modelAvailable: true };
+    let fail = false;
+    const save = change => { if (fail) throw new Error('test write failure'); Object.assign(state, change); };
+    runtime.life = {
+     read: async () => structuredClone(state),
+     saveLifeSettings: async next => save({ settings: next }),
+     setAutoDiary: async enabled => save({ autoDiaryEnabled: enabled, isAutoDiaryWriter: enabled }),
+     setWatch: async on => save({ settings: { ...state.settings, watchEnabled: on } }),
+     useThisDeviceForAutoDiary: async () => save({ isAutoDiaryWriter: true })
+    };
+    const content = () => root.querySelector('[data-page-id="iphone-settings-life"]');
+    const toggle = () => content().querySelector('[role="switch"]');
+    const change = async (name, value) => {
+     const node = field(win, content(), name, value); choose(win, node, value); await tick(); return node.value;
+    };
+    try {
+     await click(root, 'Life');
+     assert.deepEqual([...content().querySelectorAll('h2')].map(n => n.textContent), ['人生刻度', '自动日记']);
+     assert.match(content().textContent, /小 echo 会消耗点数。/);
+     await change('出生日期', '1991-02-03'); assert.equal(state.settings.birthDate, '1991-02-03');
+     await change('退休年龄', ''); assert.equal(state.settings.retirementAge, null);
+     assert.equal(await change('预计年龄', '151'), '80'); assert.match(content().textContent, /预计年龄请输入 2 到 150 岁/);
+     await change('预计年龄', '86'); assert.equal(state.settings.expectedAge, 86);
+     fail = true;
+     assert.equal(await change('出生日期', '1992-05-06'), '1991-02-03'); assert.match(content().textContent, /Life 设置未能保存/);
+     await click(content(), '改由本机补写'); assert.equal(state.isAutoDiaryWriter, false); assert.match(content().textContent, /自动日记设置未能保存/);
+     toggle().click(); await tick(); assert.equal(toggle().checked, true);
+     fail = false;
+     await click(content(), '改由本机补写'); assert.ok(state.isAutoDiaryWriter); assert.match(content().textContent, /由本机整理/);
+     toggle().click(); await tick(); assert.equal(state.autoDiaryEnabled, false); assert.doesNotMatch(content().textContent, /写入设备/);
+     toggle().click(); await tick(); assert.equal(state.autoDiaryEnabled, true);
+     await click(root, '返回'); state.modelAvailable = false; await click(root, 'Life');
+     assert.match(content().textContent, /没有可用模型。/); assert.ok(button(content(), '配置模型'));
+     toggle().click(); await tick(); assert.equal(state.autoDiaryEnabled, false); assert.ok(toggle().disabled);
+     await click(root, '返回');
+     state.modelAvailable = true; state.watch.state = 'disabled'; await click(root, 'Life');
+     const picks = () => content().querySelector('[aria-label="启用每天挑选新闻"]');
+     assert.deepEqual([...content().querySelectorAll('h2')].map(n => n.textContent), ['人生刻度', '自动日记', '今日关注']);
+     assert.match(content().textContent, /近期笔记标题和标签、对话主题和个人画像.*小 echo 会消耗点数/);
+     assert.equal(picks().checked, false);
+     picks().click(); assert.ok(picks().disabled); await tick(); assert.ok(state.settings.watchEnabled);
+     await click(root, '返回'); await click(root, 'Life'); assert.ok(picks().checked);
+     fail = true; picks().click(); await tick(); assert.ok(picks().checked); assert.ok(!picks().disabled);
+     assert.match(content().textContent, /今日关注设置未能保存/);
+     fail = false; await click(root, '返回'); state.modelAvailable = false; await click(root, 'Life');
+     assert.ok(picks().checked && !picks().disabled);
+     picks().click(); await tick(); assert.ok(!state.settings.watchEnabled && !picks().checked && picks().disabled);
+     await click(root, '返回'); await click(root, 'Life'); assert.ok(!picks().checked);
+     await click(root, '返回');
+    } finally { runtime.life = original; }
    });
    await test('palette has a shared track and start switch persists with rollback',async()=>{
     if(!root.querySelector('[aria-label="启动时打开工作台"]')) await click(root,'通用');

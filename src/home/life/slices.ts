@@ -9,7 +9,6 @@ import { lifeCopy, lifeHeading, type LifeCopy } from "./controls";
 import { LIFE_SLICES, lifeSliceGate, readLifeSlice, type LifeSliceId, type SliceGate, type SliceSummary } from "./slice-data";
 
 const LABELS: Record<LifeSliceId, readonly [string, string, string]> = {
-  finance: ["本月支出", "Monthly spending", "wallet"],
   memory: ["长期记忆", "Long-term memory", "brain"],
   "english-diary": ["英文日记", "English diary", "languages"],
   "knowledge-base": ["知识库", "Knowledge", "library"]
@@ -76,8 +75,6 @@ export class LifeSlices {
     if (knowledge) this.releases.push(knowledge);
     const account = plugin.accountService?.subscribe(() => this.refresh());
     if (account) this.releases.push(account);
-    const finance = plugin.lifestyle?.store?.subscribe?.(() => this.invalidate(["finance"]));
-    if (finance) this.releases.push(finance);
     const expressions = plugin.englishDiary?.api?.repository.subscribe?.(() => this.invalidate(["english-diary"]));
     if (expressions) this.releases.push(expressions);
     const vault = plugin.app.vault;
@@ -87,7 +84,6 @@ export class LifeSlices {
       const knowledgePaths = [...(roles?.wiki.readPaths ?? []), ...(roles?.inbox.readPaths ?? [])];
       const ids: LifeSliceId[] = [];
       if (paths.some(path => path.endsWith("/.raw-digest-registry.json") || knowledgePaths.some(root => path === root || path.startsWith(`${root}/`) || root.startsWith(`${path}/`)))) ids.push("knowledge-base");
-      if (paths.some(path => plugin.lifestyle?.finance?.ledger.watches(path))) ids.push("finance");
       if (paths.some(path => plugin.englishDiary?.api?.repository.affectsExpressions?.(path))) ids.push("english-diary");
       if (paths.some(path => path.includes("/memory/") || path.includes("/memory-manifest"))) ids.push("memory");
       if (ids.length) this.invalidate(ids);
@@ -130,11 +126,9 @@ export class LifeSlices {
     const now = new Date();
     const clock = localTodoDate(now);
     const settings = this.plugin.settings;
-    const configKey = JSON.stringify([settings.lifestyle?.finance, settings.englishDiary, settings.knowledgeBase?.folderBindings]);
+    const configKey = JSON.stringify([settings.englishDiary, settings.knowledgeBase?.folderBindings]);
     if (clock !== this.clock || configKey !== this.configKey) {
       if (configKey !== this.configKey) this.pendingCache.clear();
-      if (clock !== this.clock) this.rows.get("finance")?.button.querySelector("[data-life-slice-label]")?.setText(this.t(
-        `${now.getMonth() + 1} 月支出`, `${now.toLocaleDateString("en", { month: "short" })} spending`));
       this.clock = clock; this.configKey = configKey;
       for (const row of this.rows.values()) row.data = undefined;
       this.invalidate(LIFE_SLICES);
@@ -184,20 +178,13 @@ export class LifeSlices {
     row.body.empty(); row.badge.empty();
     if (state === "locked") createPluginEditionBadge(row.badge, "pro", this.plugin.settings.settingsLanguage);
     setIcon(row.arrow, state === "locked" ? "lock" : "chevron-right");
-    const lock = row.id === "finance" ? this.t("开通 PRO 后查看本月收支", "Unlock this month's finances with PRO")
-      : this.t("开通 PRO 后查看英文日记", "Unlock English journals with PRO");
+    const lock = this.t("开通 PRO 后查看英文日记", "Unlock English journals with PRO");
     const status = state === "locked" ? lock : state === "disabled" ? this.t("尚未开启", "Turned off")
       : state === "unavailable" ? this.t("暂时无法读取", "Unavailable") : !data ? this.t("正在读取…", "Reading…")
         : state === "reading" || state === "waiting" ? this.t("正在更新…", "Updating…")
         : data.state === "unconfigured" ? this.t("未配置", "Not configured") : data.state === "partial" ? this.t("部分统计不可用", "Some statistics are unavailable") : "";
     row.value.setText(data?.value ?? "");
-    if (data?.detail && data.ratio !== undefined) row.value.createSpan({ cls: "wb-secondary", text: ` / ${data.detail}` });
-    else if (data?.detail) row.body.createSpan({ cls: "wb-secondary", text: data.detail });
-    if (data?.ratio !== undefined) {
-      const meter = row.body.createSpan({ cls: "echoink-life-slice-progress", attr: { role: "meter", "aria-label": this.t("预算使用", "Budget used"), "aria-valuemin": 0, "aria-valuemax": 100,
-        "aria-valuenow": Math.max(0, Math.min(100, Math.round(data.ratio * 100))), "aria-valuetext": `${Math.round(data.ratio * 100)}%` } });
-      meter.createSpan({ cls: data.ratio > 1 ? "is-over" : "" }).style.width = `${Math.max(0, Math.min(1, data.ratio)) * 100}%`;
-    }
+    if (data?.detail) row.body.createSpan({ cls: "wb-secondary", text: data.detail });
     if (status) row.body.createSpan({ cls: "wb-secondary", text: status });
   }
 }

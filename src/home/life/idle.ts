@@ -7,7 +7,7 @@ export function lifeIdleSlice(win: Window, signal: AbortSignal): Promise<() => b
     const cancel = () => {
       if (supportsIdle) win.cancelIdleCallback(id);
       else win.clearTimeout(id);
-      reject(new DOMException("Life work paused", "AbortError"));
+      reject(new Error("Life work paused"));
     };
     const ready = (deadline?: IdleDeadline) => {
       signal.removeEventListener("abort", cancel);

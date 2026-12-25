@@ -1,3 +1,5 @@
+import { userJournal } from "../diary-organizer/journal-sections";
+import { upcomingTodos } from "../home/life/activity";
 import { isWorkbenchSignalDismissed, workbenchBodyFingerprint } from "../home/workbench-dismissals";
 import { requireModuleOwner } from "../agents/registry";
 import { TFile, parseYaml, type App, type EventRef } from "obsidian";
@@ -60,6 +62,9 @@ function canonicalRaw(text: string): string {
 
 /** Mobile facts and unsent handoff. Task admission remains exclusively in MobileRuntime. */
 export class MobileWorkbenchService implements MobileWorkbenchPort {
+  cachedPendingRawCount() {
+    return this.cached && Date.now() < this.cached.until && this.roots("raw").length ? this.cached.facts.raw?.length : undefined;
+  }
   refreshTasks(): void { this.notify(); }
   private readonly listeners = new Set<() => void>();
   private readonly releases: Array<() => void> = [];
@@ -252,7 +257,7 @@ export class MobileWorkbenchService implements MobileWorkbenchPort {
     const file = this.app.vault.getAbstractFileByPath(path);
     if (!file) { versions[path] = "missing"; return { state: "empty", path, text: "" }; }
     if (!(file instanceof TFile)) throw new Error("日记路径被目录占用。");
-    const text = await this.app.vault.read(file), lines = contentLines(text, true); versions[path] = sha256Hex(text);
+    const text = await this.app.vault.read(file), lines = contentLines(userJournal(text), true); versions[path] = sha256Hex(text);
     if (!lines.length) return { state: "empty", path, text: "" };
     const baseline = records?.journals[path];
     if (!baseline) {
@@ -449,6 +454,7 @@ export class MobileWorkbenchService implements MobileWorkbenchPort {
   async load(now = Date.now()): Promise<WorkbenchSnapshot> {
     const facts = await this.readFacts(now), input = this.signalFacts(facts, now), today = localWorkbenchDate(now);
     return { generatedAt: now, dismissedCount: Object.keys(this.settings().workbenchDismissals?.entries ?? {}).length, modules: [...facts.modules], todoSource: facts.todoSource, signals: this.signals(facts, now),
+      upcomingTodos: facts.modules.includes("todos") ? upcomingTodos(facts.todos ?? [], today) : [],
       todayTodos: facts.modules.includes("todos") ? facts.todos?.filter(todo => !todo.done && todo.dueDate === today) ?? [] : [], issues: [...facts.issues], nextRefreshAt: nextWorkbenchRefreshAt(input) };
   }
   async handoff(signal: WorkbenchSignal, replaceDraft = false): Promise<{ agentId: string; conflict: boolean }> {

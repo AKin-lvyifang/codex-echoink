@@ -32,6 +32,7 @@ export interface WorkbenchSnapshot {
   dismissedCount?: number;
   signals: WorkbenchSignal[];
   todayTodos: readonly ParsedTodoRecord[];
+  upcomingTodos?: readonly ParsedTodoRecord[];
   /** Frozen source identity and bytes corresponding to todayTodos. */
   todoSource?: { path: string; version: string | null };
   modules: AgentModuleId[];

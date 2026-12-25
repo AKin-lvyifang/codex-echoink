@@ -67,9 +67,9 @@ import { fitWorkbenchModules, isWorkbenchPanelId, visibleWorkbenchNavigation, WO
 import { WorkbenchModulePanel, type WorkbenchEmbeddedView } from "./workbench-module-panel";
 import type { WorkbenchNavigationId } from "../settings/workbench-navigation-settings";
 import { LifeOverview } from "./life/overview";
+import { lifeDay } from "./life/day";
 import { lifeModeChoices, lifeSegments, setLifeSegmentPlayback } from "./life/segments";
 import { normalizeLifeSettings, type LifeMode } from "./life/settings";
-import { followupTodoKey, type FollowupTask } from "./life/followups";
 import { EchoInkJournalView } from "./journal-page";
 
 // Preserve existing desktop workspace restoration; the old view has its own ID.
@@ -203,6 +203,7 @@ export class EchoInkWorkbenchView extends ItemView {
   /** What sits below the navigation: the overview or one module page. Part of the view state, so Obsidian's back/forward step through it. */
   private panelId: WorkbenchPanelId = WORKBENCH_OVERVIEW.id;
   private lifeMode: LifeMode = "work";
+  private lifeInsightKey = "";
   private lifeOverview: LifeOverview | null = null;
   private lifeHost: HTMLElement | null = null;
   private workProjectionDirty = true;
@@ -291,6 +292,7 @@ export class EchoInkWorkbenchView extends ItemView {
     this.closed = true; this.refreshVersion++;
     this.lifeOverview?.dispose();
     this.lifeOverview = null;
+    this.lifeInsightKey = "";
     this.lifeHost = null;
     this.modeSegments = undefined;
     this.foreground?.dispose(); this.foreground = null;
@@ -602,6 +604,8 @@ export class EchoInkWorkbenchView extends ItemView {
     this.clockTimer?.owner.clearTimeout(this.clockTimer.id);
     const now = Date.now(), date = new Date(now);
     const targets = [new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime()];
+    // Watch rolls over at midnight. The last full Life day closes at 04:00.
+    if (this.lifeMode === "life" && date.getHours() < 4) targets.push(new Date(date.getFullYear(), date.getMonth(), date.getDate(), 4).getTime());
     const evening = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 18).getTime();
     if (evening > now) targets.push(evening);
     if (this.snapshot?.nextRefreshAt && this.snapshot.nextRefreshAt > now) targets.push(this.snapshot.nextRefreshAt);
@@ -756,10 +760,8 @@ export class EchoInkWorkbenchView extends ItemView {
 
   private mountLife(root: HTMLElement): void {
     this.lifeOverview = new LifeOverview(root, this.plugin, {
-      work: () => this.setLifeMode("work"),
-      open: id => { void this.openTask(id).catch(error => showWorkbenchActionFailure(this.plugin, error)); },
-      answer: (entry, questionId, optionId) => { void this.runAction(`answer-${entry.conversationId}`, () => answerWorkbenchQuestion(this.plugin, entry, questionId, optionId)); },
-      complete: todo => { void this.runAction(this.todoKey(todo), () => this.plugin.getTodoStore().toggleDone(todo, true)); },
+      insights: () => this.refreshVisibleLife(true),
+      module: id => { void this.selectModule(id).catch(error => showWorkbenchActionFailure(this.plugin, error)); },
       journal: () => { void this.selectModule("journal").catch(error => showWorkbenchActionFailure(this.plugin, error)); },
       persona: month => {
         void this.selectModule("journal").then(async () => {
@@ -1133,10 +1135,23 @@ export class EchoInkWorkbenchView extends ItemView {
     const life = onOverview && this.lifeMode === "life";
     const active = this.active();
     if (overview) { overview.hidden = !onOverview || life; overview.inert = overview.hidden; }
-    if (life && this.lifeHost && !this.lifeOverview) this.mountLife(this.lifeHost);
+    if (life && this.plugin.life && this.lifeHost && !this.lifeOverview) this.mountLife(this.lifeHost);
     this.lifeOverview?.show(life, this.plugin.settings.workbenchLife ?? normalizeLifeSettings(), active);
+    this.refreshVisibleLife();
     if (this.panelHost) this.panelHost.hidden = onOverview;
     this.contentEl.toggleClass("has-module-panel", !onOverview);
+  }
+  private refreshVisibleLife(force = false): void {
+    if (!this.foreground || !this.active() || !this.lifeOverview || this.lifeHost?.hidden !== false) {
+      this.lifeInsightKey = "";
+      return;
+    }
+    const now = Date.now(), account = this.plugin.accountService;
+    const key = [dayKey(now), lifeDay(now), account?.checkInSession(), workbenchHasPro(this.plugin),
+      this.plugin.settings.workbenchLife?.sections.watch].join("|");
+    if (!force && this.lifeInsightKey === key) return;
+    this.lifeInsightKey = key;
+    void this.plugin.life?.refreshInsights?.().catch(() => {});
   }
   private setLifeMode(mode: LifeMode): void {
     if (mode === this.lifeMode) return;
@@ -1150,7 +1165,6 @@ export class EchoInkWorkbenchView extends ItemView {
       const now = Date.now();
       const groups = this.taskGroups(now);
       this.sortWaiting(groups);
-      this.renderLifeFollowups(groups);
       this.updateLifeWorkBadge(groups.waiting.length + (this.companyService?.doc
         ? companyApprovals(this.plugin, this.companyService.doc).length + companyDecisions(this.plugin, this.companyService.doc).length : 0)
         + Number(knowledgeLinkingTaskGroup(this.linkingTask) === "waiting") + diaryReviewItems(this.plugin, now).length);
@@ -1229,7 +1243,6 @@ export class EchoInkWorkbenchView extends ItemView {
     if (this.lifeMode === "life") {
       this.syncPanelVisibility();
       this.workProjectionDirty = true;
-      this.renderLifeFollowups(groups);
       return;
     }
     this.workProjectionDirty = false;
@@ -1255,18 +1268,6 @@ export class EchoInkWorkbenchView extends ItemView {
   private sortWaiting(groups: TaskGroups): void {
     const pending = this.plugin.getConversationRunService().pendingInteractions;
     groups.waiting.sort((a, b) => (pending.get(a.conversationId)?.createdAt ?? a.updatedAt) - (pending.get(b.conversationId)?.createdAt ?? b.updatedAt));
-  }
-  private renderLifeFollowups(groups: TaskGroups): void {
-    if (!this.lifeOverview || this.lifeOverview.sections.get("followups")?.hidden) return;
-    const tasks = this.entries && (["waiting", "running", "interrupted"] as const).flatMap(status => groups[status].map((entry): FollowupTask => ({
-      entry, status, agent: this.agent(entry),
-      question: status === "waiting" ? workbenchInlineQuestion(entry, this.pending(entry)) : undefined,
-      answering: this.busy.has(`answer-${entry.conversationId}`)
-    })));
-    const todos = this.snapshot?.todayTodos ?? null;
-    this.lifeOverview.followups.render({ tasks, todos, taskError: !!this.taskError,
-      todoError: !!this.dataError || !!this.snapshot?.issues.some(issue => issue.startsWith("待办读取失败")),
-      completing: new Set((todos ?? []).filter(todo => this.busy.has(this.todoKey(todo))).map(followupTodoKey)) });
   }
   private renderStatus(): void {
     const host = this.field("status");

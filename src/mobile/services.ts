@@ -1,3 +1,4 @@
+import { pendingDiaryWrite } from "../diary-organizer/journal-writer";
 import { CAUSE } from "../core/error-copy";
 import { isUndeletableAgent } from "../agents/types";
 import { JournalFormatService } from "../home/journal-format-service";
@@ -283,13 +284,19 @@ export class MobileServices implements HomeHost {
     await this.initializeTaskMemory();
     await this.initializeTaskData(() => this.refreshAgentIdentity());
     await this.homeActivity.initialize(); await this.todos.initialize();
+    this.registerEvent(this.app.workspace.on("editor-change", (_editor, context) => {
+      if (context.file && !pendingDiaryWrite(this.app, context.file.path)) this.homeActivity.touch(context.file.path);
+    }));
     this.homeActivity.restoreOpen(this.app.workspace.getActiveFile()?.path ?? null);
     this.registerEvent(this.app.workspace.on("file-open", file => this.homeActivity.open(file?.path ?? null)));
     this.disposeActivityVault?.();
     this.disposeActivityVault = subscribeVaultFileChanges(this.app.vault, event => {
       if (event.kind === "rename") this.homeActivity.rename(event.oldPath, event.path, event.isFile);
       else if (event.kind === "delete") this.homeActivity.delete(event.path, event.isFile);
-      else if (event.isFile) this.homeActivity.record(event.path, event.kind === "create" ? "created" : "modified");
+      else if (event.isFile) {
+        const record = () => this.homeActivity.record(event.path, event.kind === "create" ? "created" : "modified");
+        if (this.host.runtime.life) this.host.runtime.life.recordChange(event.path, record); else record();
+      }
     });
   }
   async dispose() { this.disposeActivityVault?.(); this.disposeActivityVault = undefined; this.journalFormatService?.dispose(); (this.englishPage as MobileEnglishDiaryService).dispose(); (this.knowledgePage as MobileKnowledgePageService).dispose(); (this.modules as MobileModuleService).dispose(); this.todos.dispose(); this.lifestyle?.dispose(); await this.memoryService?.suspend(); await this.homeActivity.dispose(); }

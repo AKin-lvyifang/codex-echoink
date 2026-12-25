@@ -418,10 +418,15 @@ export async function taskScenarios({ MobileRuntime, MobileStore, loadMobileSett
       if (path.endsWith(".tmp") && JSON.parse(bytes).sessions.length > before && !admissionStarted) { admissionStarted = true; await admissionGate.promise; }
       await write(path, bytes);
     };
+    const accepted = [];
+    state.runtime.life = { accept: source => accepted.push(source) };
     const first = state.runtime.sendNew("sol", "new once"), second = state.runtime.sendNew("sol", "new once"); assert.equal(first, second);
     await waitFor(() => !!candidate); assert.equal(state.store.session.id, selected); assert.equal(state.store.state.sessions.length, before);
     contextGate.resolve(); await waitFor(() => admissionStarted); assert.equal(state.store.getSession(candidate.id), undefined); assert.equal(calls, 0); assert.equal(state.store.session.id, selected);
+    assert.equal(accepted.length, 0);
     admissionGate.resolve(); const [a, b] = await Promise.all([first, second]); await waitFor(() => calls === 1);
+    assert.equal(accepted.length, 1); assert.equal(accepted[0].entryId, candidate.turn.id);
+    assert.equal(accepted[0].conversationId, candidate.id); assert.equal(accepted[0].at, candidate.turn.createdAt);
     assert.equal(a.taskId, candidate.id); assert.equal(b.taskId, candidate.id); assert.equal(a.completion, b.completion); assert.equal(state.store.state.sessions.length, before + 1);
     assert.equal(state.store.session.id, candidate.id); assert.deepEqual(state.store.state.page, { kind: "detail", taskId: candidate.id });
     assert.equal(state.store.session.runs[0].id, candidate.turn.id); assert.equal(state.store.session.messages[0].content[0].text, "new once"); assert.equal(state.store.session.draft, ""); assert.equal(state.store.state.newTaskDrafts.sol, undefined);

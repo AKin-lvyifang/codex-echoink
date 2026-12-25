@@ -4,33 +4,14 @@ import { createOriginCheck, createOriginInput } from "../../settings/origin-cont
 import { OriginSetting } from "../../settings/origin-setting";
 import { applySettingsRow, createSettingsGroup, createSettingsSection } from "../../settings/settings-v2";
 import { localTodoDate, validTodoDate } from "../todo-completions";
-import { LIFE_PROFILE_KEYS, normalizeLifeSettings, validExpectedAge, validRetirementAge, type LifeSection, type LifeSettings } from "./settings";
+import { normalizeLifeSettings, validExpectedAge, validRetirementAge, type LifeSection, type LifeSettings } from "./settings";
+import { lifeCopy } from "./controls";
+import { renderDiarySettings } from "./diary-view";
+import type { LifePort } from "./contracts";
 import { lifeModeChoices, lifeSegments } from "./segments";
+import { saveLifeSettings } from "./save-settings";
 
-const saving = new WeakMap<CodexForObsidianPlugin, Promise<void>>();
-
-export function saveLifeSettings(plugin: CodexForObsidianPlugin, change: (current: LifeSettings) => LifeSettings, origin: "local" | "mirror" = "local"): Promise<void> {
-  const next = (saving.get(plugin) ?? Promise.resolve()).then(async () => {
-    const previous = plugin.settings.workbenchLife;
-    const current = previous ?? normalizeLifeSettings();
-    const candidate = change(current);
-    if (candidate === current) return;
-    const updated = { ...candidate, profileUpdatedAt: { ...candidate.profileUpdatedAt } };
-    if (origin === "local") for (const key of LIFE_PROFILE_KEYS) {
-      if (current[key] !== candidate[key]) updated.profileUpdatedAt[key] = Math.max(Date.now(), current.profileUpdatedAt[key] + 1);
-    }
-    plugin.settings.workbenchLife = updated;
-    try { await plugin.persistPiNativeSettings(); }
-    catch (error) {
-      if (plugin.settings.workbenchLife === updated) plugin.settings.workbenchLife = previous;
-      throw error;
-    }
-    plugin.notifyHomeSurfacesChanged();
-    if (origin === "local") plugin.lifeDeviceMirror?.schedule();
-  });
-  saving.set(plugin, next.catch(() => {}));
-  return next;
-}
+export { saveLifeSettings };
 
 export function renderLifeSettings(page: HTMLElement, plugin: CodexForObsidianPlugin, zh: boolean): void {
   const section = createSettingsSection(page, { title: zh ? "工作台 Life 模式" : "Workbench Life mode", surface: "group" });
@@ -89,21 +70,23 @@ export function renderLifeSettings(page: HTMLElement, plugin: CodexForObsidianPl
     }
     save(state => ({ ...state, retirementAge }), () => { retirement.value = String(current().retirementAge ?? ""); });
   };
+  const port: LifePort | undefined = plugin.life;
+  if (port?.setAutoDiary) renderDiarySettings(subgroup(zh ? "自动日记" : "Auto-journal"), plugin, port, lifeCopy(zh ? "zh-CN" : "en"), row);
   const choices = subgroup(zh ? "Life 模式展示板块" : "Life sections");
   choices.addClass("echoink-life-section-checks");
   const sections: ReadonlyArray<readonly [readonly LifeSection[], string, string]> = [
-    [["followups"], "待跟进", "Follow-ups"], [["persona"], "情绪与日记画像", "Mood and journal persona"],
-    [["writing"], "作息与身体", "Writing and health"], [["footprint", "slices"], "年度足迹与生活切面", "Yearly activity and Life at a glance"]
+    [["watch"], "今日关注", "Today’s picks"], [["followups"], "接下来", "Up next"], [["persona"], "情绪与日记画像", "Mood and journal persona"],
+    [["writing"], "作息与身体", "Writing and health"], [["finance"], "财务状况", "Finances"], [["footprint", "slices"], "年度足迹与生活切面", "Yearly activity and Life at a glance"]
   ];
   for (const [keys, cn, en] of sections) {
     const name = zh ? cn : en;
     const label = choices.createEl("label");
     const check = createOriginCheck(label, { attr: { "aria-label": name } });
     label.createSpan({ text: name });
-    check.checked = keys.some(key => current().sections[key]);
+    check.checked = keys.some(key => current().sections[key] !== false);
     check.onchange = () => {
       const visible = check.checked;
-      save(state => ({ ...state, sections: { ...state.sections, ...Object.fromEntries(keys.map(key => [key, visible])) } }), () => { check.checked = keys.some(key => current().sections[key]); });
+      save(state => ({ ...state, sections: { ...state.sections, ...Object.fromEntries(keys.map(key => [key, visible])) } }), () => { check.checked = keys.some(key => current().sections[key] !== false); });
     };
   }
 }

@@ -222,6 +222,18 @@ export async function runDiaryOrganizerTests() {
     "persisted mood correction survives a restart and the next model result");
   check(evidence.life.mood?.quote === "今天很平静。", "correction retains the original basis quote");
 
+  state = null;
+  text = "今天很焦虑，昨晚没睡好";
+  ports.generateText = async () => JSON.stringify({ candidates: [], mood: { kind: "anxious", quote: text },
+    body: [{ kind: "sleep", quality: "poor", quote: text }] });
+  engine = new DiaryOrganizerEngine(ports);
+  await engine.runOnce(); now += 3600000; await engine.runOnce();
+  engine = new DiaryOrganizerEngine(ports);
+  await engine.initialize();
+  const anxious = engine.getLifeEvidence("2026-10-01", "2026-10-31")[0].life;
+  check(anxious.mood?.kind === "anxious" && anxious.body[0]?.kind === "sleep" && anxious.body[0].quality === "poor"
+    && !("hours" in anxious.body[0]), "free diary organizer persists anxiety and poor sleep without inventing hours");
+
   const entry: FinanceEntry = { kind: base.kind, amountCents: base.amountCents, currency: base.currency, date: base.date, merchant: base.merchant, category: base.category, icon: "auto", source: "diary", sourceId: "extract-one", id: "diary-one", status: "completed", account: "", description: "拿铁咖啡一杯", note: "", journalPath: path };
   const imported = { ...entry, id: "wechat-one", source: "wechat" as const, sourceId: "wechat-raw", date: "2026-10-28 12:30:00" };
   check(financeDuplicateCandidates({ ...base }, [{ ...entry, version: "v1", date: imported.date }]).length === 1, "timestamped imported record retrieved for diary dedupe");

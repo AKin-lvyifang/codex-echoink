@@ -16,7 +16,7 @@ export function journalStats(records: readonly HomeVaultFileRecord[], folder: st
     return date ? [{ ...record, date }] : [];
   }).sort((left, right) => right.date.localeCompare(left.date) || left.path.localeCompare(right.path));
   const counts = new Map<string, number>();
-  for (const entry of entries) counts.set(entry.date, (counts.get(entry.date) ?? 0) + 1);
+  for (const entry of entries) if (!entry.autoOnly) counts.set(entry.date, (counts.get(entry.date) ?? 0) + 1);
   const today = dateKey(now), year = now.getFullYear();
   const cursor = new Date(year, now.getMonth(), now.getDate(), 12);
   if (!counts.has(today)) cursor.setDate(cursor.getDate() - 1);
@@ -24,7 +24,7 @@ export function journalStats(records: readonly HomeVaultFileRecord[], folder: st
   while (counts.has(dateKey(cursor))) { streak++; cursor.setDate(cursor.getDate() - 1); }
   return { entries, days: [...counts].map(([date, count]) => ({ date, count })),
     years: [...new Set([year, ...entries.map(entry => Number(entry.date.slice(0, 4)))])].sort((a, b) => b - a),
-    currentYearCount: entries.filter(entry => entry.date.startsWith(`${year}-`) && entry.date <= today).length, streak };
+    currentYearCount: entries.filter(entry => !entry.autoOnly && entry.date.startsWith(`${year}-`) && entry.date <= today).length, streak };
 }
 
 export function journalPageEntries(entries: readonly JournalEntry[], year: number, month: number, page: number) {
@@ -42,7 +42,7 @@ export function journalMonthSelection(month: Date, selected: string): string {
 
 export function journalSummary(markdown: string): string {
   return markdown.replace(/^---\s*\n[\s\S]*?\n---\s*(?:\n|$)/u, "")
-    .replace(/<!--[\s\S]*?-->/gu, "").replace(/!\[\[[^\]]*\]\]|!\[[^\]]*\]\([^)]*\)/gu, "")
+    .replace(/^%% echoink-auto-(?:diary|base):[^\n]*%%[ \t]*$/gmu, "").replace(/<!--[\s\S]*?-->/gu, "").replace(/!\[\[[^\]]*\]\]|!\[[^\]]*\]\([^)]*\)/gu, "")
     .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/gu, (_match, target: string, label?: string) => label ?? target)
     .replace(/\[([^\]]+)\]\([^)]*\)/gu, "$1").replace(/^[#>\s*-]+/gmu, "")
     .replace(/[`*_~]/gu, "").replace(/\s+/gu, " ").trim().slice(0, 120);

@@ -1,3 +1,4 @@
+import { knownJournal, rememberJournal } from "../diary-organizer/journal-sections";
 import { preferredJournalPath } from "./journal-format";
 import { classifyKnowledgePath, type KnowledgeFolderBindings } from "../knowledge-base/folder-bindings";
 import { App, TFolder, TFile, normalizePath } from "obsidian";
@@ -109,7 +110,19 @@ export class HomeWorkbenchDataService {
       for (const file of this.app.vault.getMarkdownFiles()) {
         if (nextSlice && !hasTime?.()) hasTime = await nextSlice();
         const date = this.journalDateForFile(file, settings);
-        if (date) records.push(this.recordForFile(file, date));
+        if (date) {
+          const cache = this.app.metadataCache.getFileCache(file);
+          const record = this.recordForFile(file, date, cache);
+          let info = knownJournal(file);
+          if (!info && (cache?.frontmatter?.["echoink-auto-diary"] === true || cache?.headings?.some(h => h.heading === "随记" || h.heading === "今日小结"))) {
+            const mtime = file.stat.mtime;
+            const content = await this.app.vault.cachedRead(file);
+            if (mtime === file.stat.mtime) info = rememberJournal(file, content);
+          }
+          if (info?.pure) record.autoOnly = true;
+          if (info?.jots) record.jotCount = info.jots;
+          records.push(record);
+        }
       }
     }
     return { settings, records };
@@ -254,10 +267,8 @@ export class HomeWorkbenchDataService {
     return { status: "saved", path: targetPath, file };
   }
 
-  private recordForFile(file: TFile, journalDate: string | null): HomeVaultFileRecord {
-    const cache = journalDate
-      ? this.app.metadataCache.getFileCache(file)
-      : null;
+  private recordForFile(file: TFile, journalDate: string | null,
+    cache = journalDate ? this.app.metadataCache.getFileCache(file) : null): HomeVaultFileRecord {
     const imageFile = (cache?.embeds ?? [])
       .filter((embed) => IMAGE_EXTENSION.test(embed.link.split(/[?#]/u)[0] ?? ""))
       .map((embed) => this.app.metadataCache.getFirstLinkpathDest(embed.link, file.path))

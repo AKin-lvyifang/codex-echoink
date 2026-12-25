@@ -16,6 +16,7 @@ export const SYNC_FORK_SOURCE_PREFIX = "sync-fork:";
 const TEXT_LIMIT = 200_000, TOOL_LIMIT = 200;
 
 export interface SyncConversationMessage {
+  readonly lifeAt?: number;
   readonly id: string;
   readonly role: "user" | "assistant" | "tool";
   readonly text: string;
@@ -58,7 +59,8 @@ export function parseConversationLine(line: string): SyncConversationMessage | n
   const id = str(r.id, 256), text = str(r.text, TEXT_LIMIT), at = num(r.at);
   if (!id || at === undefined || !["user", "assistant", "tool"].includes(r.role as string)) return null;
   const tools = Array.isArray(r.tools) ? r.tools.flatMap(item => typeof item === "string" ? [item.slice(0, TOOL_LIMIT)] : []) : [];
-  return { id, role: r.role as SyncConversationMessage["role"], text, at, ...(tools.length ? { tools } : {}) };
+  const lifeAt = r.role === "user" ? num(r.lifeAt) : undefined;
+  return { id, role: r.role as SyncConversationMessage["role"], text, at, ...(lifeAt ? { lifeAt } : {}), ...(tools.length ? { tools } : {}) };
 }
 
 /* ===== converters from each runtime's own message shape ===== */

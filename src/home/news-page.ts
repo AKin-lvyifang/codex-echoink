@@ -1,8 +1,8 @@
 import { NEXT, failureText, actionFailureText } from "../core/error-copy";
-import { ItemView, Notice, normalizePath, requestUrl, setIcon, TFile, TFolder, type WorkspaceLeaf } from "obsidian";
+import { ItemView, Notice, normalizePath, setIcon, TFile, TFolder, type WorkspaceLeaf } from "obsidian";
 import type CodexForObsidianPlugin from "../main";
 import { GENERALIST_AGENT_ID } from "../agents/types";
-import { createNewsFetch, membershipApiUrl } from "../membership/transport";
+import { newsPageDeps, type NewsPageDeps } from "../news/sources";
 import { tagMembershipWebsiteLink } from "../membership/website-links";
 import { createOriginButton, createOriginInput, disposeOriginControls } from "../settings/origin-controls";
 import { applyAmicroButton, applyDeleteButton, setAmicroButtonPending } from "../settings/amicro-buttons";
@@ -13,8 +13,8 @@ import {
   localizeNewsFeed, newsRelativeTime, newsSourceCount, newsUpdatedLabel, safeNewsUrl, type NewsAnnouncement, type NewsCategory, type NewsFeed, type NewsItem, type NewsTrend
 } from "../news/feed";
 import { buildNewsRelevanceIndex, matchNewsRelevance, newsReasonText, NEWS_RELEVANCE_MAX_NOTES, type NewsNoteSource, type NewsRelevance } from "../news/relevance";
-import { addRssSubscription, NewsRssError, NewsRssService, rssErrorText, type NewsRssItem, type NewsRssRequest } from "../news/rss";
-import { NEWS_REFRESH_MS, NewsService, type NewsCacheStore, type NewsState } from "../news/service";
+import { addRssSubscription, NewsRssError, rssErrorText, type NewsRssItem } from "../news/rss";
+import type { NewsState } from "../news/service";
 import { workbenchHasPro } from "./workbench-module-lock";
 
 export const NEWS_PAGE_VIEW_TYPE = "echoink-news-page";
@@ -24,25 +24,7 @@ const TABS: readonly [NewsTab, string, string][] = [["all", "全部", "All"], ["
   ["industry", "行业", "Industry"], ["paper", "论文", "Papers"], ["tutorial", "教程", "Tutorials"], ["opinion", "观点", "Opinion"], ["mine", "我的订阅", "My feeds"]];
 const isMine = (item: Row): item is NewsRssItem => "mine" in item;
 
-export interface NewsPageDeps { service: NewsService; rss: NewsRssService; request: NewsRssRequest; now: () => number }
-const services = new WeakMap<CodexForObsidianPlugin, NewsPageDeps>();
-/** 一个插件实例共用一份服务；缓存只有插件目录里的一个 JSON 文件，不进用户笔记。 */
-export function newsPageDeps(plugin: CodexForObsidianPlugin): NewsPageDeps {
-  let deps = services.get(plugin);
-  if (!deps) {
-    const path = normalizePath(`${plugin.manifest.dir ?? `${plugin.app.vault.configDir}/plugins/${plugin.manifest.id}`}/news-cache.json`), adapter = plugin.app.vault.adapter;
-    const store: NewsCacheStore = {
-      read: async () => await adapter.exists(path) ? await adapter.read(path) : null,
-      write: text => adapter.write(path, text),
-      remove: async () => { if (await adapter.exists(path)) await adapter.remove(path); }
-    };
-    const request: NewsRssRequest = async url => { const response = await requestUrl({ url, method: "GET", throw: false }); return { status: response.status, text: response.text }; };
-    deps = { service: new NewsService({ fetch: createNewsFetch(membershipApiUrl), token: () => plugin.accountService?.apiToken() ?? null, store }),
-      rss: new NewsRssService(request, NEWS_REFRESH_MS), request, now: Date.now };
-    services.set(plugin, deps);
-  }
-  return deps;
-}
+export { newsPageDeps, type NewsPageDeps } from "../news/sources";
 
 /** 资讯页：只在页面可见时取数和渲染，切走即清空 DOM；所有外部文字用 createEl/setText 当纯文本。 */
 export class NewsPageView extends ItemView {

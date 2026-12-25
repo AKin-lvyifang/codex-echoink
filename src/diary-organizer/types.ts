@@ -116,6 +116,7 @@ export interface DiaryOrganizerPorts {
   undoTodo(recordId: string, expectedVersion: string): Promise<DiaryUndoResult>;
   now?(): number;
   createId?(): string;
+  correctionExamples?(): readonly string[];
   onChange?(): void;
   log?(message: string, error?: unknown): void;
 }
@@ -163,6 +164,7 @@ export interface DiaryDocumentState {
   lastFailureAt?: number;
   truncated?: boolean;
   life?: DiaryLifeEvidence;
+  lifeUpdatedAt?: number;
 }
 export interface DiaryOrganizerState {
   version: 1;

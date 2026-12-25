@@ -57,6 +57,23 @@ function dreamAnswer(input, items = []) {
  return answer(JSON.stringify({secondaryFacts:[],relatedIds:[],userProfileItems:items}));
 }
 const answer = text => ({ status: 200, json: { choices: [{ message: { role: "assistant", content: text }, finish_reason: "stop" }] } });
+await test("Life preference undo survives reload and preserves a later user correction", async () => {
+  const f = await fixture(); await f.service.initialize();
+  const receipt = await f.service.saveLifePreference("fix-1", "少用因果描述", true);
+  assert.ok(receipt);
+  const next = await fixture(undefined, f); await next.service.initialize();
+  await next.service.undoLifePreference(receipt);
+  assert.ok(!(await next.service.recordsForRuntime()).some(row => row.id === receipt.id));
+  const learned = await next.service.saveLifePreference("fix-2", "这样理解我的作息", false);
+  const state = await next.service.read(learned.id);
+  const edit = await next.service.applyCorrection(await next.service.previewCorrection(learned.id,
+    { title: "我修改过", content: "新的判断", recallWhen: "解读时" }, state.revision));
+  await next.service.undoLifePreference(learned);
+  assert.equal((await next.service.read(edit.record.id)).record.content, "新的判断");
+  assert.equal(f.calls() + next.calls(), 0);
+  await next.service.suspend(); await f.service.suspend();
+});
+
 await test("desktop correction source and ledger survive mobile reads; both mobile correction paths invalidate undo", async () => {
   for (const mode of ["control", "tool"]) {
     const f = await fixture(); await seed(f); await f.service.initialize();

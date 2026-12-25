@@ -5,6 +5,8 @@ import { defaultWorkbenchNavigation, isDefaultWorkbenchNavigation, normalizeWork
 import { renderWorkbenchNavigationSettings } from "../settings/workbench-navigation-section";
 import { EchoInkWorkbenchView, VIEW_TYPE_ECHOINK_WORKBENCH, groupWorkbenchTasks, workbenchInlineQuestion } from "../home/workbench-view";
 import { WorkbenchModulePanel } from "../home/workbench-module-panel";
+import { runLifeDesktopTests } from "./life-desktop";
+import type { LifePort } from "../home/life/contracts";
 import { normalizeLifeSettings } from "../home/life/settings";
 import { calendarTime, lifeAge } from "../home/life/calendar";
 import { annualActivity, writingActivity } from "../home/life/activity";
@@ -247,6 +249,22 @@ export async function runWorkbenchUiTests(): Promise<void> {
       snapshot = { ...snapshot, todayTodos: [] };
     }
   };
+  const lifeListeners = new Set<(reason?: "corrected") => void>();
+  const lifeChanged = () => { for (const listener of lifeListeners) listener(); };
+  let insights = 0;
+  const life: LifePort = {
+    async refreshInsights() { insights++; },
+    subscribe(fn) { lifeListeners.add(fn); return () => { lifeListeners.delete(fn); }; },
+    async read() {
+      return { state: "ready", settings: normalizeLifeSettings(), days: [], conclusions: [], autoDiary: { state: "off" },
+        autoDiaryEnabled: false, isAutoDiaryWriter: false, autoDiaryWriterId: null, modelAvailable: false, isXiaoecho: false, autoOnlyPaths: [],
+        footprint: { year: new Date().getFullYear(), days: [], recordedDays: 0, activeDaysThisYear: 0, longestStreak: 0, completionRate: null, partial: false },
+        watch: { state: pro ? "empty" : "locked" }, finance: pro ? { state: "error", message: "Unavailable" } : { state: "locked" },
+        upcomingTodos: snapshot.todayTodos.map(todo => ({ ...todo, sourcePath: "todos.md", version: null, overdue: false })) };
+    },
+    async completeTodo(todo) { await todoStore.toggleDone(todo, true); lifeChanged(); },
+    async rescheduleTodo() { throw new Error("unexpected reschedule"); }
+  };
   let optimizeCount = 0, pendingMemories = 0;
   const host = {
     manifest: { version: "2.9.0" },
@@ -326,7 +344,7 @@ export async function runWorkbenchUiTests(): Promise<void> {
     async openWorkbenchModuleSettings(id: string) { calls.push(["module-settings", id]); },
     lifestyle: { async open(kind: string) { calls.push(["lifestyle", kind]); } },
     englishDiary: { async openToday() { calls.push(["english"]); } },
-    getTodoStore: () => todoStore
+    life, getTodoStore: () => todoStore
   };
   const plugin = host as unknown as CodexForObsidianPlugin;
   const content = document.body.createDiv();
@@ -365,17 +383,31 @@ export async function runWorkbenchUiTests(): Promise<void> {
     let finishLoading!: () => void;
     dataGate = new Promise<void>(resolve => { finishLoading = resolve; });
     tasks = [entry("first-open", "running")];
+    // A restored Work tab can open before the plugin finishes loading the Life service.
+    host.life = undefined as never;
     await view.onOpen();
+    host.life = life;
     const lifeModes = content.querySelectorAll<HTMLButtonElement>('[aria-label="工作台模式"] [role="radio"], [aria-label="Workbench mode"] [role="radio"]');
     const lifeOverview = content.querySelector<HTMLElement>(".echoink-life-overview")!;
     assert.equal(lifeModes.length, 2);
     assert.equal(lifeOverview.hidden, true, "legacy settings open the Work overview");
+    assert.equal(insights, 0);
     lifeModes[1].click();
+    assert.equal(insights, 1);
+    hasFocus = false; window.dispatchEvent(new Event("blur"));
+    hasFocus = true; window.dispatchEvent(new Event("focus"));
+    assert.equal(insights, 2, "visible Life refreshes once on resume");
+    lifeListeners.forEach(listener => listener("corrected"));
+    assert.equal(insights, 3, "a correction is observed even by a restored workbench");
     assert.equal(lifeOverview.hidden, false);
     assert.equal(lifeModes[1].getAttribute("aria-checked"), "true");
     assert.equal(view.getState().module, "overview", "Life is transient, not a restored module");
     lifeModes[0].click();
     assert.equal(lifeOverview.hidden, true);
+    hasFocus = false; window.dispatchEvent(new Event("blur"));
+    hasFocus = true; window.dispatchEvent(new Event("focus"));
+    lifeListeners.forEach(listener => listener("corrected"));
+    assert.equal(insights, 3, "Work does not call Life on resume or correction");
     assert.equal(normalizeLifeSettings({ defaultMode: "life", sections: { writing: false } }).sections.writing, false);
     assert.match(content.textContent ?? "", /正在读取任务/);
     assert.equal(content.querySelectorAll('[data-wb-group][data-state="loading"]').length, 6);
@@ -608,15 +640,34 @@ export async function runWorkbenchUiTests(): Promise<void> {
     pro = false; host.settings.englishDiary.enabled = true; await view.refresh();
     const changeLife = (index: number) => content.querySelectorAll<HTMLButtonElement>('.wb-mode-switch [role="radio"]')[index].click();
     const slice = (id: string) => content.querySelector<HTMLElement>(`[data-life-slice="${id}"]`)!;
-    changeLife(1);
-    assert.equal(slice("finance").dataset.lifeSliceState, "locked");
+    changeLife(1); await tick();
+    const financePanel = content.querySelector<HTMLElement>('[data-life-section="finance"]')!;
+    assert.equal(slice("finance"), null);
+    assert.equal(financePanel.dataset.state, "locked");
     assert.equal(slice("english-diary").dataset.lifeSliceState, "locked");
+    const beforePro = insights;
     pro = true; host.settings.englishDiary.enabled = false; await view.refresh(); await tick();
+    assert.equal(insights, beforePro + 1, "gaining PRO while viewing Life checks today's watch");
+    await view.refresh();
+    assert.equal(insights, beforePro + 1, "an ordinary repaint is not a new check");
+    const realNow = Date.now, nextDay = new Date(realNow());
+    nextDay.setDate(nextDay.getDate() + 1);
+    nextDay.setHours(1, 0, 0, 0);
+    try {
+      Date.now = () => nextDay.getTime();
+      await view.refresh();
+      assert.equal(insights, beforePro + 2, "new calendar date checks watch");
+      nextDay.setHours(4);
+      await view.refresh();
+      assert.equal(insights, beforePro + 3, "the Life day closes at 04:00");
+    } finally { Date.now = realNow; }
     assert.equal(slice("english-diary").dataset.lifeSliceState, "disabled");
-    assert.equal(slice("finance").dataset.lifeSliceState, "unavailable", "a missing ledger must not look like zero spending");
+    lifeChanged(); await tick();
+    assert.equal(financePanel.dataset.state, "error", "a missing ledger must not look like zero spending");
     pro = false; host.settings.englishDiary.enabled = true; await view.refresh();
-    assert.equal(slice("finance").dataset.lifeSliceState, "locked");
-    assert.equal(slice("finance").querySelector("strong"), null);
+    lifeChanged(); await tick();
+    assert.equal(financePanel.dataset.state, "locked");
+    assert.equal(financePanel.querySelector("strong"), null);
     changeLife(0); await view.refresh();
     assert.equal(button("module-experts"), undefined, "free defaults to a hidden expert tab");
     assert.equal(content.querySelector('[data-module="memory"]'), null, "memory is available from Settings instead of workbench navigation");
@@ -778,15 +829,9 @@ export async function runWorkbenchUiTests(): Promise<void> {
     assert.equal(overviewNav.contains(modeSwitch), false);
     const showLife = (mode: 0 | 1) => modeSwitch.querySelectorAll<HTMLButtonElement>('[role="radio"]')[mode].click();
     showLife(1);
-    assert.match(content.querySelector('[data-life-task="wait"]')?.textContent ?? "", /选哪一项？/);
-    const lifeAnswer = content.querySelector<HTMLButtonElement>('[data-life-focus="wait:a"]')!;
-    lifeAnswer.click(); lifeAnswer.click(); await tick();
-    assert.equal(calls.filter(call => call[0] === "answer").length, answers + 3, "Life uses the same submission and busy guard");
-    assert.deepEqual(calls.at(-1), ["detail", "wait"]);
-    pending.delete(waiting.conversationId); await view.refresh();
-    assert.equal(content.querySelector('[data-life-focus="wait:a"]'), null);
-    assert.match(content.querySelector('[data-life-task="wait"] button')?.textContent ?? "", /查看详情/);
-    pending.set(waiting.conversationId, question); showLife(0); await view.refresh();
+    assert.equal(content.querySelector("[data-life-task]"), null, "Life never displays work conversations");
+    assert.equal(content.querySelector(".echoink-life-followups")?.textContent?.includes("选哪一项"), false);
+    showLife(0); await view.refresh();
     assert.equal(content.querySelector(".wb-mode-switch"), modeSwitch, "mode switches keep the original control");
     assert.equal(content.querySelector(".wb-modules"), overviewNav, "mode switches keep the original navigation");
     await click("signal-signal-0");
@@ -891,7 +936,7 @@ export async function runWorkbenchUiTests(): Promise<void> {
     todoFailure = true; await click("todo-today"); assert.equal(snapshot.todayTodos.length, 1);
     assert.ok(button("todo-today")); todoFailure = false; await click("todo-today"); await view.refresh();
     assert.equal(content.querySelector('[data-wb-group="todos"]')?.getAttribute("data-state"), undefined);
-    snapshot = { ...snapshot, todayTodos: [todo] }; await view.refresh(); showLife(1);
+    snapshot = { ...snapshot, todayTodos: [todo] }; await view.refresh(); showLife(1); await tick();
     todoFailure = true;
     const lifeTodo = () => content.querySelector<HTMLButtonElement>('[data-life-todo="today"] [role="checkbox"]')!;
     lifeTodo().click(); await tick();
@@ -1078,6 +1123,7 @@ export async function runWorkbenchUiTests(): Promise<void> {
     console.log(JSON.stringify({ navigationGeometry: { narrowChange: resizedReads, twentyStableFrames: geometryReads - resizedReads }, backgroundSignalRenders }));
     navWidth = 810; layout.navigationDirty = true; layout.fitNavigation();
     assert.equal(more.hidden, true, "all modules return when the pane grows");
+    await runLifeDesktopTests(plugin, entry("test-chat", "completed"));
     console.log("Workbench UI passed: task groups, cold-shell result projections and revision cache, no duplicate summaries after redraw, bounded read concurrency and retry, local date, real routes, valid question binding, prefill, collapse and focus, stale errors, to-do success/failure, search keyboard, foreground lifecycle.");
   } finally {
     const beforeClose = calls.length;

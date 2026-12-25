@@ -1,3 +1,4 @@
+import { userJournal } from "../diary-organizer/journal-sections";
 /** 日记人格彩蛋：不依赖 Obsidian 的纯逻辑，便于测试。接口约定见 echoink-web docs/规范/会员接口约定.md「日记人格」。 */
 
 export const PERSONA_MIN_ENTRIES = 8;
@@ -55,6 +56,7 @@ export function acceptPersonaResult(raw: unknown): PersonaResult | null { return
 
 /** 日记正文：去掉 frontmatter、注释、图片和 Markdown 记号，保留换行，链接只留文字。 */
 export function journalBodyText(markdown: string): string {
+  markdown = userJournal(markdown);
   return markdown.replace(/^---\s*\n[\s\S]*?\n---\s*(?:\n|$)/u, "")
     .replace(/<!--[\s\S]*?-->/gu, "").replace(/!\[\[[^\]]*\]\]|!\[[^\]]*\]\([^)]*\)/gu, "")
     .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/gu, (_match, target: string, label?: string) => label ?? target)

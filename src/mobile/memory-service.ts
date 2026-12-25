@@ -1,3 +1,4 @@
+import type { LifeMemoryReceipt } from "../home/life/corrections";
 import { parseExternalMemorySource } from "../harness/memory/external-memory";
 import { lowCostRecallModel } from "../membership/recall-model";
 import { PersonalMemoryRecallHarness, selectMemoryRecallPreviousUserContext } from '../harness/memory/personal-memory-recall-harness';
@@ -182,6 +183,25 @@ export class MobileMemoryService implements MobileMemorySettingsPort {
       draft.profile = { ...draft.profile, ...rebindProfileSource(draft.profile, { previousMemoryId: original.id, replacementMemoryId: replacement.id, previousMemoryRevision: original.revision, replacementText: replacement.content, now: this.now() }) };
       files.set(original.file, serializeCanonicalMemoryRecord(superseded, draft.originals.get(original.file) ?? undefined)); files.set(replacement.file, serializeCanonicalMemoryRecord(replacement));
     }); this.emit(); return this.read(replacement.id);
+  }
+  async saveLifePreference(id: string, content: string, explicit: boolean): Promise<LifeMemoryReceipt | null> {
+    if (!this.options.store.memoryEnabled || !/^[a-zA-Z0-9_-]+$/u.test(id)) return null;
+    const before = await this.snapshot(), source = "ui://life-correction/" + id;
+    if (before.records.some(row => row.status === "current" && (row.source === source || row.content === content))) return null;
+    const record = this.repository.newRecord({ kind: "view", title: "Life 解读偏好", content, recallWhen: "解读用户的情绪和睡眠记录时",
+      basis: explicit ? "explicit" : "observed", contentOrigin: "user_edit", source, revision: before.manifest.revision + 1 });
+    await this.commitToolMemory({ record, revision: before.manifest.revision, duplicate: false }, () => {
+      if (!this.options.store.memoryEnabled) throw memoryConflict();
+    });
+    this.emit();
+    return { source, id: record.id, revision: record.revision, content: record.content };
+  }
+  async undoLifePreference(receipt: LifeMemoryReceipt): Promise<void> {
+    const before = await this.snapshot(), row = before.records.find(item => item.id === receipt.id);
+    if (!row || !receipt.source.startsWith("ui://life-correction/") || row.source !== receipt.source || row.status !== "current"
+      || row.revision !== receipt.revision || row.content !== receipt.content || row.title !== "Life 解读偏好"
+      || row.recallWhen !== "解读用户的情绪和睡眠记录时") return;
+    await this.forget(receipt.id, "撤销 Life 解读偏好", before.manifest.revision);
   }
   async forget(id: string, reason: string, revision: number) {
     if (!reason.trim()) throw new Error("请填写忘记原因。");

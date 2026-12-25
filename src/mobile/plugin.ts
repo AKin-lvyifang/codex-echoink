@@ -1,3 +1,5 @@
+import { mobileLifeService, saveMobileLifeProfile } from "./life-service";
+import { LifeDeviceMirror } from "../home/life/sync";
 import { WorkbenchNotices } from "../membership/workbench-notices";
 import { registerStylesheetCheck } from "../ui/stylesheet-check";
 import { subscribeVaultFileChanges } from "../platform/vault-events";
@@ -18,7 +20,7 @@ import { configuredReportSecrets } from "../run-reports/report";
 import { registerGalleryFeature } from "../gallery/controller";
 import { normalizeMarkdownMath } from "../core/markdown-math";
 import { migrateKnowledgeFolderBindings } from "../knowledge-base/folder-bindings";
-import { View, ItemView, MarkdownRenderer, Component, Notice, Platform, Plugin, requestUrl, TFile, type App, type WorkspaceLeaf } from "obsidian";
+import { View, ItemView, MarkdownRenderer, Component, Notice, Platform, Plugin, requestUrl, TFile, type App, type Menu, type WorkspaceLeaf } from "obsidian";
 import { isMobileDataConflict, MobileDataConflictError, MobileStore, MobileTaskFileChanged } from "./store";
 import type { AgentRegistry } from "../agents/types";
 import { getMobileTaskInstanceId } from "./task-identity";
@@ -84,6 +86,8 @@ export default class EchoInkMobilePlugin extends Plugin {
   iphoneNavigation?: IPhoneShellWorkspace;
   ipadNavigation?: IPadShellWorkspace;
   workbench?: MobileWorkbenchService;
+  life?: ReturnType<typeof mobileLifeService>;
+  lifeProfile?: LifeDeviceMirror;
   modelRequest?: MobileRequest;
   private xiaoechoCatalog?: XiaoechoCatalogService;
   get capabilityRequest(): MobileRequest | undefined { return this.modelRequest; }
@@ -158,11 +162,24 @@ export default class EchoInkMobilePlugin extends Plugin {
       await this.initializeTaskData(() => this.startTaskServices());
       this.registerTaskLifecycle();
       this.register(subscribeVaultFileChanges(this.app.vault, event => {
+        this.life?.note(event.path);
+        this.lifeProfile?.note(event.path);
+        if (event.kind === "rename") this.lifeProfile?.note(event.oldPath);
         this.company?.overview?.noteVaultChange(event.path);
         this.company?.requests?.noteVaultChange(event.path);
         this.cloudSync?.noteVaultChange(event.path, event.kind, event.kind === "rename" ? event.oldPath : undefined, event.isFile);
       }));
       await this.services.initializeFinance();
+      if (!this.store.unavailableReason) {
+        this.life = mobileLifeService(this);
+        this.runtime.life = this.life;
+        this.app.workspace.onLayoutReady(() => { void this.life?.start(); });
+        if (this.settings.syncMirrorEnabled) {
+          this.lifeProfile = new LifeDeviceMirror(this.app.vault.adapter, instanceId, () => this.settings.workbenchLife,
+            change => saveMobileLifeProfile(this, change), () => console.warn("EchoInk Life profile refresh failed"));
+          this.lifeProfile.schedule();
+        }
+      }
       this.applyAppearanceTheme();
       this.register(this.accountService.subscribe(() => { this.applyAppearanceTheme(); this.services.lifestyle.refresh(); this.services.notifyHomeSurfacesChanged(); }));
       this.addCommand({ id: "open-lifestyle-finance", name: "打开 财务", callback: () => void this.services.lifestyle.open("finance") });
@@ -248,7 +265,7 @@ export default class EchoInkMobilePlugin extends Plugin {
     }
     if (this.cloudSync || this.unloaded) return;
     const cloud = createCloudSyncController({ app: this.app, pluginDir: this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`, deviceId: instanceId, deviceKind,
-      defaultDeviceName: deviceName, account: () => this.accountService, settings: () => this.settings.cloudSync, saveSettings: () => this.saveSettings(), onLocalWrite: () => { this.workbench?.invalidate(); this.services.notifyHomeSurfacesChanged(); } });
+      defaultDeviceName: deviceName, account: () => this.accountService, settings: () => this.settings.cloudSync, saveSettings: () => this.saveSettings(), onLocalWrite: path => { this.life?.note(path); this.lifeProfile?.note(path); this.workbench?.invalidate(); this.services.notifyHomeSurfacesChanged(); } });
     this.cloudSync = cloud;
     this.register(this.accountService.subscribe(() => { void cloud.accountChanged(); }));
     this.registerDomEvent(window, "online", () => cloud.wake());
@@ -278,10 +295,12 @@ export default class EchoInkMobilePlugin extends Plugin {
     if (this.taskLifecycleRegistered) return;
     this.taskLifecycleRegistered = true;
     const suspend = (reason: "app_backgrounded" | "app_closed") => {
+      this.life?.visibility(false); void this.life?.flush();
       this.services?.suspendEnglishDiary();
       void this.runtime.shutdown(reason).catch(error => this.failureNotice(error, "中断记录未能保存，原有内容未受影响。请重新打开 EchoInk。", "The interruption record could not be saved; your content is unaffected. Reopen EchoInk."));
     };
     const foreground = () => {
+      this.life?.schedule(); this.lifeProfile?.schedule(); this.life?.visibility(true);
       this.applyAppearanceTheme();
       this.workbench?.invalidate();
       this.archiveMobileTasks();
@@ -344,6 +363,7 @@ export default class EchoInkMobilePlugin extends Plugin {
       }
       throw error;
     }
+    await this.life?.refreshCloudScope();
     this.refreshSettingsSurfaces();
   }
   /** Every open surface re-reads `this.settings`; used after a save and after an external data.json change. */
@@ -567,6 +587,7 @@ export default class EchoInkMobilePlugin extends Plugin {
   }
   onunload(): void {
     this.unloaded = true;
+    this.lifeProfile?.dispose(); void this.life?.dispose(); this.life = undefined;
     this.reportLogin.dispose();
     this.company?.dispose(); this.company = null;
     (this.app.workspace.containerEl?.ownerDocument ?? document).body.removeAttribute(ECHOINK_THEME_ATTRIBUTE);
@@ -592,6 +613,12 @@ export class EchoInkIPhoneView extends ItemView {
   private markdown = new Component();
   constructor(leaf: WorkspaceLeaf, private readonly plugin: EchoInkMobilePlugin) { super(leaf); }
   getViewType(): string { return IPHONE_SHELL_VIEW; }
+  onPaneMenu(menu: Menu, source: string): void {
+    super.onPaneMenu(menu, source);
+    const language = this.plugin.settings.settingsLanguage;
+    menu.addItem(item => item.setTitle(language === "en" ? "EchoInk settings" : "EchoInk 设置").setIcon("settings")
+      .onClick(() => this.showPage("settings").catch(error => new Notice(settingsErrorText(error, SETTINGS_FALLBACK.mobilePage, language)))));
+  }
   getDisplayText(): string { return "EchoInk"; }
   getIcon(): string { return "bot"; }
   refreshSettings(): void {

@@ -1,3 +1,5 @@
+import { normalizeNewsSettings } from "../news/settings";
+import { normalizeLifeSettings } from "../home/life/settings";
 import { normalizeWorkbenchDismissals, type WorkbenchDismissals } from "../home/workbench-dismissals";
 import { CAUSE } from "../core/error-copy";
 import { normalizeCloudSyncSettings, type CloudSyncSettings } from "../sync/cloud/settings";
@@ -36,7 +38,7 @@ export interface MobileAppearance {
 }
 
 type MobileHomeSettings = Omit<HomeHost["settings"], "knowledgeBase">;
-export interface MobileSettings extends Record<string, unknown>, MobileHomeSettings, Pick<CodexForObsidianSettings, "colorTheme" | "customWelcomeEnabled" | "customWelcomeTitle" | "customWelcomeSubtitle" | "resources" | "knowledgeBase" | "review"> {
+export interface MobileSettings extends Record<string, unknown>, MobileHomeSettings, Pick<CodexForObsidianSettings, "news" | "workbenchLife" | "colorTheme" | "customWelcomeEnabled" | "customWelcomeTitle" | "customWelcomeSubtitle" | "resources" | "knowledgeBase" | "review"> {
   apiProviders: ApiProviderConfig[];
   activeApiProviderId: string;
   defaultModel: string;
@@ -89,6 +91,8 @@ export function loadMobileSettings(value: unknown): MobileSettings {
     activeApiProviderId: typeof raw?.activeApiProviderId === "string" ? raw.activeApiProviderId : "",
     defaultModel: typeof raw?.defaultModel === "string" ? raw.defaultModel : "",
     autoOpenHome: raw?.autoOpenHome === true,
+    news: normalizeNewsSettings(raw?.news),
+    workbenchLife: normalizeLifeSettings(raw?.workbenchLife),
     workbenchDismissals: normalizeWorkbenchDismissals(raw?.workbenchDismissals),
     syncMirrorEnabled: raw?.syncMirrorEnabled !== false,
     cloudSync: normalizeCloudSyncSettings(raw?.cloudSync),

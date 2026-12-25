@@ -1313,6 +1313,34 @@ await test("native iPad close invalidates a pending initial category instead of 
   } finally { gate.release(); f.services.agents.snapshot = snapshot; await f.close(); }
 });
 
+await test("native iPhone pane menu preserves host actions and opens EchoInk settings in both modes", async () => {
+  const parent = obsidian.exports.ItemView.prototype;
+  const original = parent.onPaneMenu;
+  parent.onPaneMenu = (menu, source) => menu.addItem(item => item.setTitle(source));
+  try {
+    for (const [mode, language, label] of [["work", "zh-CN", "EchoInk 设置"], ["life", "en", "EchoInk settings"]]) {
+      const f = await nativeMountFixture(false);
+      try {
+        f.config.settingsLanguage = language;
+        f.config.workbenchLife.defaultMode = mode;
+        const leaf = f.app.workspace.getLeaf("tab");
+        await leaf.setViewState({ type: "echoink-iphone-shell" }); await leaf.opening;
+        const items = [];
+        leaf.view.onPaneMenu({ addItem(add) {
+          const item = { setTitle(value) { this.title = value; return this; }, setIcon(value) { this.icon = value; return this; },
+            onClick(click) { this.click = click; return this; } };
+          add(item); items.push(item); return this;
+        } }, "more-options");
+        assert.deepEqual(items.map(item => item.title), ["more-options", label]);
+        assert.equal(items[1].icon, "settings");
+        await items[1].click();
+        assert.equal(leaf.view.ui.shell.activePageId, "iphone-settings-root");
+        console.log("PASS iPhone", mode, language, label, "→", leaf.view.ui.shell.activePageId);
+      } finally { await f.close(); }
+    }
+  } finally { if (original) parent.onPaneMenu = original; else delete parent.onPaneMenu; }
+});
+
 await test("native iPhone first explicit route waits for saved-task restoration and its first model click remains open", async () => {
   const f = await nativeMountFixture(false), gate = mountGate(), entered = mountGate();
   await f.store.patchSession(f.store.session.id, { draft: "冷恢复中的已有任务草稿" });

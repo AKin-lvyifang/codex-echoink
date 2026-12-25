@@ -122,6 +122,7 @@ export async function runWorkbenchDataTests(root: string): Promise<void> {
   let snapshot = await service.load(now);
   assert.deepEqual(await userFileContents(f), before, "loading does not create or alter any user files");
   assert.equal(snapshot.todayTodos.length, 1); assert.equal(snapshot.todayTodos[0].title, "今天到期");
+  assert.deepEqual(snapshot.upcomingTodos?.map(todo => todo.title), ["长期逾期", "今天到期"]);
   assert.ok(snapshot.signals.some(signal => signal.id === 1)); assert.ok(snapshot.signals.some(signal => signal.id === 2));
   assert.ok(!snapshot.signals.some(signal => signal.id === 6), "pre-observation inbox content is unknown, not newly added");
   assert.ok(!snapshot.signals.some(signal => signal.id === 14), "unresolved metadata cannot manufacture isolated notes");

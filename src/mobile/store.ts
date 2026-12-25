@@ -346,6 +346,8 @@ export class MobileStore {
       memories: [], permission: "workspace-write", page: { kind: "detail", taskId: session.id }, newTaskDrafts: {} };
   }
   private get recoveryPath(): string { return `${this.statePath}.task-replace-backup.json`; }
+  /** Commits replace the snapshot. Iterate it without cloning every transcript on the UI thread. */
+  *lifeSessions(): IterableIterator<Readonly<MobileSession>> { yield* this.committed.sessions; }
   get state(): MobileState { return structuredClone(this.committed); }
   get permission(): MobilePermission { return this.committed.permission; }
   get memoryEnabled(): boolean { return this.committed.memoryEnabled; }

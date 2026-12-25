@@ -1,6 +1,18 @@
 import type { IPhonePageContext } from "./workbench-contract";
 
 const messages: Record<string, string> = {
+  "人生刻度": "Lifespan", "出生日期": "Birth date", "预计年龄": "Expected lifespan", "退休年龄": "Retirement age",
+  "出生日期无效。请选择今天或更早的日期。": "Choose a birth date on or before today.",
+  "预计年龄请输入 2 到 150 岁。": "Enter an expected lifespan from 2 to 150 years.",
+  "请输入 1 到 150 岁，或留空。": "Enter an age from 1 to 150, or leave it blank.",
+  "Life 设置暂时无法读取。": "Life settings are unavailable.",
+  "Life 设置未能保存。请重试。": "Life settings could not be saved. Try again.",
+  "自动日记": "Auto-journal", "每天自动写日记": "Daily auto-journal", "写入设备": "Writing device",
+  "由本机整理": "This device", "由其他设备整理": "Another device", "改由本机补写": "Use this device",
+  "小 echo 会消耗点数。": "Using Little Echo costs points.", "没有可用模型。": "No model available.", "配置模型": "Set up model",
+  "自动日记设置未能保存。请重试。": "Could not save auto-journal settings. Try again.",
+  "今日关注": "Today’s picks", "每天挑选新闻": "Daily news picks",
+  "今日关注设置未能保存。请重试。": "Could not save settings for today’s picks. Try again.",
   // M11 independent journal, to-do and finance pages.
   "登录密码": "Login password",
   "修改密码": "Change password",

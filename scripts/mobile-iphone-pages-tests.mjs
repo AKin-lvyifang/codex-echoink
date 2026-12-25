@@ -1,3 +1,4 @@
+import { installMobileDomHost } from "./mobile-dom-test-host.mjs";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
@@ -6,17 +7,26 @@ import esbuild from "esbuild";
 import { mobileBuildOptions } from "./mobile-build.mjs";
 
 const { entryPoints: _entryPoints, ...options } = mobileBuildOptions();
-const bundle = await esbuild.build({ ...options, stdin: { contents: 'export * from "./src/ui/iphone/workbench-pages"; export { installObsidianDom } from "./src/tests/obsidian-dom";', resolveDir: process.cwd(), loader: "ts" } });
+const bundle = await esbuild.build({ ...options, stdin: { contents: `
+  export * from "./src/ui/iphone/workbench-pages";
+  export { mountPhoneLife } from "./src/ui/iphone/life";
+  export { IPhoneShell } from "./src/ui/iphone/shell";
+  export { normalizeLifeSettings } from "./src/home/life/settings";
+`, resolveDir: process.cwd(), loader: "ts" } });
 const dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true, url: "https://iphone-pages.invalid" });
+const notices = [];
 const { window } = dom, { document } = window, module = { exports: {} };
 window.HTMLElement.prototype.scrollIntoView = function () {};
 vm.runInNewContext(bundle.outputFiles[0].text, { module, exports: module.exports, document, window, console,
-  crypto: webcrypto, structuredClone, TextEncoder, TextDecoder, AbortController, URL, setTimeout, clearTimeout, atob, btoa,
+  crypto: webcrypto, structuredClone, DOMException, TextEncoder, TextDecoder, AbortController, URL, setTimeout, clearTimeout, atob, btoa,
   HTMLElement: window.HTMLElement, Element: window.Element, MutationObserver: window.MutationObserver,
-  require(name) { assert.equal(name, "obsidian", `Unexpected Node dependency: ${name}`); return { setIcon(element, icon) { element.dataset.icon = icon; } }; }
+  require(name) { assert.equal(name, "obsidian", `Unexpected Node dependency: ${name}`); return { Modal: class {}, Notice: class { constructor(message) { notices.push(message); } }, setIcon(element, icon) { element.dataset.icon = icon; } }; }
 });
-const { createAgentFormPage, installObsidianDom } = module.exports;
-installObsidianDom(window);
+const { createAgentFormPage, mountPhoneLife, IPhoneShell, normalizeLifeSettings } = module.exports;
+installMobileDomHost(window);
+window.HTMLElement.prototype.setAttr = window.HTMLElement.prototype.setAttribute;
+window.HTMLElement.prototype.addClass = function (...names) { this.classList.add(...names); };
+window.HTMLElement.prototype.toggleClass = function (name, active) { this.classList.toggle(name, active); };
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 let passed = 0;
 async function test(name, action) { await action(); passed++; console.log(`OK ${name}`); }
@@ -88,6 +98,81 @@ try {
     const fixtureState = fixture(); await fixtureState.form("organizer"); button(fixtureState.root, "删除 Agent").click();
     assert.equal(fixtureState.removals, 0); button(fixtureState.root, "删除并交通才").click(); await flush();
     assert.equal(fixtureState.removals, 1); assert.equal(fixtureState.writes, 0); assert.equal(fixtureState.backs, 1); fixtureState.dispose();
+  });
+  await test("Life and Work share the page, locked panels open benefits, and corrections update the diagram", async () => {
+    const { root, context, errors } = fixture();
+    const shell = context.shell = new IPhoneShell(root);
+    const content = document.createElement("div"), header = document.createElement("header"), work = document.createElement("div"), life = document.createElement("div");
+    content.append(header, work, life);
+    const now = new Date(), day = [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0")].join("-");
+    const state = { state: "ready", settings: normalizeLifeSettings(), watch: { state: "locked" }, finance: { state: "locked" },
+      autoDiary: { state: "off" }, isXiaoecho: true, upcomingTodos: [],
+      days: [{ day, mood: "anxious", evidence: [] }], footprint: { year: now.getFullYear(), days: [], recordedDays: 1, activeDaysThisYear: 1 },
+      conclusions: [{ id: "m", revision: 1, kind: "mood", mood: "anxious", text: "这周有些焦虑。", evidence: [] }] };
+    let changed, route, saved, fail = true, prompted = false;
+    const update = next => { Object.assign(state, next); changed(); };
+    const original = structuredClone(state);
+    const port = {
+      async read() { return state; }, subscribe(cb) { changed = cb; return () => { changed = undefined; }; },
+      async setWatch(on) { if (on) update({ watch: { state: "loading" } }); },
+      async setAutoDiary() { update({ autoDiary: { state: "running", day } }); },
+      async retryAutoDiary() { update({ autoDiary: { state: "done", day, path: "journal.md" } }); },
+      async correctConclusion({ mood }) { update({ conclusions: [{ ...state.conclusions[0], mood, text: "", correctionId: "c" }], days: [{ ...state.days[0], mood }] }); },
+      async undoCorrection() { update({ days: original.days, conclusions: original.conclusions }); },
+      async saveJot(text) { if (fail) throw Error("offline"); saved = text; }
+    };
+    Object.assign(context.host, { runtime: { life: port }, app: { loadLocalStorage: () => prompted, saveLocalStorage: () => { prompted = true; } },
+      openLegacy: async name => { route = name; }, openNote: async path => { route = path; } });
+    let insights = 0, observeVisibility;
+    port.refreshInsights = async () => { insights++; };
+    life.getClientRects = () => life.hidden ? [] : [{}];
+    window.IntersectionObserver = class {
+      constructor(notify) { observeVisibility = () => notify([{ isIntersecting: !life.hidden }]); }
+      observe() {}
+      disconnect() {}
+    };
+    const page = mountPhoneLife(context, header, work, life);
+    shell.mount({ id: "iphone-home", title: "工作台", header: "content", content, footer: page.footer, dispose: page.dispose });
+    const settle = async () => { for (let i = 0; i < 4; i++) await flush(); };
+    const get = selector => root.querySelector(selector);
+    try {
+      await settle(); assert.equal(work.hidden, false); assert.equal(page.footer.hidden, true);
+      document.dispatchEvent(new window.Event("visibilitychange")); assert.equal(insights, 0);
+      button(header, "Life").click(); observeVisibility(); await settle(); assert.equal(insights, 1);
+      document.dispatchEvent(new window.Event("visibilitychange")); assert.equal(insights, 2);
+      assert.deepEqual(errors, []); assert.equal(work.hidden, true); assert.equal(page.footer.hidden, false);
+      assert.match(life.textContent, /会消耗点数/); button(life, "开启").click(); await settle();
+      assert.match(life.textContent, /正在补写/); update({ autoDiary: { state: "failed", day } }); await settle();
+      button(life, "重试").click(); await settle(); button(life, "查看").click(); await settle(); assert.equal(route, "journal.md");
+      for (const name of ["watch", "finance"]) {
+        const panel = get(`[data-life-section="${name}"]`);
+        assert.match(panel.textContent, /PRO/); panel.click(); await flush();
+        assert.match(get('[role="dialog"]').textContent, /解锁 PRO 后使用/); button(root, "查看 PRO 权益").click(); await flush(); assert.equal(route, "account");
+      }
+      const watch = get(".echoink-life-watch");
+      update({ watch: { state: "disabled" }, modelAvailable: false }); await settle();
+      button(watch, "配置模型").click(); await settle(); assert.equal(route, "providers");
+      update({ modelAvailable: true }); await settle();
+      assert.match(watch.textContent, /笔记标题和标签、对话主题和个人画像.*小 echo 会消耗点数/);
+      button(watch, "开启").click(); await settle(); assert.equal(watch.dataset.state, "loading");
+      assert.doesNotMatch(get(".echoink-life-footprint").textContent, /今年.*字/);
+      assert.equal(get(".echoink-life-persona-body").hidden, true);
+      assert.ok(get(".echoink-life-mood-dot.is-anxious"));
+      button(life, "修改").click(); get(".echoink-life-fix select").value = "calm"; button(life, "保存").click(); await settle();
+      assert.match(life.textContent, /这周偏平静。/); assert.ok(get(".echoink-life-mood-dot.is-calm"));
+      button(life, "撤销").click(); await settle(); assert.ok(get(".echoink-life-mood-dot.is-anxious"));
+      button(root, "说点什么").click();
+      const field = get(".ip-life-input"); assert.equal(document.activeElement, field);
+      input(field, "饭后散步"); button(root, "保存").click(); await settle();
+      assert.equal(field.value, "饭后散步"); assert.match(get(".ip-life-editor").textContent, /保留原文/);
+      button(root, "取消").click(); button(root, "继续编辑").click(); assert.equal(get(".ip-life-input").value, "饭后散步");
+      fail = false; button(root, "保存").click(); await settle();
+      assert.equal(saved, "饭后散步"); assert.equal(get('[role="dialog"]'), null); assert.match(notices.at(-1), /随记已保存/);
+      button(header, "工作").click(); assert.equal(work.hidden, false); assert.equal(life.hidden, true); assert.equal(page.footer.hidden, true);
+      document.dispatchEvent(new window.Event("visibilitychange")); assert.equal(insights, 2);
+      assert.deepEqual(errors, []);
+    } finally { shell.dispose(); root.remove(); delete window.IntersectionObserver; }
+    assert.equal(changed, undefined);
   });
   console.log(`${passed} iPhone page scenarios passed`);
 } finally { dom.window.close(); }

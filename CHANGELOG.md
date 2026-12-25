@@ -1,5 +1,57 @@
 # Changelog
 
+## 2.10.5 - 2026-12-25
+<!-- release-type: feat -->
+### 2.10.5 · 打开 Life，看看最近过得怎么样
+
+![EchoInk 2.10.5 打开 Life，看看最近过得怎么样](https://raw.githubusercontent.com/AKin-lvyifang/codex-echoink/2.10.5/assets/releases/echoink-agent-2.10.5-release.png)
+
+### 中文
+
+类型：新功能
+
+#### 更新内容
+
+- **一页看完近况。** Life 首页重新排过，从上到下依次是人生刻度和时间余量、今日关注和接下来、情绪与日记画像、作息与身体、财务状况、年度足迹。
+- **AI 帮你读懂这一周。** 开启日记整理或自动日记后，Life 可以根据记录总结一周的情绪和睡眠。比如“这周偏焦虑，主要来自交稿日提前。”点「依据」能看到原句，说得不对可以修改，也可以勾选「以后都这样理解」。
+- **随手记一句，自动整理成日记。** 打字或用输入法听写都行。开启自动日记后，EchoInk 会把当天的随记和对话整理成一段小结，直接写进日记。最多补写过去 7 天，不改你手写的内容。
+- **iPhone 也能用 Life。** 电脑和手机上接着聊的同一个会话，同一天只算一次。
+- **今日关注和财务状况需要 PRO 或 Max。** 这次新增的其他 Life 功能免费。
+
+#### 如何使用
+
+1. 打开「工作台 → Life」。电脑点「随记」，iPhone 点「说点什么」。自动日记默认关闭，需要时在 Life 设置中开启「每天自动写日记」。
+2. 今日关注默认关闭。看板会先列出要发送的资料，点「开启」后才会发给当前所选模型。要停用，电脑在「EchoInk 设置 → 通用 → 工作台 Life 模式 → Life 模式展示板块」取消勾选「今日关注」，iPhone 在「EchoInk 设置 → Life」关闭「每天挑选新闻」。
+3. 周结论、自动日记和今日关注使用当前所选模型。选择小 echo 会消耗点数，使用自备模型按所选服务的规则计费。
+
+#### 下载与升级
+
+在 Obsidian 的第三方插件页检查更新。手动升级时，从本页下载 `main.js`、`manifest.json` 和 `styles.css`，替换插件目录里的同名文件，保留 `data.json`。需要 Obsidian 1.11.4 或更新版本。
+
+### English
+
+**2.10.5 · Open Life to see how you’ve been doing**
+
+Type: New
+
+#### What's new
+
+- **See how things are going in one place.** The redesigned Life dashboard starts with your lifespan and time remaining, followed by Today’s picks, Up next, mood and journal persona, sleep and health, finances, and your activity this year.
+- **Look back on your week with AI.** Turn on journal organization or auto-journal to get weekly insights into your mood and sleep. For example, “You felt anxious this week, mostly because your deadline moved up.” Check the supporting excerpts, correct the interpretation, or select **Remember this interpretation**.
+- **Turn quick notes into a journal entry.** Type or use your keyboard’s dictation feature. With auto-journal on, EchoInk adds a summary of your quick notes and conversations directly to that day’s journal. It can catch up on the past seven days and leaves your own writing untouched.
+- **Life is now on iPhone.** Continue the same conversation across your computer and phone and it counts just once that day.
+- **Today’s picks and Finances require PRO or Max.** The other new Life features are free.
+
+#### How to use
+
+1. Open **Workbench → Life**. Select **Quick note** on desktop or **Say something** on iPhone. Auto-journal is off by default. Turn on **Daily auto-journal** in Life settings when you want to use it.
+2. **Today’s picks** is off by default. The card lists what will be shared. EchoInk sends those details to your selected model only after you select **Enable**. To stop recommendations on desktop, clear **Today’s picks** under **EchoInk settings → General → Workbench Life mode → Life sections**. On iPhone, turn off **Daily news picks** under **EchoInk settings → Life**.
+3. Weekly insights, auto-journal and Today’s picks use your selected model. Little Echo uses credits. If you bring your own model, your provider’s rates apply.
+
+#### Download and upgrade
+
+Check for updates in Obsidian’s Community plugins settings. To upgrade manually, download `main.js`, `manifest.json` and `styles.css` from this release and replace the matching files in your plugin folder. Keep `data.json`. Requires Obsidian 1.11.4 or later.
+
 ## 2.10.4 - 2026-12-22
 <!-- release-type: improve -->
 ### 2.10.4 · 挑笔记时看得更全

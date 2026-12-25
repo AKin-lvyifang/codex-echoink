@@ -132,6 +132,8 @@ function recordUnstartedCompanyWrite(task: MobileSession): void {
 
 /** Plugin-owned executions. Store remains the sole authority for durable task data. */
 export class MobileRuntime {
+  life?: Pick<import("../home/life/service").LifeService, "accept" | "syncSource" | "setConversationExcluded" | "isConversationExcluded" | "recordChange">;
+  get lifeBusy() { return this.runs.size > 0 || this.resumes.size > 0; }
   readonly composerSubmissions = new ComposerSubmissions<MobileComposerSnapshot, TaskDraft>();
   private readonly submissionScrollTargets = new Map<string, MobileSubmissionScrollTarget>();
   private submissionScrollSequence = 0;
@@ -827,6 +829,10 @@ ${context}${run.expertContext ? `\n${run.expertContext.prompt}` : ""}${run.resum
         if (task.draft === turn.text && JSON.stringify(task.draftContext) === JSON.stringify(run.draftContext)) task.draft = "";
       });
       run.accepted = true;
+      this.life?.accept({ conversationId: id, entryId: turn.id, at: turn.createdAt, text: turn.text,
+        automatic: !!(run.companyProgrammatic || run.companyApprovalKey || (run.resume && !this.composerSubmissions.records.has(turn.id))),
+        attachment: !!(turn.notePath || run.draftContext?.attachments.length),
+        forkOf: session.syncForkOf, prefillSource: run.newTaskDraft?.prefillSource });
       this.composerSubmissions.accept(turn.id, { turnId: turn.id });
       await run.expertContext?.recordConversation(); this.assertRun(run);
       this.reviews.delete(id); run.stage = "等待模型"; run.admission.resolve(); this.notify(id);

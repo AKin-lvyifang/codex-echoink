@@ -106,9 +106,14 @@ export function renderTabsView(host: CodexSessionHost): void {
 }
 
 export function openSessionMenuView(host: CodexSessionHost, event: MouseEvent, session: StoredSession): void {
+  const life = host.plugin.life;
+  const excluded = life?.isConversationExcluded(session.id);
   showSessionMenu(
     event,
     {
+      diaryExcluded: excluded,
+      onToggleDiary: life ? () => void life.setConversationExcluded(session.id, !excluded).catch(() =>
+        new Notice(conversationUiText(host.plugin.settings.settingsLanguage, "日记设置未保存", "Journal setting was not saved"))) : undefined,
       onRename: () => void host.renameSession(session),
       onArchive: () => void host.archiveSession(session.id),
       onResetCache: () => void resetSessionNativeCache(host, session),

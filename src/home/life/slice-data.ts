@@ -1,24 +1,21 @@
 import type CodexForObsidianPlugin from "../../main";
 import type { PersonalMemoryRecord } from "../../harness/memory/personal-memory-contracts";
-import { effectiveFinanceBudget } from "../../lifestyle/finance-budget";
-import { financeMonthTotals } from "../../lifestyle/finance-monthly";
 import { loadKnowledgeLifeCounts, type KnowledgeLifeWork } from "../knowledge-page-data";
 import { localTodoDate } from "../todo-completions";
 import { workbenchHasPro, workbenchProModuleEnabled } from "../workbench-module-lock";
 import type { LifeCopy } from "./controls";
 
-export const LIFE_SLICES = ["finance", "memory", "english-diary", "knowledge-base"] as const;
+export const LIFE_SLICES = ["memory", "english-diary", "knowledge-base"] as const;
 export type LifeSliceId = (typeof LIFE_SLICES)[number];
 export type SliceGate = "ready" | "locked" | "disabled";
 export interface SliceSummary {
   value?: string;
   detail?: string;
-  ratio?: number;
   state?: "partial" | "unconfigured";
 }
 
 export function lifeSliceGate(plugin: CodexForObsidianPlugin, id: LifeSliceId): SliceGate {
-  if (id !== "finance" && id !== "english-diary") return "ready";
+  if (id !== "english-diary") return "ready";
   if (!workbenchHasPro(plugin)) return "locked";
   return workbenchProModuleEnabled(plugin, id) ? "ready" : "disabled";
 }
@@ -46,17 +43,6 @@ export function currentMemoryCounts(records: readonly PersonalMemoryRecord[], mo
 export async function readLifeSlice(plugin: CodexForObsidianPlugin, id: LifeSliceId, now: Date, t: LifeCopy, work?: KnowledgeLifeWork): Promise<SliceSummary> {
   const month = localTodoDate(now).slice(0, 7);
   switch (id) {
-    case "finance": {
-      const { finance, store } = plugin.lifestyle;
-      const [snapshot, data] = await Promise.all([finance.ledger.readSnapshots({ notify: false }), store.readFresh()]);
-      if (finance.ledger.issues().length) return { state: "partial" };
-      const [total] = financeMonthTotals(snapshot.map(record => record.entry), [month], localTodoDate(now));
-      const budget = effectiveFinanceBudget(data, month)?.totalCents;
-      const currency = new Intl.NumberFormat(plugin.settings.settingsLanguage, { style: "currency", currency: "CNY", minimumFractionDigits: 0, maximumFractionDigits: 2 });
-      return { value: currency.format(total.spentCents / 100), ...(budget && budget > 0
-        ? { detail: currency.format(budget / 100), ratio: total.spentCents / budget }
-        : { detail: t("未设预算", "No budget set") }) };
-    }
     case "memory": {
       const { records } = await plugin.getEchoInkPersonalMemoryState();
       const { active, pinned, created } = currentMemoryCounts(records, month);

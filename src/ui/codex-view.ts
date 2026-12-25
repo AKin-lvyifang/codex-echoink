@@ -765,7 +765,8 @@ export class CodexView extends ItemView {
       inline ? { subtitle: `${agent.name} · ${inlineNoteName(inline.path)}`, status: inlineTaskStatus(inline, this.plugin.settings.settingsLanguage), state: inlineTaskState(inline) }
         : companyRouterWaiting(this.plugin, entry.conversationId) ? { subtitle: agent.name, status: this.taskText("等你回应", "Waiting for you"), state: "waiting" } : undefined, {
         export: async () => exportDesktopRunReport(this.app, this.plugin.getVaultPath(), await this.plugin.captureRunReport(entry.conversationId), this.plugin.settings.settingsLanguage === "en"),
-        report: () => this.plugin.openRunReport(entry.conversationId)
+        report: () => this.plugin.openRunReport(entry.conversationId),
+        life: inline ? undefined : this.plugin.life
       });
     else {
       disposeOriginControls(this.taskDetailHeaderEl!); this.taskDetailHeaderEl!.empty();

@@ -1,3 +1,4 @@
+import { userJournal } from "../diary-organizer/journal-sections";
 import { TFile, type App } from "obsidian";
 import { existingNativeJournalPath, nativeJournalPathForDate, readNativeJournalContext, readNativeJournalSettings } from "./native-journal";
 import type { KnowledgeFolderBindings } from "../knowledge-base/folder-bindings";
@@ -8,7 +9,7 @@ const imageExtension = /\.(?:avif|bmp|gif|jpe?g|png|svg|webp)$/iu;
 
 /** YAML, empty headings and comments alone are never journal content. */
 export function journalContentLines(content: string, keepHeadings = false): string[] {
-  return content.replace(/^\uFEFF/u, "").replace(/\r\n?/gu, "\n")
+  return userJournal(content).replace(/^\uFEFF/u, "").replace(/\r\n?/gu, "\n")
     .replace(/^---\n[\s\S]*?\n(?:---|\.\.\.)[ \t]*(?:\n|$)/u, "")
     .replace(/<!--[\s\S]*?-->/gu, "")
     .split("\n").map(line => line.trim())

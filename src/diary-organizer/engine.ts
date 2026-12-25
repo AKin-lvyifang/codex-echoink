@@ -1,3 +1,4 @@
+import { CORRECTION_GUIDANCE } from "../home/life/prompts";
 import { redactDecisionText } from "../security/local-secrets";
 import { diaryLifeEvidence, isDiaryMood, type DiaryMood } from "./life-extraction";
 import { CAUSE } from "../core/error-copy";
@@ -73,7 +74,7 @@ export class DiaryOrganizerEngine {
 
   getLifeEvidence(since: string, until: string) {
     return this.state.documents.flatMap(doc => doc.life && doc.date >= since && doc.date <= until
-      ? [{ id: doc.id, path: doc.path, date: doc.date, life: structuredClone(doc.life) }] : []);
+      ? [{ id: doc.id, path: doc.path, date: doc.date, updatedAt: doc.lifeUpdatedAt ?? doc.lastAttemptAt ?? doc.firstSeenAt, life: structuredClone(doc.life) }] : []);
   }
 
   correctMood(id: string, kind: DiaryMood): Promise<void> {
@@ -82,7 +83,9 @@ export class DiaryOrganizerEngine {
       const previous = doc?.life;
       if (!this.ports.isEnabled() || !doc || !previous?.mood || !isDiaryMood(kind)) throw new Error("情绪记录已不可用。");
       doc.life = { ...previous, mood: { ...previous.mood, kind, corrected: true } };
-      try { await this.save(); } catch (error) { doc.life = previous; throw error; }
+      const previousTime = doc.lifeUpdatedAt;
+      doc.lifeUpdatedAt = this.now();
+      try { await this.save(); } catch (error) { doc.life = previous; doc.lifeUpdatedAt = previousTime; throw error; }
     });
   }
 
@@ -215,7 +218,9 @@ export class DiaryOrganizerEngine {
     const todos = await this.ports.readTodoSnapshot();
     doc.truncated = content.length > this.options.maxDiaryChars;
     const modelContent = content.slice(0, this.options.maxDiaryChars);
-    const response = parseDiaryJson(await this.model("extract", extractionPrompt({ content: modelContent, date: doc.date, truncated: doc.truncated, financeEnabled, finance })));
+    const examples = this.ports.correctionExamples?.().slice(-20) ?? [];
+    const guidance = examples.length ? CORRECTION_GUIDANCE + JSON.stringify(examples) + "\n" : "";
+    const response = parseDiaryJson(await this.model("extract", guidance + extractionPrompt({ content: modelContent, date: doc.date, truncated: doc.truncated, financeEnabled, finance })));
     const life = diaryLifeEvidence(response, modelContent);
     const extraction = validateDiaryExtraction(response);
     const candidates = extraction.candidates.filter(candidate => financeEnabled || candidate.type === "todo");
@@ -305,6 +310,7 @@ export class DiaryOrganizerEngine {
     if (!await this.sourceUnchanged(doc, content)) return;
     if (doc.life?.mood?.corrected) life.mood = doc.life.mood;
     doc.life = life;
+    doc.lifeUpdatedAt = this.now();
     doc.financePending = !financeEnabled;
     if (extraction.incomplete) {
       // Keep successful writes and review entries. Unreadable candidates retry

@@ -19,6 +19,8 @@ export interface HomeVaultFileRecord {
   mtime: number;
   ctime?: number;
   journalDate?: string;
+  autoOnly?: boolean;
+  jotCount?: number;
   firstImagePath?: string;
   firstImageUrl?: string;
 }

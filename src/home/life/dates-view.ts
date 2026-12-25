@@ -4,11 +4,16 @@ import { createOriginCheck, createOriginInput, disposeOriginControls } from "../
 import { setAmicroButtonPending } from "../../settings/amicro-buttons";
 import { localTodoDate, validTodoDate } from "../todo-completions";
 import { calendarTime, lifeAge } from "./calendar";
-import { lifeButton, lifeCopy, lifeHeading, type LifeCopy } from "./controls";
+import { lifeButton, lifeCopy, lifeHeading, lifeAction, type LifeCopy } from "./controls";
 import { importantDaysFromToday } from "./important-days";
 import { lifeSegments } from "./segments";
-import { normalizeLifeSettings, validExpectedAge, type ImportantDay, type LifeSettings } from "./settings";
-import { saveLifeSettings } from "./settings-section";
+import { normalizeLifeSettings, validExpectedAge, validRetirementAge, type ImportantDay, type LifeSettings } from "./settings";
+import { saveLifeSettings } from "./save-settings";
+
+interface LifeDatesPort {
+  language: string;
+  saveLifeSettings?: (settings: LifeSettings) => Promise<void>;
+}
 
 export class LifeDatesView {
   private readonly t: LifeCopy;
@@ -26,8 +31,8 @@ export class LifeDatesView {
   private editingBirth = false;
   private curve: "calendar" | "perception" = "calendar";
 
-  constructor(private readonly root: HTMLElement, private readonly plugin: CodexForObsidianPlugin, private readonly dayChanged: () => void) {
-    this.t = lifeCopy(plugin.settings.settingsLanguage);
+  constructor(private readonly root: HTMLElement, private readonly plugin: CodexForObsidianPlugin | LifeDatesPort, private readonly dayChanged: () => void) {
+    this.t = lifeCopy("language" in plugin ? plugin.language : plugin.settings.settingsLanguage);
     this.age = root.createDiv({ cls: "echoink-life-age" });
     const dates = root.createDiv({ cls: "echoink-life-periods" });
     const ranges = dates.createDiv({ cls: "echoink-life-ranges" });
@@ -45,10 +50,24 @@ export class LifeDatesView {
       if (this.datesForm.hidden) this.openDateForm(add);
       else this.closeForm(this.datesForm, add);
     }, "tertiary", "plus");
+    add.hidden = !this.canEdit;
     add.setAttribute("aria-expanded", "false");
     this.days = important.createDiv({ cls: "echoink-life-day-list", attr: { "aria-live": "polite" } });
     this.datesForm = important.createDiv({ cls: "echoink-life-inline" });
     this.datesForm.hidden = true;
+  }
+
+  private get canEdit() { return !("language" in this.plugin) || !!this.plugin.saveLifeSettings; }
+
+  private async save(change: (current: LifeSettings) => LifeSettings) {
+    if ("language" in this.plugin) {
+      const updated = change(this.settings!);
+      await this.plugin.saveLifeSettings!(updated);
+      this.settings = updated;
+    } else {
+      await saveLifeSettings(this.plugin, change);
+      this.settings = this.plugin.settings.workbenchLife;
+    }
   }
 
   show(active: boolean, settings: LifeSettings): void {
@@ -140,7 +159,7 @@ export class LifeDatesView {
       const empty = this.age.createDiv({ cls: "echoink-life-empty" });
       empty.createEl("strong", { text: this.t("暂无人生刻度", "No lifespan yet") });
       empty.createDiv({ cls: "wb-secondary", text: this.t("填写出生日期后显示人生刻度与余量。", "Set a birth date to show your lifespan and remaining time.") });
-      lifeButton(empty, this.t("填写出生日期", "Set birth date"), () => this.openBirthForm(), "secondary");
+      if (this.canEdit) lifeButton(empty, this.t("填写出生日期", "Set birth date"), () => this.openBirthForm(), "secondary");
       return;
     }
     const top = this.age.createDiv({ cls: "echoink-life-heading echoink-life-age-heading" });
@@ -162,6 +181,7 @@ export class LifeDatesView {
     main.createDiv({ cls: "wb-secondary echoink-life-age-meta", text: elapsed + perception });
     this.chart = this.age.createDiv({ cls: "echoink-life-age-chart" });
     this.renderChart(settings, age);
+    if (settings.retirementAge === null && this.canEdit) this.retirementPrompt();
     const { yearProgress, yearLeft } = calendarTime(now);
     const numbers = this.age.createDiv({ cls: "echoink-life-figures" });
     const unit = this.t("天", "d");
@@ -175,6 +195,36 @@ export class LifeDatesView {
       item.createSpan({ cls: "wb-secondary", text: label });
       item.createEl("strong", { text: value }).createEl("small", { text: suffix });
     }
+  }
+
+  private retirementPrompt() {
+    const line = this.age.createDiv({ cls: "echoink-life-inline echoink-life-retirement" });
+    const label = line.createSpan({ text: this.t("退休年龄未填写", "Retirement age not set") });
+    const edit = lifeButton(line, this.t("填写", "Set"), () => {
+      label.hidden = edit.hidden = true;
+      form.hidden = false;
+      input.focus();
+    }, "tertiary", "chevron-right");
+    const form = line.createDiv({ cls: "echoink-life-inline" });
+    form.hidden = true;
+    const name = this.t("退休年龄", "Retirement age");
+    form.createSpan({ text: name });
+    const input = createOriginInput(form, { cls: "echoink-life-age-field", type: "number", attr: { min: 1, max: 150, step: 1, "aria-label": name } });
+    input.required = true;
+    const cancel = lifeButton(form, this.t("取消", "Cancel"), () => {
+      form.hidden = true;
+      label.hidden = edit.hidden = false;
+      edit.focus();
+    });
+    const save = lifeButton(form, this.t("保存", "Save"), () => lifeAction(save, this.t, async () => {
+      const retirementAge = input.valueAsNumber;
+      if (!validRetirementAge(retirementAge)) { input.reportValidity(); return; }
+      cancel.disabled = input.disabled = true;
+      try {
+        await this.save(state => ({ ...state, retirementAge }));
+        this.refreshDate(new Date());
+      } finally { cancel.disabled = input.disabled = false; }
+    }), "primary");
   }
 
   private renderChart(settings: LifeSettings, age: NonNullable<ReturnType<typeof lifeAge>>): void {
@@ -270,7 +320,7 @@ export class LifeDatesView {
       const expectedAge = expected.valueAsNumber;
       if (!validExpectedAge(expectedAge)) { error.setText(this.t("预计年龄请输入 2 到 150 岁。", "Enter a lifespan from 2 to 150 years.")); return; }
       save.disabled = cancel.disabled = true; setAmicroButtonPending(save, true);
-      try { await saveLifeSettings(this.plugin, state => ({ ...state, birthDate, expectedAge })); this.settings = this.plugin.settings.workbenchLife; close(); }
+      try { await this.save(state => ({ ...state, birthDate, expectedAge })); close(); }
       catch { error.setText(this.t("出生日期未能保存。请重试。", "Birth date could not be saved. Try again.")); }
       finally { save.disabled = cancel.disabled = false; setAmicroButtonPending(save, false); }
     }, "primary");
@@ -302,8 +352,7 @@ export class LifeDatesView {
       trigger.disabled = cancel.disabled = save.disabled = true; setAmicroButtonPending(save, true);
       const day = { id: crypto.randomUUID(), date: date.value, name: name.value.trim(), annually: annually.checked, updatedAt: Date.now() };
       try {
-        await saveLifeSettings(this.plugin, state => ({ ...state, days: [...state.days, day] }));
-        this.settings = this.plugin.settings.workbenchLife;
+        await this.save(state => ({ ...state, days: [...state.days, day] }));
         this.renderImportantDays(new Date());
         this.closeForm(form, trigger);
       }
@@ -325,14 +374,14 @@ export class LifeDatesView {
       row.createEl("time", { cls: "wb-secondary", text: day.next.slice(5), attr: { datetime: day.next, "aria-label": day.next } });
       row.createEl("strong", { cls: day.offset < 0 ? "is-past" : "", text: day.offset === 0 ? this.t("今天", "Today") : day.offset < 0
         ? this.t(`已 ${-day.offset} 天`, `${-day.offset} d ago`) : this.t(`${day.offset} 天后`, `In ${day.offset} d`) });
+      if ("language" in this.plugin) continue;
       const remove = row.createEl("button", { cls: "clickable-icon echoink-life-day-remove", attr: { type: "button", "aria-label": this.t(`删除${day.name}`, `Remove ${day.name}`) } });
       setIcon(remove, "trash-2");
       remove.onclick = async () => {
         remove.disabled = true;
         try {
-          await saveLifeSettings(this.plugin, state => ({ ...state, days: state.days.map(entry => entry.id === day.id
+          await this.save(state => ({ ...state, days: state.days.map(entry => entry.id === day.id
             ? { id: entry.id, updatedAt: Math.max(Date.now(), entry.updatedAt + 1), deleted: true } : entry) }));
-          this.settings = this.plugin.settings.workbenchLife;
           this.renderImportantDays(new Date());
         } catch {
           new Notice(this.t("重要日子未能删除。请重试。", "Important date could not be removed. Try again."));

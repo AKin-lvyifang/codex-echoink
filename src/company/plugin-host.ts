@@ -1,3 +1,4 @@
+import { piEntryIdFromProjectedMessageId } from "../harness/pi-native/pi-chat-ui-projector";
 import { CAUSE } from "../core/error-copy";
 import { getModuleOwner } from "../agents/registry";
 import { MarkdownView, Notice } from "obsidian";
@@ -98,7 +99,7 @@ export async function startCompanyService(plugin: CodexForObsidianPlugin): Promi
     const file = path.join(pluginDataDir(plugin.getVaultPath(), plugin.getPluginDataDirName()), "pi-agent-product-v1", "company.v1.json");
     // The device id lives in Obsidian's per-Vault local storage, never in a file a sync tool would carry.
     let deviceId: string | undefined;
-    try { deviceId = await resolveDesktopSyncDeviceId(plugin.app); plugin.syncDeviceId = deviceId; }
+    try { deviceId = plugin.syncDeviceId ?? await resolveDesktopSyncDeviceId(plugin.app); plugin.syncDeviceId = deviceId; }
     catch (error) { console.error("EchoInk sync device id unavailable", error); }
     const service = new CompanyService(new CompanyStore(file), createCompanyHost(plugin, deviceId));
     plugin.companyService = service;
@@ -195,7 +196,7 @@ const EARLY_SAVE_MS = 500;
 function startCloudSync(plugin: CodexForObsidianPlugin, deviceId: string, deviceName: string): void {
   // EchoInk cloud sync rides on the same device id and folder; it only runs once the user turned it on with their password.
   const cloud = createCloudSyncController({ app: plugin.app, pluginDir: plugin.manifest.dir ?? `${plugin.app.vault.configDir}/plugins/${plugin.manifest.id}`, deviceId, deviceKind: "desktop", defaultDeviceName: deviceName,
-    account: () => plugin.accountService, settings: () => plugin.settings.cloudSync, saveSettings: () => plugin.saveSettings(true), onLocalWrite: path => { plugin.lifeDeviceMirror?.note(path); plugin.notifyHomeSurfacesChanged(); } });
+    account: () => plugin.accountService, settings: () => plugin.settings.cloudSync, saveSettings: () => plugin.saveSettings(true), onLocalWrite: path => { plugin.life?.note(path); plugin.lifeDeviceMirror?.note(path); plugin.notifyHomeSurfacesChanged(); } });
   plugin.cloudSync = cloud;
   // The workbench can mount before company/cloud initialization finishes.
   plugin.notifyHomeSurfacesChanged();
@@ -222,7 +223,12 @@ async function readDesktopConversation(plugin: CodexForObsidianPlugin, id: strin
   const entry = await plugin.readPiConversationCatalogEntry(id);
   if (!entry || entry.status === "deleted") return null;
   const projection = await plugin.readPiConversationProjection(id);
-  const messages = neutralFromChatMessages(projection.messages, entry.updatedAt);
+  const sources = plugin.life?.syncSource(id);
+  const messages = neutralFromChatMessages(projection.messages, entry.updatedAt).map(message => {
+    const ref = message.role === "user" && piEntryIdFromProjectedMessageId(message.id);
+    const lifeAt = ref && sources?.get(ref);
+    return lifeAt ? { ...message, lifeAt } : message;
+  });
   if (!messages.some(message => message.role === "user")) return null;
   const fork = entry.syncForkOf ? entry.syncForkOf.split(":") : null;
   return { id, title: entry.title, agentId: entry.agentId ?? GENERAL_ASSISTANT_ID, status: entry.status, createdAt: entry.createdAt, updatedAt: entry.updatedAt, messages,

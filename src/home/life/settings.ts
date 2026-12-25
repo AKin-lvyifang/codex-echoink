@@ -1,7 +1,7 @@
 import { validTodoDate } from "../todo-completions";
 
 export type LifeMode = "work" | "life";
-export const LIFE_SECTIONS = ["followups", "persona", "writing", "footprint", "slices"] as const;
+export const LIFE_SECTIONS = ["watch", "followups", "persona", "writing", "finance", "footprint", "slices"] as const;
 export type LifeSection = (typeof LIFE_SECTIONS)[number];
 export type LifeProfileKey = "birthDate" | "expectedAge" | "retirementAge";
 export type ImportantDay = { id: string; date: string; name: string; annually: boolean; updatedAt: number };
@@ -9,6 +9,7 @@ export type LifeDay = ImportantDay | { id: string; updatedAt: number; deleted: t
 export const LIFE_PROFILE_KEYS = ["birthDate", "expectedAge", "retirementAge"] as const;
 export interface LifeSettings {
   defaultMode: LifeMode;
+  watchEnabled: boolean;
   birthDate: string;
   expectedAge: number;
   retirementAge: number | null;
@@ -40,17 +41,24 @@ export function lifeDays(input: unknown): LifeDay[] {
   return days;
 }
 
+export function normalizeRetirementAge(age: unknown, stamp: number): number | null {
+  return typeof age === "number" && validRetirementAge(age) && (age !== 65 || stamp > 0) ? age : null;
+}
+
 export function normalizeLifeSettings(input?: unknown): LifeSettings {
   const stored = (input ?? {}) as Partial<LifeSettings>;
   const stamp = (key: LifeProfileKey) => validLifeStamp(stored.profileUpdatedAt?.[key]) ? stored.profileUpdatedAt[key] : 0;
   return {
     defaultMode: stored.defaultMode === "life" ? "life" : "work",
+    watchEnabled: stored.watchEnabled === true,
     birthDate: validTodoDate(stored.birthDate) ? stored.birthDate : "",
     expectedAge: validExpectedAge(stored.expectedAge ?? NaN) ? stored.expectedAge! : 80,
-    retirementAge: stored.retirementAge === null || validRetirementAge(stored.retirementAge ?? NaN) ? stored.retirementAge! : 65,
+    retirementAge: normalizeRetirementAge(stored.retirementAge, stamp("retirementAge")),
     profileUpdatedAt: { birthDate: stamp("birthDate"), expectedAge: stamp("expectedAge"), retirementAge: stamp("retirementAge") },
     days: lifeDays(stored.days),
     sections: {
+      watch: stored.sections?.watch !== false,
+      finance: stored.sections?.finance !== false,
       followups: stored.sections?.followups !== false,
       persona: stored.sections?.persona !== false,
       writing: stored.sections?.writing !== false,

@@ -8,6 +8,20 @@ import { PersonalMemoryRecallHarness, serializeRecallBlocks } from "../harness/m
 import { withPersonalMemoryFixture } from "./personal-memory-fixture";
 
 export async function runPersonalMemoryCorrectionTests(): Promise<void> {
+  await withPersonalMemoryFixture(async ({ repository, reopen }) => {
+    const receipt = await repository.saveLifePreference("fix-1", "类似表达按专注理解", true);
+    assert.ok(receipt);
+    assert.equal(await repository.saveLifePreference("fix-2", receipt.content, true), null);
+    const reloaded = await reopen();
+    await reloaded.undoLifePreference(receipt);
+    assert.ok((await reloaded.readUserControlState()).forgottenIds.includes(receipt.id));
+    const learned = await reloaded.saveLifePreference("fix-3", "类似表达按疲惫理解", false);
+    assert.ok(learned);
+    const corrected = await reloaded.supersedeFromUserCorrection({ targetId: learned.id, title: "我的偏好", content: "我自己改了",
+      recallWhen: "理解我的偏好时", reason: "用户自行修改", expectedRevision: learned.revision });
+    await reloaded.undoLifePreference(learned);
+    assert.ok((await reloaded.readUserControlState()).records.some(row => row.id === corrected.record?.id && row.status === "current"));
+  });
   assertStrictCorrectionPreviewParsing();
   await assertProviderFailuresAndInvalidOutputWriteNothing();
   await assertExternalCancellationPropagatesAndWritesNothing();

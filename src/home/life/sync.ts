@@ -1,7 +1,7 @@
 import { listFolderNames, readJsonIfPresent, writeJsonVerified, type SyncFs } from "../../sync/fs";
 import { SYNC_DEVICES_DIR, SYNC_ROOT } from "../../sync/types";
 import { validTodoDate } from "../todo-completions";
-import { LIFE_PROFILE_KEYS, lifeDays, validExpectedAge, validLifeStamp, validRetirementAge, type LifeDay, type LifeSettings } from "./settings";
+import { LIFE_PROFILE_KEYS, lifeDays, normalizeRetirementAge, validExpectedAge, validLifeStamp, validRetirementAge, type LifeDay, type LifeSettings } from "./settings";
 
 type Mirror = Pick<LifeSettings, "birthDate" | "expectedAge" | "retirementAge" | "profileUpdatedAt" | "days">;
 const fileName = "life.json";
@@ -39,7 +39,7 @@ export function mergeLifeSettings(current: LifeSettings, incoming: readonly Mirr
     const updated = profile.profileUpdatedAt[key], prior = next.profileUpdatedAt[key];
     if (updated < prior) return;
     if (updated === prior) {
-      const defaults = { birthDate: "", expectedAge: 80, retirementAge: 65 };
+      const defaults = { birthDate: "", expectedAge: 80, retirementAge: null };
       if (!updated && profile[key] === defaults[key] && next[key] !== defaults[key]) return;
       if ((updated || next[key] !== defaults[key]) && canonical(profile[key]) <= canonical(next[key])) return;
     }
@@ -48,7 +48,8 @@ export function mergeLifeSettings(current: LifeSettings, incoming: readonly Mirr
   };
   for (const day of current.days) mergeDay(day);
   for (const remote of incoming) {
-    for (const key of LIFE_PROFILE_KEYS) mergeProfile(key, remote);
+    const profile = { ...remote, retirementAge: normalizeRetirementAge(remote.retirementAge, remote.profileUpdatedAt.retirementAge) };
+    for (const key of LIFE_PROFILE_KEYS) mergeProfile(key, profile);
     for (const day of remote.days) mergeDay(day);
   }
   next.days = [...days.values()].sort((a, b) => a.id.localeCompare(b.id));

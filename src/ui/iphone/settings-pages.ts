@@ -20,13 +20,14 @@ import { IPhoneAccountPages } from "./account-pages";
 import { IPhoneAgentSettingsPages } from "./agent-settings-pages";
 import { IPhoneCapabilityPages } from "./capability-pages";
 import { IPhoneModelPages } from "./model-pages";
+import { renderLifeSettings } from "./life-settings";
 import type { IPhonePageContext } from "./workbench-contract";
 import { iphoneElement as el, iphoneIcon } from "./workbench-elements";
 import { pushSettingsPage, settingsBody, settingsBrand, settingsError, settingsGroup, settingsRow, settingsSelect, settingsSwitch, settingsField, settingsButton } from "./settings-elements";
 
 export const IPHONE_SETTINGS_CATEGORIES = [
   ["general", "settings", "通用"], ["model", "key-round", "模型"], ["agent", "bot", "Agent"], ["memory", "brain", "记忆"],
-  ["caps", "layout-list", "能力"], ["mods", "blocks", "模块"], ["account", "feather", "账号与会员"]
+  ["caps", "layout-list", "能力"], ["mods", "blocks", "模块"], ["life", "compass", "Life"], ["account", "feather", "账号与会员"]
 ] as const;
 type Category = typeof IPHONE_SETTINGS_CATEGORIES[number][0];
 
@@ -68,6 +69,7 @@ export class IPhoneSettingsPages {
           if (icon === "blocks") row.querySelector(".ip-icon")?.replaceChildren(createStaticSettingsTabIcon(ctx.document, "blocks"));
         }
       } else if (category === "mods") this.modules(body);
+      else if (category === "life") void renderLifeSettings(ctx, body);
     });
     await pushSettingsPage(ctx, page);
   }

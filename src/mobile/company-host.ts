@@ -215,16 +215,22 @@ async function startMobileCompanySync(sync: MobileCompanySyncInput, service: Com
   requests.start();
   const exporter = new SyncConversationExporter({ fs: sync.fs, device,
     list: () => Promise.resolve(store.state.sessions.map(session => ({ id: session.id, updatedAt: session.updatedAt }))),
-    read: id => Promise.resolve(readMobileConversation(store, id)), onError: error => console.error("EchoInk conversation sync could not export", error) });
+    read: id => Promise.resolve(readMobileConversation(store, id, runtime)), onError: error => console.error("EchoInk conversation sync could not export", error) });
   const stopExports = runtime.onTurnSettled(id => { void exporter.exportOne(id); });
   void exporter.migrate().catch(error => console.error("EchoInk conversation sync migration failed", error));
   return { overview, requests, dispose: () => { stopExports(); mirror.stop(); requests.stop(); overview.stop(); } };
 }
 
-function readMobileConversation(store: MobileStore, id: string): SyncConversationSource | null {
+function readMobileConversation(store: MobileStore, id: string, runtime: MobileRuntime): SyncConversationSource | null {
   const session = store.getSession(id);
   if (!session) return null;
-  const messages = neutralFromAgentMessages(session.messages, session.updatedAt);
+  const sources = runtime.life?.syncSource(id);
+  const byIndex = new Map(session.runs?.map(run => [run.userMessageIndex, run.id]));
+  const messages = neutralFromAgentMessages(session.messages, session.updatedAt).map(message => {
+    const ref = message.role === "user" && byIndex.get(Number(message.id.split("-")[1]));
+    const lifeAt = ref && sources?.get(ref);
+    return lifeAt ? { ...message, lifeAt } : message;
+  });
   if (!messages.some(message => message.role === "user")) return null;
   const fork = session.syncForkOf ? session.syncForkOf.split(":") : null;
   return { id, title: session.title, agentId: session.agentId, status: session.archivedAt ? "archived" : "active", createdAt: messages[0]?.at ?? session.updatedAt, updatedAt: session.updatedAt, messages,

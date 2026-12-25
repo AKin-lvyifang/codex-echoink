@@ -1,3 +1,4 @@
+import { userJournal } from "../diary-organizer/journal-sections";
 import { TFile, TFolder, type TAbstractFile } from "obsidian";
 import { getDecisionClient } from "../membership/decision-client";
 import type CodexForObsidianPlugin from "../main";
@@ -48,7 +49,9 @@ export class DiaryOrganizerService {
     const finance = plugin.lifestyle.finance;
     const readDiary = async (path: string) => {
       const source = app.vault.getAbstractFileByPath(path);
-      return source instanceof TFile ? app.vault.read(source) : null;
+      if (!(source instanceof TFile)) return null;
+      const raw = await app.vault.read(source), content = userJournal(raw);
+      return content === "" && raw !== content ? null : content;
     };
     const guard = () => this.assertEnabled();
     this.ports = {
@@ -58,7 +61,7 @@ export class DiaryOrganizerService {
       readDiary,
       isEnabled: () => !this.disposed && plugin.settings.diaryOrganizerEnabled,
       hasFinanceAccess: () => plugin.settings.lifestyle.finance.enabled && hasProPluginAccess(plugin.accountService ?? unavailableCapabilityAccess),
-      isBusy: () => plugin.diaryOrganizerBusy(),
+      isBusy: () => plugin.diaryOrganizerBusy() || !!plugin.life?.diaryBusy,
       generateText: request => plugin.generateDiaryOrganizerText(request.system, request.prompt, request.signal),
       decideDiary: async request => await getDecisionClient()?.judgeDiary(request) ?? null,
       readFinanceSnapshot: async () => {
@@ -102,7 +105,8 @@ export class DiaryOrganizerService {
         const result = await plugin.getTodoStore().undoFromDiary(record.diaryEntryId, version, false, guard);
         return { deleted: result.removed };
       },
-      now, onChange: () => this.requestHomeRefresh(),
+      correctionExamples: () => plugin.life?.correctionExamples() ?? [],
+      now, onChange: () => { this.plugin.life?.schedule(); this.requestHomeRefresh(); },
       log: (message, error) => console.warn(`EchoInk journal organizer: ${message}`, error instanceof Error ? error.message : "")
     };
     this.engine = new DiaryOrganizerEngine(this.ports, options);
@@ -171,6 +175,7 @@ export class DiaryOrganizerService {
     catch (error) { this.plugin.settings.diaryOrganizerEnabled = previous; throw error; }
     if (this.disposed) return;
     if (enabled) await this.engine.enable();
+    this.plugin.life?.schedule();
     this.requestHomeRefresh();
   }
   dispose(): void {

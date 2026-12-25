@@ -105,6 +105,8 @@ export interface ModelMenuCallbacks {
 }
 
 export interface SessionMenuCallbacks {
+  diaryExcluded?: boolean;
+  onToggleDiary?: () => void;
   onRename?: () => void;
   onArchive?: () => void;
   onResetCache?: () => void;
@@ -330,6 +332,8 @@ export function openSessionMenu(
       .setIcon("pencil")
       .onClick(callbacks.onRename!)
   );
+  add(callbacks.onToggleDiary, callbacks.diaryExcluded ? "允许写入自动日记" : "不写入自动日记",
+    callbacks.diaryExcluded ? "Include in automatic journal" : "Exclude from automatic journal", "book-open");
   if (callbacks.onArchive) menu.addItem((item) =>
     item
       .setTitle(conversationUiText(language, options.task ? "归档任务" : "归档会话", options.task ? "Archive task" : "Archive conversation"))

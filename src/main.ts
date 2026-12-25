@@ -1,3 +1,6 @@
+import { pendingDiaryWrite } from "./diary-organizer/journal-writer";
+import { desktopLifeService } from "./plugin/life-service";
+import { resolveDesktopSyncDeviceId } from "./sync/device-id";
 import { WorkbenchNotices } from "./membership/workbench-notices";
 import { registerStylesheetCheck } from "./ui/stylesheet-check";
 import { setXiaoechoLanguageProbe } from "./membership/xiaoecho-catalog";
@@ -407,6 +410,7 @@ export default class CodexForObsidianPlugin extends Plugin {
   syncRequests: SyncRequestService | null = null;
   /** EchoInk cloud sync (Max/PRO); null until the company service starts or when the device id is unavailable. */
   cloudSync: CloudSyncController | null = null;
+  life?: ReturnType<typeof desktopLifeService>;
   lifeDeviceMirror: LifeDeviceMirror | null = null;
   private personalMemoryCorrection: PersonalMemoryCorrectionService | null = null;
   private readonly productActivity = new ProductActivityGate();
@@ -439,7 +443,7 @@ export default class CodexForObsidianPlugin extends Plugin {
     runErrors.reset(() => ({ secrets: configuredReportSecrets(this.settings ?? {}), vaultPath: this.getVaultPath(), homePath: reportHome() }));
     this.registerEvent(this.app.workspace.on("quit", tasks => {
       this.applicationQuitObserved = true;
-      tasks.add(async () => { await this.conversationRunService?.dispose("app_closed"); });
+      tasks.add(async () => { await this.conversationRunService?.dispose("app_closed"); await this.life?.flush(); });
     }));
     const enabledAfterLayoutReady = this.app.workspace.layoutReady;
     const dataRoot = await preparePluginDataRoot(this.getVaultPath(), this.manifest, this.app.vault.configDir);
@@ -481,6 +485,10 @@ export default class CodexForObsidianPlugin extends Plugin {
       console.error("EchoInk local usage statistics could not initialize", error);
     }
     // Started once the workspace is ready, so Catalog and runtime exist before queued company work resumes.
+    if (Platform.isDesktopApp) {
+      try { this.syncDeviceId = await resolveDesktopSyncDeviceId(this.app); }
+      catch { console.warn("EchoInk Life device sync unavailable"); }
+    }
     if (Platform.isDesktopApp) this.app.workspace.onLayoutReady(() => { void (this.companyServiceFlight ??= startCompanyService(this)).then(service => {
       this.companyService = service; this.notifyHomeSurfacesChanged();
       // Project cards show live progress; a short debounce keeps a burst of reports to one redraw.
@@ -526,13 +534,17 @@ export default class CodexForObsidianPlugin extends Plugin {
       const activity = this.homeActivity;
       if (!activity) return;
       this.register(subscribeVaultFileChanges(this.app.vault, event => {
+        this.life?.note(event.path);
         if (event.kind === "rename") activity.rename(event.oldPath, event.path, event.isFile);
         else if (event.kind === "delete") activity.delete(event.path, event.isFile);
-        else if (event.isFile) activity.record(event.path, event.kind === "create" ? "created" : "modified");
+        else if (event.isFile) {
+          const record = () => activity.record(event.path, event.kind === "create" ? "created" : "modified");
+          if (this.life) this.life.recordChange(event.path, record); else record();
+        }
       }));
       this.registerEvent(this.app.workspace.on("file-open", (file) => activity.open(file?.path ?? null)));
       this.registerEvent(this.app.workspace.on("editor-change", (_editor, context) => {
-        if (context.file) activity.touch(context.file.path);
+        if (context.file && !pendingDiaryWrite(this.app, context.file.path)) activity.touch(context.file.path);
       }));
       activity.restoreOpen(this.app.workspace.getActiveFile()?.path ?? null);
     });
@@ -586,6 +598,15 @@ export default class CodexForObsidianPlugin extends Plugin {
     if (Platform.isDesktopApp) {
       this.diaryOrganizer = new DiaryOrganizerService(this);
       await this.diaryOrganizer.initialize();
+      const directory = path.relative(this.getVaultPath(), pluginDataDir(this.getVaultPath(), this.getPluginDataDirName())).replace(/\\/gu, "/");
+      this.life = desktopLifeService(this, this.syncDeviceId ?? "local", directory, () => this.ensurePiLocalData());
+      this.app.workspace.onLayoutReady(() => {
+        void this.life?.start();
+        // A restored workbench can mount before the desktop service is available.
+        if (this.settings.workbenchLife.defaultMode === "life") this.notifyHomeSurfacesChanged();
+      });
+      this.registerDomEvent(window, "focus", () => this.life?.schedule());
+      this.registerDomEvent(document, "visibilitychange", () => this.life?.visibility(document.visibilityState === "visible"));
     }
     registerStylesheetCheck(this, this.settings.settingsLanguage);
   }
@@ -594,6 +615,7 @@ export default class CodexForObsidianPlugin extends Plugin {
     releaseReactHostEvents();
     this.reportLogin.dispose();
     this.disposeEchoInkMcp();
+    void this.life?.dispose(); this.life = undefined;
     this.diaryOrganizer?.dispose();
     this.diaryOrganizer = null;
     // Stop notifications synchronously, before the async service shutdown.
@@ -2542,6 +2564,7 @@ export default class CodexForObsidianPlugin extends Plugin {
   }
   async saveSettings(force = false, options: SettingsSaveOptions = {}): Promise<void> {
     await this.getSettingsStore().saveSettings(force, options);
+    await this.life?.refreshCloudScope();
     this.selectionAskController?.refresh();
     this.noteComments?.refresh();
     this.autoArchive?.configure();

@@ -1,3 +1,4 @@
+import { upcomingTodos } from "./life/activity";
 import { isWorkbenchSignalDismissed, workbenchBodyFingerprint } from "./workbench-dismissals";
 import { fileSummaryBatches } from "../knowledge-base/file-summary-batches";
 import { KnowledgeSystemReminderReader } from "../knowledge-base/knowledge-system-reminders";
@@ -447,7 +448,7 @@ export class WorkbenchDataService implements WorkbenchDataPort {
     });
     if (records) facts.reviewComplete = await attempt("复盘记录读取失败", null, () => this.hasReviewThisWeek(records, now));
     return { generatedAt: now, signals: calculateWorkbenchSignals(facts).filter(signal => !isWorkbenchSignalDismissed(signal, this.plugin.settings.workbenchDismissals)),
-      dismissedCount: Object.keys(this.plugin.settings.workbenchDismissals?.entries ?? {}).length, todayTodos,
+      dismissedCount: Object.keys(this.plugin.settings.workbenchDismissals?.entries ?? {}).length, todayTodos, upcomingTodos: upcomingTodos(todos, today),
       modules, lockedModules, issues, nextRefreshAt: nextWorkbenchRefreshAt(facts) };
   }
   private async readPendingRaw(issues: string[], readEvidence = () => this.readSourceEvidence(), sources?: SourceInventory): Promise<WorkbenchSourceFile[]> {

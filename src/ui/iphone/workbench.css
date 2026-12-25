@@ -246,3 +246,148 @@
 .echoink-iphone .ip-signal-actions button { width: auto; flex: 0 0 auto; white-space: normal; }
 .echoink-iphone .ip-signal-actions button { min-height: 44px; }
 .echoink-iphone .ip-signal-heading { flex-wrap: wrap; }
+
+/* Life occupies the same retained iPhone page as Work. The shell reserves the footer. */
+.echoink-iphone .ip-work-tools { display: flex; gap: 6px; justify-content: flex-end; align-items: center; }
+.echoink-iphone .ip-workbench .ip-life-switch { align-self: center; }
+.echoink-iphone .ip-workbench .echoink-life-segments { font-size: calc(var(--ip-ui-font) * .8125); }
+.echoink-iphone .ip-workbench button.echoink-life-segment {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  min-width: 44px; height: 28px; min-height: 0; padding: 0 9px; line-height: 1.4;
+}
+.echoink-iphone .ip-workbench .ip-life-switch button.echoink-life-segment { padding-inline: 11px; }
+.echoink-iphone .ip-workbench button.echoink-life-segment::after {
+  position: absolute; content: ""; inset: -8px 0;
+}
+.echoink-iphone .ip-workbench button.echoink-life-segment[aria-checked="true"] { font-weight: 500; }
+.echoink-iphone .ip-workbench :is(.ip-life, .ip-work-content)[hidden],
+.echoink-iphone .ip-workbench .ip-life :is(div, section, span, button)[hidden],
+.echoink-iphone .ip-life-bar[hidden] { display: none; }
+.echoink-iphone .ip-life {
+  --wb-bg: var(--ip-bg); --wb-text: var(--ip-ink); --wb-line: var(--ip-line);
+  --wb-secondary: var(--ip-secondary); --wb-muted: var(--ip-secondary); --wb-warn: var(--ip-warning);
+  --wb-hover: var(--ip-soft); --wb-accent: var(--ip-accent); --wb-on-accent: var(--ip-on-accent);
+  min-width: 0; padding-top: 8px;
+}
+:where(body[data-echoink-theme="host"]) .echoink-iphone :is(.ip-life, .ip-life-bar) {
+  --echoink-theme-accent: var(--ip-ink); --echoink-theme-on-accent: var(--ip-bg);
+}
+.echoink-iphone .ip-life-diary { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--ip-secondary); margin: -5px 0 8px; font-size: calc(var(--ip-ui-font) * .8125); }
+.echoink-iphone .ip-life-diary:empty, .echoink-iphone .ip-life-editor .ip-error:empty { display: none; }
+.echoink-iphone .ip-life-diary .ip-life-prompt { color: var(--ip-ink); }
+.echoink-iphone .ip-life-diary > .ip-icon { animation: var(--echoink-motion-animation, ip-workbench-spin 1.2s linear infinite); }
+.echoink-iphone .ip-life-diary .ip-icon svg { width: 14px; height: 14px; }
+.echoink-iphone .ip-life-bar { padding: 10px 16px 8px; border-top: 1px solid var(--ip-line); }
+.echoink-iphone .ip-life-bar:empty { display: none; }
+.echoink-iphone .ip-life-bar button.ip-life-talk { display: flex; padding: 0; width: 100%; border-radius: 22px; }
+.echoink-iphone .ip-life-bar button.ip-button.ip-life-talk .ip-button-visible {
+  min-height: 44px; border-radius: 22px; background: var(--echoink-theme-accent, var(--ip-ink));
+  color: var(--echoink-theme-on-accent, var(--ip-bg)); border: 0; font-size: calc(var(--ip-ui-font) * .9375); font-weight: 500; gap: 8px;
+}
+.echoink-iphone .ip-life-actions { display: flex; gap: 8px; justify-content: flex-end; padding-top: 8px; }
+.echoink-iphone .ip-life-actions button.ip-button.is-primary .ip-button-visible { background: var(--ip-accent); }
+.echoink-iphone .ip-life-preview { overflow-wrap: anywhere; white-space: pre-wrap; }
+.echoink-iphone .ip-life-input { display: block; width: 100%; font-size: var(--ip-ui-font); height: 120px; resize: none; padding: 10px 12px; border-radius: 10px; color: var(--ip-ink); background: var(--ip-bg); border: 1px solid var(--ip-line); line-height: 1.6; }
+.echoink-iphone .ip-life .echoink-life-dashboard { display: grid; gap: 12px; font-size: calc(var(--ip-ui-font) * .9375); line-height: 1.5; }
+.echoink-iphone .ip-life [data-life-section] { min-width: 0; padding: 16px 18px; gap: 14px; }
+.echoink-iphone .ip-life :is(.echoink-life-persona, .echoink-life-writing, .echoink-life-finance) { margin-bottom: 14px; }
+.echoink-iphone .ip-life .echoink-life-heading { gap: 6px; min-width: 0; }
+.echoink-iphone .ip-life .echoink-life-heading h2 { font-size: calc(var(--ip-ui-font) * .9375); margin: 0; font-weight: 600; line-height: 1.5; }
+.echoink-iphone .ip-life .echoink-life-title-icon svg { width: 14px; height: 14px; }
+.echoink-iphone .ip-life .wb-secondary,
+.echoink-iphone .ip-life .echoink-life-readout { color: var(--ip-secondary); font-size: calc(var(--ip-ui-font) * .8125); }
+.echoink-iphone .ip-life button.wb-button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px; position: relative; flex: none; min-width: 44px; min-height: 34px;
+  max-width: 100%; height: auto; padding: 4px 10px; margin: 0; color: var(--ip-ink); font-size: calc(var(--ip-ui-font) * .875);
+  border: 1px solid var(--ip-line); box-shadow: none; background: var(--ip-bg); border-radius: 8px; white-space: normal;
+}
+.echoink-iphone .ip-life button.wb-button::after { content: ""; position: absolute; inset: -5px 0; }
+.echoink-iphone .ip-life button.wb-button.is-tertiary {
+  color: var(--ip-secondary); background: transparent; border: 0; font-size: calc(var(--ip-ui-font) * .8125); padding-inline: 4px; min-height: 32px;
+}
+.echoink-iphone .ip-life button.wb-button.is-primary { background: var(--ip-accent); color: var(--ip-on-accent); border-color: transparent; }
+.echoink-iphone .ip-life .wb-button-icon { display: inline-flex; }
+.echoink-iphone .ip-life .wb-button-icon svg { width: 14px; height: 14px; }
+.echoink-iphone .ip-life button:disabled { opacity: .45; }
+.echoink-iphone .ip-life .echoink-life-dates { min-width: 0; border-radius: 12px; border: 1px solid var(--ip-line); margin-bottom: 14px; }
+.echoink-iphone .ip-life .echoink-life-periods { border-inline-start: 0; border-top: 1px solid var(--ip-line); }
+.echoink-iphone .ip-life .echoink-life-age-heading { gap: 12px; }
+.echoink-iphone .ip-life .echoink-life-age-chart svg text { font-size: 13px; }
+.echoink-iphone .ip-life .echoink-life-figures { grid-template-columns: auto auto auto; gap: 10px; justify-content: space-between; }
+.echoink-iphone .ip-life .echoink-life-figures strong { white-space: normal; }
+.echoink-iphone .ip-life :is(.echoink-life-range, .echoink-life-day, .echoink-life-retirement, .echoink-life-figures small) { font-size: calc(var(--ip-ui-font) * .8125); }
+.echoink-iphone .ip-life .echoink-life-mood-actions { gap: 4px; }
+.echoink-iphone .ip-life .echoink-life-wide { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.echoink-iphone .ip-life .echoink-life-aside { border: 0; padding: 0; }
+.echoink-iphone .ip-life .echoink-life-chart { padding: 0; }
+.echoink-iphone .ip-life .echoink-life-mood-grid { gap: 2px; }
+.echoink-iphone .ip-life button.echoink-life-mood-cell {
+  display: grid; place-items: center; border: 0; box-shadow: none; background: transparent;
+  width: 100%; min-width: 0; height: 18px; min-height: 0; padding: 0; border-radius: 3px;
+}
+.echoink-iphone .ip-life button.echoink-life-mood-cell.is-selected { background: var(--ip-soft); }
+.echoink-iphone .ip-life button.echoink-life-mood-quote {
+  display: block; text-align: start; white-space: normal; overflow-wrap: anywhere; height: auto; min-width: 0; width: 100%;
+  padding: 0; color: inherit; font: inherit; background: transparent; box-shadow: none; border: 0;
+}
+.echoink-iphone .ip-life .echoink-life-mood-evidence { align-items: start; }
+.echoink-iphone .ip-life :is(.echoink-life-mood-evidence, .echoink-life-evidence, .echoink-life-fix label, .echoink-life-learned) { font-size: calc(var(--ip-ui-font) * .8125); }
+.echoink-iphone .ip-life .echoink-life-evidence > div { grid-template-columns: 80px minmax(0,1fr); }
+.echoink-iphone .ip-life :is(.echoink-life-inline, .echoink-life-fix) :is(input, select) {
+  font-size: var(--ip-ui-font); flex: 1 1 125px; min-width: 0; max-width: 100%; min-height: 40px; box-shadow: none; color: var(--ip-ink);
+  background: var(--ip-bg); border: 1px solid var(--ip-line); border-radius: 8px; padding: 4px 8px;
+}
+.echoink-iphone .ip-life .echoink-life-fix select {
+  flex: 0 1 96px; appearance: none; padding-inline-end: 24px;
+  background-image: linear-gradient(45deg, transparent 40%, currentColor 47% 55%, transparent 62%),
+    linear-gradient(-45deg, transparent 40%, currentColor 47% 55%, transparent 62%);
+  background-position: right 15px center, right 10px center;
+  background-size: 5px 5px; background-repeat: no-repeat;
+}
+.echoink-iphone .ip-life button[role="checkbox"] {
+  width: 16px; height: 16px; min-width: 16px; min-height: 16px; flex: none; border: 1px solid var(--ip-muted);
+  border-radius: 4px; padding: 0; box-shadow: none; background: var(--ip-bg); color: var(--ip-ink); position: relative;
+}
+.echoink-iphone .ip-life button[role="checkbox"]::after { position: absolute; content: ""; inset: -12px; }
+.echoink-iphone .ip-life button[role="checkbox"][aria-checked="true"] { background: var(--ip-accent); color: var(--ip-on-accent); border-color: transparent; }
+.echoink-iphone .ip-life button.echoink-life-news {
+  display: flex; flex-direction: column; align-items: stretch; gap: 2px; justify-content: center; text-align: start; white-space: normal; height: auto;
+  width: 100%; padding: 10px 18px; background: transparent; color: inherit; font: inherit; font-weight: 500; border-radius: 0; border: 0; box-shadow: none;
+}
+.echoink-iphone .ip-life .echoink-life-news .wb-secondary { font-weight: 400; }
+.echoink-iphone .ip-life .echoink-life-items { max-height: none; overflow: visible; }
+.echoink-iphone .ip-life .echoink-life-followup-todo { gap: 6px; min-height: 44px; }
+.echoink-iphone .ip-life .echoink-life-followup-todo label { gap: 10px; }
+.echoink-iphone .ip-life :is(.echoink-life-news-detail, .echoink-life-todo-time, .echoink-life-money-line, .echoink-life-categories > strong, .echoink-life-footprint-caption) { font-size: calc(var(--ip-ui-font) * .8125); }
+.echoink-iphone .ip-life .echoink-life-clock-wrap { gap: 14px; flex-wrap: nowrap; }
+.echoink-iphone .ip-life .echoink-life-clock { width: min(146px, 46%); }
+.echoink-iphone .ip-life .echoink-life-clock-stats { min-width: 0; }
+.echoink-iphone .ip-life .echoink-life-clock-stats .wb-secondary { font-size: 12px; }
+.echoink-iphone .ip-life .echoink-life-rhythm.has-records { min-height: 0; }
+.echoink-iphone .ip-life .echoink-life-money .echoink-life-chart { gap: 8px; }
+.echoink-iphone .ip-life .echoink-life-money .echoink-life-aside { border-top: 1px solid var(--ip-line); padding-top: 16px; }
+.echoink-iphone .ip-life .echoink-life-categories { max-height: none; gap: 8px; }
+.echoink-iphone .ip-life .echoink-life-category { grid-template-columns: 96px minmax(0,1fr) auto; gap: 10px; }
+.echoink-iphone .ip-life .echoink-life-category .wb-secondary { display: inline; font-weight: 400; margin-inline-start: 6px; }
+.echoink-iphone .ip-life .echoink-life-bars { min-height: 0; }
+.echoink-iphone .ip-life .echoink-life-bars > div { font-size: 12px; }
+.echoink-iphone .ip-life .echoink-life-footprint .todo-heatmap-grid {
+  --activity-cell: calc((100cqi - 54px) / 28); padding-inline-end: 0;
+  grid-template-rows: 21px repeat(7,var(--activity-cell)); gap: 2px;
+}
+.echoink-iphone .ip-life .todo-heatmap-month { grid-row: 1; font-size: 11px; white-space: nowrap; color: var(--ip-secondary); }
+.echoink-iphone .ip-life .echoink-life-footprint button.todo-heatmap-cell { border: 0; }
+.echoink-iphone .ip-life .echoink-life-footprint :is(.todo-heatmap-cell, .todo-heatmap-swatch).todo-level-0 { background: var(--life-heat-0); }
+.echoink-iphone .ip-life .echoink-life-footprint :is(.todo-heatmap-cell, .todo-heatmap-swatch).todo-level-1 { background: var(--life-heat-1); }
+.echoink-iphone .ip-life .echoink-life-footprint :is(.todo-heatmap-cell, .todo-heatmap-swatch).todo-level-2 { background: var(--life-heat-2); }
+.echoink-iphone .ip-life .echoink-life-footprint :is(.todo-heatmap-cell, .todo-heatmap-swatch).todo-level-3 { background: var(--life-heat-3); }
+.echoink-iphone .ip-life .echoink-life-footprint :is(.todo-heatmap-cell, .todo-heatmap-swatch).todo-level-4 { background: var(--life-heat-4); }
+.echoink-iphone .ip-life .ip-life-slice {
+  display: flex; align-items: center; text-align: start; white-space: normal; min-height: 52px; height: auto;
+  width: 100%; gap: 10px; padding: 9px 0; color: inherit; font: inherit; background: transparent; border: 0; border-radius: 0; box-shadow: none;
+}
+.echoink-iphone .ip-life .ip-life-slice + .ip-life-slice { border-top: 1px solid var(--ip-line); }
+.echoink-iphone .ip-life-slice-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 500; }
+.echoink-iphone .ip-life-slice-top strong { font-size: 13px; }
+.echoink-iphone .ip-life-slice .ip-sub { font-size: 12px; }
+.echoink-iphone .ip-life-slice .ip-icon svg { width: 15px; height: 15px; color: var(--ip-secondary); }

@@ -1,12 +1,38 @@
 import { setIcon } from "obsidian";
-import type { DiaryBodyEvidence } from "../../diary-organizer/life-extraction";
-import type { HomeActivityTouch } from "../home-activity-core";
+import type { LifeConclusion, LifeDayFacts, LifePort, Sleep } from "./contracts";
+import { LifeConclusionView } from "./conclusion-view";
 import { calendarOrdinal, localOrdinal } from "./calendar";
-import { lifeButton, lifeHeading, type LifeCopy } from "./controls";
+import { lifeHeading, type DesktopSnapshot, type LifeCopy } from "./controls";
 import { lifeSegments } from "./segments";
-import { writingActivity } from "./activity";
+import { lifeDay, shiftDay } from "./day";
 
-export type LifeBodyRecord = DiaryBodyEvidence & { date: string; path: string };
+type LifeBodyRecord = NonNullable<DesktopSnapshot["bodyRecords"]>[number] |
+  (Sleep & { kind: "sleep"; date: string });
+
+function writingSummary(days: LifeDayFacts[], now: Date) {
+  const today = lifeDay(now);
+  const first = shiftDay(today, -29), fortnight = shiftDay(today, -13);
+  const lastMonth = shiftDay(today.slice(0, 7) + "-01", -1).slice(0, 7);
+  const hours = Array<number>(24).fill(0), current: number[] = [], previous: number[] = [];
+  let recorded = 0, overnight = 0;
+  for (const day of days) {
+    if (day.day > today) continue;
+    if (day.lastWritingMinute !== undefined) {
+      if (day.day >= fortnight) current.push(day.lastWritingMinute);
+      if (day.day.startsWith(lastMonth)) previous.push(day.lastWritingMinute);
+    }
+    if (day.day < first || !day.writingHours?.some(Boolean)) continue;
+    recorded++;
+    if (day.writingHours.slice(0, 4).some(Boolean)) overnight++;
+    day.writingHours.forEach((n, i) => { hours[i] += n; });
+  }
+  const blocks = hours.map((n, i) => n + hours[(i + 1) % 24] + hours[(i + 2) % 24]);
+  const peak = Math.max(...blocks), total = hours.reduce((a, b) => a + b);
+  const mean = (values: number[]) => Math.round(values.reduce((a, b) => a + b) / values.length);
+  const minutes = current.length ? mean(current) : null;
+  return { days: recorded, ready: recorded >= 7, hours, peak: blocks.indexOf(peak), share: total ? Math.round(100 * peak / total) : 0,
+    overnight, minutes, change: minutes !== null && previous.length ? minutes - mean(previous) : null };
+}
 const hourLabel = (hour: number) => String(hour % 24).padStart(2, "0");
 const clockLabel = (minutes: number) => `${hourLabel(Math.floor(minutes / 60))}:${String(minutes % 60).padStart(2, "0")}`;
 
@@ -14,30 +40,41 @@ export class LifeRhythmView {
   private readonly writing: HTMLElement;
   private readonly body: HTMLElement;
   private readonly tabs: ReturnType<typeof lifeSegments<"writing" | "health">>;
+  private readonly conclusion: LifeConclusionView;
+  private readonly aside: HTMLElement;
   private writingKey = "";
   private bodyKey = "";
 
-  constructor(parent: HTMLElement, private readonly t: LifeCopy, private readonly journal: () => void,
-    private readonly diarySettings: () => void, private readonly openNote: (path: string) => void) {
+  constructor(parent: HTMLElement, private readonly t: LifeCopy, port: LifePort | undefined, phone = false) {
     const head = lifeHeading(parent, t("作息与身体", "Writing and health"), "clock");
     this.tabs = lifeSegments(head, t("作息与身体", "Writing and health"), [
       { value: "writing", label: t("写作节律", "Writing rhythm") },
       { value: "health", label: t("身体记录", "Health records") }
     ] as const, "writing", value => this.select(value));
-    this.writing = parent.createDiv({ cls: "echoink-life-rhythm-tab", attr: { "data-life-rhythm": "writing" } });
-    this.body = parent.createDiv({ cls: "echoink-life-rhythm-tab", attr: { "data-life-rhythm": "health" } });
+    const wide = parent.createDiv({ cls: "echoink-life-wide" });
+    const chart = wide.createDiv({ cls: "echoink-life-chart echoink-life-rhythm" });
+    this.aside = wide.createDiv({ cls: "echoink-life-aside" });
+    this.conclusion = new LifeConclusionView(this.aside.createDiv({ cls: "echoink-life-conclusion" }), port, t, !phone);
+    if (phone) wide.prepend(this.aside);
+    this.writing = chart.createDiv({ cls: "echoink-life-rhythm-tab", attr: { "data-life-rhythm": "writing" } });
+    this.body = chart.createDiv({ cls: "echoink-life-rhythm-tab", attr: { "data-life-rhythm": "health" } });
     this.select("writing");
   }
 
-  showWriting(touches: readonly HomeActivityTouch[] | null, now: Date): void {
-    const data = touches ? writingActivity(touches, now) : null;
+  show(days: LifeDayFacts[], body: DesktopSnapshot["bodyRecords"], now: Date, conclusion?: LifeConclusion) {
+    this.aside.hidden = !conclusion;
+    this.aside.parentElement!.classList.toggle("is-single", !conclusion);
+    this.conclusion.show(conclusion);
+    const records: LifeBodyRecord[] = [...(body ?? [])];
+    for (const day of days) if (day.sleep) records.push({ ...day.sleep, kind: "sleep", date: day.sleep.night });
+    this.showBody(records.sort((a, b) => b.date.localeCompare(a.date)), now);
+    const data = writingSummary(days, now);
+    this.writing.parentElement!.classList.toggle("has-records", data.ready || !!records.length);
     const key = JSON.stringify(data);
     if (key === this.writingKey) return;
     this.writingKey = key;
     this.writing.empty();
-    if (!data?.ready) this.empty(this.writing, this.t("暂无写作节律", "No writing rhythm yet"), !data
-      ? this.t("写作记录暂时无法读取。", "Writing records are unavailable.")
-      : this.t(`记录满 7 天后显示 24 小时写作活跃分布。当前已有 ${data.days} 天。`, `The hourly view appears after 7 recorded days. ${data.days} so far.`));
+    if (!data.ready) this.empty(this.writing, this.t("暂无写作节律", "No writing rhythm yet"), this.t(`记录满 7 天后显示 24 小时写作活跃分布。当前已有 ${data.days} 天。`, `The hourly view appears after 7 recorded days. ${data.days} so far.`));
     else {
       const row = this.writing.createDiv({ cls: "echoink-life-clock-wrap" });
       this.drawClock(row, data);
@@ -59,31 +96,27 @@ export class LifeRhythmView {
         if (note) item.createDiv({ cls: "wb-secondary", text: note });
       });
     }
-    const source = this.source(this.writing, this.t("来源：自动统计日记与笔记修改时段", "Source: journal and note editing times"));
-    if (data?.ready) lifeButton(source, this.t("身体记录", "Health records"), () => this.select("health", true), "tertiary", "chevron-right");
+    if (!data.ready) this.source(this.writing, this.t("来源：自动统计日记与笔记修改时段", "Source: journal and note editing times"));
   }
 
-  showBody(records: readonly LifeBodyRecord[], enabled: boolean, now: Date): void {
+  private showBody(records: readonly LifeBodyRecord[], now: Date): void {
     const today = localOrdinal(now);
-    const key = JSON.stringify([enabled, today, records]);
+    const key = JSON.stringify([today, records]);
     if (key === this.bodyKey) return;
     this.bodyKey = key;
     this.body.empty();
-    if (!enabled || !records.length) {
-      const empty = this.empty(this.body, this.t("暂无身体记录", "No health records"), enabled
-        ? this.t("近期日记未提及睡眠、运动或体重。日记整理时会自动提取相关内容。", "Recent journals contain no extracted sleep, exercise or weight entries.")
-        : this.t("开启日记整理后，自动提取日记里提到的睡眠、运动和体重。", "Enable journal organizing to extract sleep, exercise and weight mentions."));
-      if (!enabled) lifeButton(empty, this.t("去开启", "Open settings"), this.diarySettings, "secondary", "arrow-right");
+    if (!records.length) {
+      this.empty(this.body, this.t("暂无身体记录", "No health records"), this.t("近期没有睡眠、运动或体重记录。", "No recent sleep, exercise or weight records."));
     } else {
       const list = this.body.createDiv({ cls: "echoink-life-health-list" });
       const sleep = records.filter(item => item.kind === "sleep"), latestSleep = sleep[0];
-      const dateLabel = (day: string) => this.t(`摘自 ${day.slice(5)} 日记`, `From ${day.slice(5)} journal`);
+      const dateLabel = (day: string) => day.slice(5);
       if (latestSleep) {
-        const nights = sleep.filter((item, index) => calendarOrdinal(item.date) >= today - 6
-          && sleep.findIndex(value => value.date === item.date) === index);
-        const average = nights.length ? (nights.reduce((sum, item) => sum + item.hours, 0) / nights.length).toFixed(1) : null;
-        this.healthRow(list, "moon", this.t("睡眠", "Sleep"), this.t(`${latestSleep.hours} 小时`, `${latestSleep.hours} h`),
-          dateLabel(latestSleep.date) + (average ? this.t(` · 近 7 天均值 ${average} 小时`, ` · 7-day average ${average} h`) : ""), [latestSleep]);
+        const nights = sleep.filter(item => item.hours !== undefined && calendarOrdinal(item.night) >= today - 6);
+        const average = nights.length ? (nights.reduce((sum, item) => sum + item.hours!, 0) / nights.length).toFixed(1) : null;
+        this.healthRow(list, "moon", this.t("睡眠", "Sleep"), latestSleep.hours !== undefined ? this.t(`${latestSleep.hours} 小时`, `${latestSleep.hours} h`)
+          : latestSleep.quality === "late" ? this.t("熬夜", "Stayed up late") : this.t("没睡好", "Slept poorly"),
+          dateLabel(latestSleep.date) + (average ? this.t(` · 近 7 天均值 ${average} 小时`, ` · 7-day average ${average} h`) : ""));
       }
       const weekStart = today - (now.getDay() + 6) % 7;
       const exercise = records.filter(item => item.kind === "exercise").filter(item => calendarOrdinal(item.date) >= weekStart);
@@ -92,7 +125,7 @@ export class LifeRhythmView {
         for (const entry of exercise) names.set(entry.activity, (names.get(entry.activity) ?? 0) + 1);
         const summary = [...names].map(([name, count]) => this.t(`${name} ${count} 次`, `${name} ×${count}`)).join(" · ");
         this.healthRow(list, "activity", this.t("运动", "Exercise"), this.t(`本周 ${exercise.length} 次`, `${exercise.length} this week`),
-          this.t(`日记提及${summary}`, `Journal mentions ${summary}`), exercise);
+          this.t(`日记提及${summary}`, `Journal mentions ${summary}`));
       }
       const weight = records.filter(item => item.kind === "weight"), latestWeight = weight[0];
       if (latestWeight) {
@@ -100,19 +133,17 @@ export class LifeRhythmView {
         const baseline = monthWeights.at(-1);
         const delta = baseline && baseline.date !== latestWeight.date ? latestWeight.kg - baseline.kg : null;
         const trend = delta === null ? "" : ` · ${this.t("较本月首次", "vs first this month")} ${delta > 0 ? "+" : ""}${delta.toFixed(1)} kg`;
-        this.healthRow(list, "scale", this.t("体重", "Weight"), `${latestWeight.kg} kg`, dateLabel(latestWeight.date) + trend, [latestWeight]);
+        this.healthRow(list, "scale", this.t("体重", "Weight"), `${latestWeight.kg} kg`, dateLabel(latestWeight.date) + trend);
       }
       if (!list.childElementCount) this.empty(this.body, this.t("暂无身体记录", "No health records"), this.t("本周日记未提及运动。", "No journal exercise mentions this week."));
     }
-    const source = this.source(this.body, this.t("来源：由 AI 从日记内容自动提取", "Source: extracted from journals by AI"));
-    if (enabled && records.length) lifeButton(source, this.t("查看日记", "View journals"), this.journal, "tertiary", "chevron-right");
+    if (!records.length) this.source(this.body, this.t("来源：日记、随记与对话", "Source: journals, jots and chats"));
   }
 
-  private select(value: "writing" | "health", focus = false): void {
+  private select(value: "writing" | "health"): void {
     this.tabs.update(value);
     this.writing.hidden = value !== "writing";
     this.body.hidden = value !== "health";
-    if (focus) this.body.parentElement?.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus({ preventScroll: true });
   }
 
   private empty(parent: HTMLElement, title: string, note: string) {
@@ -123,24 +154,19 @@ export class LifeRhythmView {
   }
 
   private source(parent: HTMLElement, text: string) {
-    const row = parent.createDiv({ cls: "echoink-life-source" });
-    row.createSpan({ text });
-    return row;
+    parent.createDiv({ cls: "echoink-life-source", text });
   }
 
-  private healthRow(list: HTMLElement, icon: string, name: string, value: string, summary: string, records: readonly LifeBodyRecord[]) {
-    const row = list.createEl("details", { cls: "echoink-life-health-row" });
-    const head = row.createEl("summary");
+  private healthRow(list: HTMLElement, icon: string, name: string, value: string, summary: string) {
+    const head = list.createDiv({ cls: "echoink-life-health-row" });
     setIcon(head.createSpan({ cls: "echoink-life-title-icon" }), icon);
     const copy = head.createDiv();
     copy.createDiv({ text: name });
     copy.createDiv({ cls: "wb-secondary", text: summary });
     head.createEl("strong", { text: value });
-    const evidence = row.createDiv({ cls: "echoink-life-health-evidence" });
-    for (const entry of records) lifeButton(evidence, `${entry.date.slice(5)} · ${entry.quote}`, () => this.openNote(entry.path));
   }
 
-  private drawClock(parent: HTMLElement, data: ReturnType<typeof writingActivity>) {
+  private drawClock(parent: HTMLElement, data: ReturnType<typeof writingSummary>) {
     const ns = "http://www.w3.org/2000/svg";
     const svg = parent.ownerDocument.createElementNS(ns, "svg");
     svg.setAttribute("viewBox", "0 0 152 152");

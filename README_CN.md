@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://echoink.cn">
-    <img width="1024" alt="EchoInk 2.10.2 外挂记忆，换个 AI 也记得你的偏好" src="assets/releases/echoink-agent-2.10.2-release.png">
+    <img width="1024" alt="EchoInk 2.10.5 打开 Life，看看最近过得怎么样" src="assets/releases/echoink-agent-2.10.5-release.png">
   </a>
 </p>
 
@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://obsidian.md/plugins?id=codex-echoink"><img src="https://img.shields.io/badge/dynamic/json?logo=obsidian&color=7C3AED&label=downloads&query=%24%5B%22codex-echoink%22%5D.downloads&url=https%3A%2F%2Fraw.githubusercontent.com%2Fobsidianmd%2Fobsidian-releases%2Fmaster%2Fcommunity-plugin-stats.json&style=flat-square" alt="Obsidian 社区插件下载量"></a>
-  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.4"><img src="https://img.shields.io/badge/version-2.10.4-0EA5E9?style=flat-square" alt="版本 2.10.4"></a>
+  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.5"><img src="https://img.shields.io/badge/version-2.10.5-0EA5E9?style=flat-square" alt="版本 2.10.5"></a>
   <img src="https://img.shields.io/badge/platform-Desktop%20%2B%20Mobile%20Beta-16A34A?style=flat-square" alt="桌面端与移动端 Beta">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20base%20%2B%20Commercial%20PRO-475569?style=flat-square" alt="MIT 基础版 + 商业许可 PRO，范围见 LICENSE"></a>
 </p>
@@ -62,10 +62,10 @@
 | --- | :---: | :---: | :---: |
 | 对话、知识库问答、知识库整理与体检 | ✅ | ✅ | ✅ |
 | 长期记忆与记忆星图 | ✅ | ✅ | ✅ |
-| 日记、待办、工作台 | ✅ | ✅ | ✅ |
+| 日记、待办、工作台、Life 随记与周结论、自动日记 | ✅ | ✅ | ✅ |
 | AI 团队、模块负责人、自建 Skill | ✅ | ✅ | ✅ |
 | @Agent 正文管家、PDF 精读 | — | ✅ | ✅ |
-| 财务、英文日记 | — | ✅ | ✅ |
+| 财务、英文日记、Life 今日关注与财务状况 | — | ✅ | ✅ |
 | 专家聘请与投稿、官方方法论 Skill、EchoInk MCP 服务 | — | ✅ | ✅ |
 | 云同步 | — | 1 GB | 5 GB |
 | 内置模型 AI 点数（每月） | — | 500 | 3000 |
@@ -103,7 +103,9 @@
 | 功能 | 说明 | 基础版 | PRO 版 |
 | --- | --- | --- | --- |
 | 工作台 | 电脑端分组查看提醒、待确认、今日待办和任务进度，在当前工作台页切换模块并自定义导航 | ✅ | ✅ |
-| 工作台 Life 模式 | 电脑端查看人生刻度、重要日子、待跟进、日记里的情绪和身体记录、写作时段与年度足迹 | ✅ | ✅ |
+| 工作台 Life 模式 | 电脑和 iPhone 查看人生刻度、重要日子、待办、情绪、作息与身体记录、年度足迹，也可以写随记 | ✅ | ✅ |
+| 周结论和自动日记 | 开启日记整理或自动日记后，可查看和修正每周的情绪与睡眠总结。自动日记默认关闭，开启后最多补写 7 天 | ✅ | ✅ |
+| 今日关注和财务状况 | 今日关注默认关闭，主动开启后由所选模型挑选新闻。财务状况显示收支、预算和支出分类 | ❌ | ✅ |
 | 工作台礼物 | 登录后在电脑、iPhone 或 iPad 领取符合条件的礼物 | ✅ | ✅ |
 | AI 点数与模型菜单 | 电脑端在对话输入区查看余额。iPhone、iPad 登录后也可在模型菜单选择小echo，在「设置 → 模型」查看余额 | ✅ | ✅ |
 | 日记 | 电脑端登录后，可为满足篇数要求的月份生成日记人格；支持自定义命名；电脑端可预览整理老日记并撤销移动 | ✅ | ✅ |
@@ -131,7 +133,7 @@
 | --- | --- |
 | 外观 | 极简黑白（Minimal）免费；荧光笔记（Highlighter）、黄白宣言（Manifesto）需有效 PRO；配套主题到 [echoink.cn/theme](https://echoink.cn/theme) 单独安装 |
 | 电脑端 | 提供上述桌面入口；Windows、Linux 原生环境验证仍未完成 |
-| 移动端 Beta | iPhone、iPad 提供工作台、一人公司、模块负责人、设置和日记、待办、财务、知识库、英文日记页面；问题与审批从「等你定」处理。项目和员工会话暂不跨设备查看、接续，只在 App 前台推进；回到前台按实际中断情况核对后继续。回答与思考可按模型服务设置流式显示，受服务商支持限制。知识库整理每批最多选 3 篇，保持应用在前台；中断后可回原设备继续。记忆星图、知识体系梳理、知识库体检、资料生成、生成模板设置与 PDF 精读仅在电脑端提供。附件、CLI 和桌面后台知识任务尚未接通；Skills 只使用移动端已有工具，MCP 暂只保存配置。本版新增与修复未经 iPhone/iPad 真机验证，Android 原生验证仍未完成。 |
+| 移动端 Beta | Life 看板支持 iPhone。iPhone、iPad 提供工作台、一人公司、模块负责人、设置和日记、待办、财务、知识库、英文日记页面；问题与审批从「等你定」处理。项目和员工会话暂不跨设备查看、接续，只在 App 前台推进；回到前台按实际中断情况核对后继续。回答与思考可按模型服务设置流式显示，受服务商支持限制。知识库整理每批最多选 3 篇，保持应用在前台；中断后可回原设备继续。记忆星图、知识体系梳理、知识库体检、资料生成、生成模板设置与 PDF 精读仅在电脑端提供。附件、CLI 和桌面后台知识任务尚未接通；Skills 只使用移动端已有工具，MCP 暂只保存配置。本版新增与修复未经 iPhone/iPad 真机验证，Android 原生验证仍未完成。 |
 
 </details>
 
@@ -170,7 +172,7 @@
 
 ## 最近更新
 
-**2.10.4**（2026-12-22）挑笔记时每篇最多看 2000 字，MCP 一次最多带上 20 篇，相关规则随主页面一起交给助手。完整记录见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/AKin-lvyifang/codex-echoink/releases)。
+**2.10.5**（2026-12-25）Life 新增随记和周结论，电脑和 iPhone 最多可自动补写 7 天日记。完整记录见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/AKin-lvyifang/codex-echoink/releases)。
 
 ## 许可
 

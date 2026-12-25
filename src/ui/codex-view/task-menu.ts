@@ -62,6 +62,11 @@ export async function openTaskMenu(plugin: CodexForObsidianPlugin, event: MouseE
         }
       });
     }
+    const life = plugin.life;
+    if (life && !inline) {
+      callbacks.diaryExcluded = life.isConversationExcluded(taskId);
+      callbacks.onToggleDiary = perform(() => life.setConversationExcluded(taskId, !callbacks.diaryExcluded));
+    }
     openSessionMenu(event, callbacks, plugin.settings.settingsLanguage, { task: true, document });
   } catch (error) { new Notice(actionFailureText(error, plugin.settings.settingsLanguage)); changed(); }
 }
