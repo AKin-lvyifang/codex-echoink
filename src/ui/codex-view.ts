@@ -254,6 +254,7 @@ export class CodexView extends ItemView {
   private taskNav?: TaskNavigationState;
   private get taskNavigation(): TaskNavigationState { return this.taskNav ??= new TaskNavigationState(() => this.plugin.settings.taskWorkspace, this.plugin); }
   private taskEntries: TaskEntry[] = [];
+  private localTaskRevision = 0;
   private taskMaintenanceActivities: readonly Readonly<MaintenanceActivity>[] = [];
   private taskMaintenanceDispose?: () => void;
   private taskListEl?: HTMLElement;
@@ -480,7 +481,7 @@ export class CodexView extends ItemView {
       let session = this.sessionById(taskId);
       if (!session) { session = createPiConversationShell(this.sessionHost(), projection.catalog); this.plugin.settings.sessions.push(session); }
       applyPiConversationProjectionToShell(this.sessionHost(), session, projection);
-      this.taskEntries = [...this.taskEntries.filter(entry => entry.conversationId !== taskId), projection.catalog];
+      this.upsertLocalTask(projection.catalog);
       this.selectTaskBody(taskId);
       this.resetVirtualWindow(); this.virtualListEl.empty();
       this.renderTaskPlanDock(session); this.renderInteractionDock(session);
@@ -527,6 +528,10 @@ export class CodexView extends ItemView {
     this.renderToolbar();
   }
   async refreshAgentTasksAfterMutation(): Promise<void> { if (this.taskUiMounted) await this.reloadTaskCatalog(); }
+  private upsertLocalTask(entry: TaskEntry): void {
+    this.taskEntries = [...this.taskEntries.filter(current => current.conversationId !== entry.conversationId), entry];
+    this.localTaskRevision++;
+  }
   private async reloadTaskCatalog(source?: Promise<readonly TaskEntry[]>): Promise<void> {
     if (this.taskCatalogFlight) { this.taskRefreshAgain = true; return await this.taskCatalogFlight; }
     const signal = this.viewLifecycleAbortController.signal;
@@ -536,8 +541,11 @@ export class CodexView extends ItemView {
         try {
           const initial = source;
           source = undefined;
+          const revision = this.localTaskRevision;
           const entries = await this.plugin.listAgentTaskEntries(true, initial);
           if (signal.aborted) return;
+          // A local task was confirmed during the read. Refresh without applying the older snapshot.
+          if (revision !== this.localTaskRevision) { this.taskRefreshAgain = true; continue; }
           this.taskEntries = entries;
           const page = this.taskNavigation.page;
           if (page.kind === "detail") {
@@ -2051,7 +2059,7 @@ export class CodexView extends ItemView {
     });
     if (this.taskUiMounted) {
       const created = await this.plugin.readPiConversationCatalogEntry(session.id);
-      if (created?.conversationId === session.id) this.taskEntries = [...this.taskEntries.filter(entry => entry.conversationId !== session.id), created];
+      if (created?.conversationId === session.id) this.upsertLocalTask(created);
     }
     clearComposerDraftAction(this.composerHost());
     this.inputEl.value = message;
@@ -2411,7 +2419,7 @@ export class CodexView extends ItemView {
       this.taskNavigation.save({ ...targetDraft, text: derivation.editorText,
         attachments: derivation.anchorRole === "user" ? targetDraft.attachments : [],
         annotations: derivation.anchorRole === "user" ? targetDraft.annotations : [] }, { kind: "detail", taskId });
-      this.taskEntries = [...this.taskEntries.filter(entry => entry.conversationId !== taskId), entry];
+      this.upsertLocalTask(entry);
       const navigationToken = this.taskNavigation.navigate({ kind: "detail", taskId });
       this.selectTaskBody(taskId); this.closeComposerMenus();
       this.taskDetailLoaded = true; this.taskLoadError = ""; this.restoreTaskComposerDraft();

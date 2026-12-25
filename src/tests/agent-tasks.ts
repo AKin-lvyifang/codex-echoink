@@ -853,8 +853,23 @@ function latch() {
   const promise = new Promise<void>(done => { resolve = done; });
   return { promise, resolve: () => resolve() };
 }
+async function holdTaskCatalogReply(f: any, view: any) {
+  const snapshot = await f.plugin.listAgentTaskEntries(true);
+  await view.taskCatalogFlight;
+  const release = latch(), reply = release.promise.then(() => snapshot);
+  const original = f.plugin.listAgentTaskEntries;
+  f.plugin.listAgentTaskEntries = () => reply;
+  try { void view.refreshAgentTasksAfterMutation(); }
+  finally { f.plugin.listAgentTaskEntries = original; }
+  return async () => {
+    release.resolve();
+    // The view awaits this same reply first. Send before any subsequent listing can hide a stale overwrite.
+    await reply;
+  };
+}
 async function deriveWhilePaused(f: any, view: any, sourceId: string, anchorId: string, phase: "derive" | "metadata", outcome: "success" | "failure" | "navigate" = "success"): Promise<string> {
   await view.openTaskDetail(sourceId);
+  const finishOldListing = phase === "derive" && outcome === "success" ? await holdTaskCatalogReply(f, view) : undefined;
   view.inputEl.value = "SOURCE-DRAFT-BEFORE-DERIVATION"; view.saveTaskComposerDraft();
   const originalPage = structuredClone(f.settings.taskWorkspace.page);
   const sourceSnapshot = view.sessionById(sourceId).messages.slice().reverse().find((message: any) => message.role === "assistant" && message.status === "completed");
@@ -916,6 +931,7 @@ async function deriveWhilePaused(f: any, view: any, sourceId: string, anchorId: 
   } finally {
     release.resolve(); await deriving;
     f.plugin.derivePiConversation = originalDerive; f.plugin.setPiConversationTaskMetadata = originalMetadata;
+    if (finishOldListing) await finishOldListing();
   }
 }
 async function deriveDuringDetailNavigation(f: any, view: any, sourceId: string, anchorId: string, destinationId: string): Promise<void> {
@@ -982,7 +998,13 @@ async function derivationRouting(f: any, view: any, sourceId: string): Promise<v
     view.inputEl.value = `AFTER-${phase}-DERIVED-CONTINUATION`;
     await view.sendMessage(); await f.service.runs.get(derivedId)?.flight;
     assert.equal((await f.productRuns.list(sourceId)).length, sourceRuns, "transition sends never execute on the source task");
-    assert.equal((await f.productRuns.list(derivedId)).length, 1);
+    assert.equal((await f.productRuns.list(derivedId)).length, 1, "the first continuation executes once even after a late catalog reply");
+    assert.equal(view.inputEl.value, "", "the accepted continuation clears the composer");
+    if (phase === "derive") {
+      await f.catalog.status(derivedId, "deleted");
+      await view.refreshAgentTasksAfterMutation();
+      assert.deepEqual(f.settings.taskWorkspace.page, { kind: "list", agentId: "sol" }, "a real deletion still closes the task");
+    }
   }
   await deriveWhilePaused(f, view, sourceId, piEntryIdFromProjectedMessageId(assistant.id)!, "derive", "failure");
   await deriveWhilePaused(f, view, sourceId, piEntryIdFromProjectedMessageId(assistant.id)!, "metadata", "failure");

@@ -17,6 +17,7 @@
 - **随手记一句，自动整理成日记。** 打字或用输入法听写都行。开启自动日记后，EchoInk 会把当天的随记和对话整理成一段小结，直接写进日记。最多补写过去 7 天，不改你手写的内容。
 - **iPhone 也能用 Life。** 电脑和手机上接着聊的同一个会话，同一天只算一次。
 - **今日关注和财务状况需要 PRO 或 Max。** 这次新增的其他 Life 功能免费。
+- 修复从一段对话另开新对话后，第一条消息偶尔发不出去的问题。
 
 #### 如何使用
 
@@ -41,6 +42,7 @@ Type: New
 - **Turn quick notes into a journal entry.** Type or use your keyboard’s dictation feature. With auto-journal on, EchoInk adds a summary of your quick notes and conversations directly to that day’s journal. It can catch up on the past seven days and leaves your own writing untouched.
 - **Life is now on iPhone.** Continue the same conversation across your computer and phone and it counts just once that day.
 - **Today’s picks and Finances require PRO or Max.** The other new Life features are free.
+- Fixed an issue that could prevent the first message from being sent when you started a new conversation from an existing one.
 
 #### How to use
 
