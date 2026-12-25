@@ -96,6 +96,20 @@ export class TodoReminderService {
     this.observing = false;
   }
 
+  async requestPermissionFromApproval(): Promise<void> {
+    if (!this.disposed && this.notifications.permission() === "default") {
+      try { await this.notifications.requestPermission(); } catch { /* Report actual permission after save. */ }
+    }
+  }
+
+  /** The settings batch already persisted this flag. Do not start a second save. */
+  applySavedSettings(): void {
+    if (this.disposed) throw new Error("reminders_unavailable");
+    this.start();
+    this.applyEnabled();
+    this.emit();
+  }
+
   async setEnabled(enabled: boolean): Promise<DesktopNotificationResult> {
     if (this.disposed) return { ok: false, cancelled: true };
     const version = ++this.actionVersion;

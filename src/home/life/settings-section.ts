@@ -16,6 +16,8 @@ export { saveLifeSettings };
 export function renderLifeSettings(page: HTMLElement, plugin: CodexForObsidianPlugin, zh: boolean): void {
   const section = createSettingsSection(page, { title: zh ? "工作台 Life 模式" : "Workbench Life mode", surface: "group" });
   section.addClass("echoink-life-settings");
+  section.dataset.echoinkFocusKey = "general:life";
+  section.tabIndex = -1;
   const subgroup = (title: string) => createSettingsGroup(createSettingsSection(section, { title, surface: "group" }));
   const startup = subgroup(zh ? "启动首页" : "Startup");
   const lifespan = subgroup(zh ? "人生刻度" : "Lifespan");

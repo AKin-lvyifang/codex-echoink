@@ -43,6 +43,9 @@ export function renderTodoReminderSettings(page: HTMLElement, plugin: CodexForOb
     const help = wrapper.createEl("button", { cls: "echoink-settings-help-trigger", attr: { type: "button", "aria-label": english ? "Reminder information" : "到期提醒说明" } });
     setIcon(help, "circle-alert"); attachSettingsHelpTooltip(help, description, wrapper);
     const check = createOriginCheck(reminder.controlEl, { attr: { "aria-label": name, "data-todo-reminder-toggle": "true" } });
+    // Reminders can be unavailable. The row remains a valid navigation target even when the checkbox is disabled.
+    reminder.settingEl.dataset.echoinkFocusKey = "todo:reminder";
+    reminder.settingEl.tabIndex = -1;
     refreshToggle = () => { const status = service.status(); check.checked = status.enabled; check.disabled = status.busy || (status.permission === "unavailable" && !status.enabled); };
     check.onchange = () => { void service.setEnabled(check.checked).then(result => { if (!disposed && !result.ok && !result.cancelled) new Notice(todoReminderStatusText(service.status(), english)); }); };
   } else reminder.setDesc(description).addOriginToggle((toggle) => {

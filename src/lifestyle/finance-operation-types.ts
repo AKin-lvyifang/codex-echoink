@@ -4,6 +4,13 @@ import { sha256Hex } from "../utils/sha256";
 import type { FinanceEntry, FinanceDefaultBudget, LifestyleData } from "./store-core";
 import { effectiveFinanceBudget } from "./finance-budget";
 
+/** Fixed service messages only. Never forward the Vault's path or underlying I/O exception. */
+export class FinanceLocationConflict extends Error {
+  constructor(kind: "ledgers" | "directories") {
+    super(kind === "ledgers" ? "发现多份财务账本，未猜测使用哪一份，也未创建新账本" : "发现多个财务目录，未合并或覆盖旧账目");
+  }
+}
+
 export type FinanceRecordPatch = Partial<Pick<FinanceEntry, "date" | "merchant" | "amountCents" | "kind" | "category" | "account" | "description" | "note" | "icon">> & { billPlanId?: string | null };
 export interface FinanceRecordSnapshot { entry: FinanceEntry; path: string; version: string }
 /** "default" or a validated YYYY-MM month. */

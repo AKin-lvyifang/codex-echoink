@@ -59,7 +59,9 @@ function text(message: AgentMessage | undefined): string {
 /** Same draft-first ceiling as the visible mobile Composer. */
 export function mobileCompanyPermission(store: MobileStore, id: string): MobilePermission {
   const task = store.getSession(id), draft = task?.draftContext;
-  const permission = draft?.selectedMode === "plan" ? "read-only" : draft?.selectedPermission === "danger-full-access" ? "full-access" : draft?.selectedPermission ?? task?.runs?.at(-1)?.permission ?? store.permission;
+  // A read-only relay must not lower the next dispatch's or judgment's permission.
+  const last = task?.companyRole === "router" ? task.runs?.slice().reverse().find(run => !run.companyProgrammatic) : task?.runs?.at(-1);
+  const permission = draft?.selectedMode === "plan" ? "read-only" : draft?.selectedPermission === "danger-full-access" ? "full-access" : draft?.selectedPermission ?? last?.permission ?? store.permission;
   return narrower(permission, store.permission);
 }
 
@@ -184,6 +186,7 @@ export async function startMobileCompany(input: MobileCompanyHostInput & Readonl
         return task.companyRole === "worker" && dispatch ? companyWorkerPrompt(dispatch.projectId ? service.projectOf(dispatch.projectId) : undefined) : "";
       },
       isJudging: key => approvals.isJudging(key),
+      pendingRouterReport: id => service.pendingRouterReport(id),
       folderGrants: id => service.workerFolderGrants(id),
       tools: (task, approvalKey) => approvalKey ? [approvals.decisionSpec(task.id, approvalKey)].filter((spec): spec is NonNullable<typeof spec> => !!spec) : task.companyRole === "router" && task.agentId === GENERAL_ASSISTANT_ID ? companyRouterToolSpecs(service, task.id)
         : task.companyRole === "worker" && service.dispatchOf(task.id) ? companyWorkerToolSpecs(service, task.id) : []

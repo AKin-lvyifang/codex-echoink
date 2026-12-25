@@ -20,13 +20,17 @@ export class CompanyStore {
   }
   snapshot(): CompanyDocument { return this.doc; }
   subscribe(listener: () => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
-  /** Applies one change in memory, then writes atomically; listeners see the new state at once. */
+  /** Serialize the whole change. Only a durable record can become a visible receipt. */
   async mutate(change: (doc: CompanyDocument) => CompanyDocument): Promise<CompanyDocument> {
     await this.load();
-    const next = normalizeCompanyDocument(change(structuredClone(this.doc)));
-    this.doc = next;
-    for (const listener of this.listeners) listener();
-    await serializePiNativeFileWrite(this.file, () => atomicWriteJsonFile(this.file, structuredClone(next), "公司记录", value => normalizeCompanyDocument(value)));
-    return next;
+    return serializePiNativeFileWrite(this.file, async () => {
+      const next = normalizeCompanyDocument(change(structuredClone(this.doc)));
+      await atomicWriteJsonFile(this.file, next, "公司记录", value => normalizeCompanyDocument(value));
+      this.doc = next;
+      for (const listener of this.listeners) {
+        try { listener(); } catch { /* A view cannot roll back a durable change. */ }
+      }
+      return next;
+    });
   }
 }

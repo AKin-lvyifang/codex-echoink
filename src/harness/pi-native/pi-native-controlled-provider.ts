@@ -1,3 +1,4 @@
+import { companyToolDescription } from "../../company/tool-specs";
 import type { DiscoveredProviderModel } from "../../settings/provider-model-discovery";
 import {
   createAssistantMessageEventStream,
@@ -439,7 +440,7 @@ export function buildPiNativeProviderContext(
       : {
           tools: stableToolOrder(context.tools).map((tool) => ({
             name: tool.name,
-            description: tool.description,
+            description: companyToolDescription(tool, context.tools),
             parameters: structuredClone(tool.parameters),
             ...(tool.constrainedSampling === undefined
               ? {}

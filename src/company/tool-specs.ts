@@ -29,14 +29,20 @@ function shaped<T>(args: unknown): T { return args as T; }
 const moduleSchema = () => Type.Union([...AGENT_MODULE_IDS.map(id => Type.Literal(id)), Type.Literal("none")]);
 const s = (max: number, min = 1) => Type.String({ minLength: min, maxLength: max });
 
+/** A desktop session can serve both writable and read-only turns. Describe only this turn's tools. */
+export function companyToolDescription(tool: { name: string; description: string }, tools?: readonly { name: string }[]): string {
+  if (tool.name !== "task_dispatch" || !tools?.some(t => t.name === "staff_propose")) return tool.description;
+  return "要求员工学会新方法、掌握新技能或今后遵循新标准时，先用 staff_propose（kind=upgrade），由卡片派发。" + tool.description;
+}
+
 export function companyRouterToolSpecs(port: CompanyToolPort, routerId: string): CompanyToolSpec[] {
   return [
     { name: "company_roster", label: "查员工名单",
-      description: "列出公司里的员工：编号、名字、负责什么。派活前先看名单，选最合适的人；名单包含七个模块的负责人和未指定状态。模块活必须交模块负责人；未指定时先指定。只有不属于模块的杂活交给通才。",
+      description: "安排任务前先查员工编号、姓名、职责和模块负责人。按职责中的业务对象选人。一次性杂活找不到合适员工时才交给通才。",
       parameters: Type.Object({}, { additionalProperties: false }),
       run: () => Promise.resolve(port.roster()) },
     { name: "task_dispatch", label: "派活",
-      description: "把一件活派给一位员工，员工在自己的独立对话里做。立刻返回“已派出”和任务编号，不等做完；做完后员工的汇报会自动回到这张卡片。moduleId 必须说明任务属于哪个模块；只有不属于任何模块的杂活填 none。未指定模块负责人时也必须调用本工具，agentId 可以不填；程序只展示指定入口，不创建任务。brief 写清要做什么、交付什么，一两句话。员工能读写整个库；只有派给专家、且要写到它模块以外的文件夹时（比如用户自己的账本目录），才用 folders 列出要开放写入的库内文件夹，只对这件活有效。",
+      description: "按总助规则选人后，直接派发本次单人任务。小活由总助直接做。员工在独立对话里执行，立即返回任务编号，完成后自动汇报。moduleId 填对应模块，非模块填 none。没有模块负责人时也调用本工具，留空 agentId，只显示指定入口。brief 写明目标、完成标准、交付物和进度。只有专家需写入负责模块以外的库内文件夹时才填 folders，仅本次有效。",
       parameters: Type.Object({ agentId: Type.Optional(s(128)), moduleId: moduleSchema(), brief: s(1000), title: Type.Optional(s(64)), folders: Type.Optional(Type.Array(s(400), { maxItems: 20 })) }, { additionalProperties: false }),
       run: args => port.dispatch(routerId, shaped<{ agentId?: string; brief: string; title?: string; moduleId?: AgentModuleId | "none"; folders?: string[] }>(args)) },
     { name: "task_message", label: "给员工带话",

@@ -1,3 +1,4 @@
+import { normalizeStaffProposals } from "./staff-proposals";
 import { AGENT_MODULE_IDS, type AgentModuleId } from "../agents/types";
 import { COMPANY_MAX_RUNNING, COMPANY_REPORT_SUMMARY_LIMIT, COMPANY_STAFF_ACTIVITY_LIMIT, COMPANY_STAFF_ACTIVITY_TITLE_LIMIT, COMPANY_STAFF_ACTIVITY_SUMMARY_LIMIT, type CompanyDispatch, type CompanyDocument, type CompanyEvent, type CompanyMilestone,
   type CompanyOwnerRequest, type CompanyPlanTask, type CompanyProject, type CompanyReport, type CompanyStaffActivity } from "./types";
@@ -30,7 +31,8 @@ export function normalizeCompanyDocument(value: unknown): CompanyDocument {
     return [{ id: str(r.id, 128), routerConversationId: str(r.routerConversationId, 256), moduleId: r.moduleId as AgentModuleId, brief: str(r.brief, 1000),
       ...(str(r.projectId, 128) ? { projectId: str(r.projectId, 128) } : {}), ...(str(r.planTaskId, 64) ? { planTaskId: str(r.planTaskId, 64) } : {}), ...(str(r.dispatchId, 256) ? { dispatchId: str(r.dispatchId, 256) } : {}), ...(str(r.title, 64) ? { title: str(r.title, 64) } : {}), ...(project ? { proposal: { name: project.name, background: project.background, goal: project.goal, criteria: project.criteria, roles: project.roles, plan: project.plan, ...(project.dueLabel ? { dueLabel: project.dueLabel } : {}) } } : {}) }];
   });
-  return { schemaVersion: 1, projects, dispatches, events, staffActivities, ...(ownerRequests.length ? { ownerRequests } : {}) };
+  const staffProposals = normalizeStaffProposals(raw.staffProposals);
+  return { schemaVersion: 1, projects, dispatches, events, staffActivities, ...(staffProposals.length ? { staffProposals } : {}), ...(ownerRequests.length ? { ownerRequests } : {}) };
 }
 
 /** The source is the formal Pi turn identity, never a timestamp or a text prefix. */
@@ -74,6 +76,10 @@ function normalizeDispatch(value: unknown): CompanyDispatch | null {
   const r = rec(value); const id = str(r?.id, 256), routerConversationId = str(r?.routerConversationId, 256), agentId = str(r?.agentId, 128);
   if (!r || !id || !routerConversationId || !agentId || !DISPATCH_STATUS.includes(r.status as string)) return null;
   const report = normalizeReport(r.report), wake = rec(r.wake), wakeText = str(wake?.text, 4000);
+  const earlierReports = (Array.isArray(r.earlierReports) ? r.earlierReports : []).flatMap(item => {
+    const saved = rec(item), id = str(saved?.id, 128), text = str(saved?.text, 16000);
+    return id && text ? [{ id, text }] : [];
+  });
   const pending = rec(r.reportPending), pendingId = str(pending?.id, 128);
   return { id, routerConversationId, agentId, ...(AGENT_MODULE_IDS.includes(r.moduleId as AgentModuleId) || r.moduleId === "none" ? { moduleId: r.moduleId as AgentModuleId | "none" } : {}),
     ...(str(r.ownerDeviceId, 128) ? { ownerDeviceId: str(r.ownerDeviceId, 128) } : {}), brief: str(r.brief, 1000), status: r.status as CompanyDispatch["status"],
@@ -86,6 +92,7 @@ function normalizeDispatch(value: unknown): CompanyDispatch | null {
     ...(time(r.startedAt) !== undefined ? { startedAt: time(r.startedAt) } : {}), ...(time(r.endedAt) !== undefined ? { endedAt: time(r.endedAt) } : {}),
     ...(report ? { report } : {}), ...(str(r.answer, 600) ? { answer: str(r.answer, 600) } : {}),
     ...(report && pendingId ? { reportPending: { id: pendingId, ...(str(pending?.tail, 1000) ? { tail: str(pending?.tail, 1000) } : {}) } } : {}),
+    ...(earlierReports.length ? { earlierReports } : {}),
     ...(wakeText ? { wake: { text: wakeText, byPerson: wake?.byPerson === true } } : {}) };
 }
 function normalizeEvent(value: unknown): CompanyEvent | null {

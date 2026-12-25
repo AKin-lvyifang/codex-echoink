@@ -157,6 +157,7 @@ export type MessageListRenderOptions = MessageRenderScheduleOptions;
 export interface MessageListRenderedRow {
   readonly element: HTMLElement;
   readonly messageIds: readonly string[];
+  readonly hasProposals?: boolean;
 }
 
 /** 只读展示快照：当前 Agent 名称、头像与等待态人格。 */
@@ -167,6 +168,7 @@ export interface AgentIdentityView {
 }
 
 export interface MessageApprovalDecisionBinding {
+  readonly settingsCard?: Readonly<import("../../plugin/agent-settings").SettingsCard>;
   readonly target: string;
   readonly preview: string;
   readonly deleteAction?: boolean;
@@ -1268,7 +1270,8 @@ export class CodexMessageListRenderer {
       const messages = row.kind === "assistantTurn" ? row.turn.messages
         : row.kind === "turnProcess" ? [...row.turn.processMessages, row.turn.finalAnswer]
           : [row.message];
-      visible.push({ element, messageIds: messages.map(message => message.id) });
+      const hasProposals = messages.some(m => m.role === "tool" && (m.settingsCard || m.title === "staff_propose" || m.title === "settings_update"));
+      visible.push({ element, messageIds: messages.map(message => message.id), hasProposals });
     }
     env.onAfterRenderRows(env.virtualListEl, visible);
   }
@@ -4201,6 +4204,7 @@ export class CodexMessageListRenderer {
     const env = this.requireEnv();
     if (env.hideApprovalCards) return;
     const binding = env.resolveApprovalDecision?.(message) ?? null;
+    if (message.settingsCard || binding?.settingsCard) return;
     const state = approvalStateForMessage(message)
       ?? (binding ? "waiting_approval" : null);
     if (!state) return;

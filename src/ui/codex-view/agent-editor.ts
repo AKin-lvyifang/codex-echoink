@@ -200,6 +200,8 @@ export class AgentEditorController {
     this.renderIdentity(fields);
     this.renderModel(fields);
     this.renderPersona(fields);
+    if (!root.ownerDocument.body.classList.contains("is-mobile") && !this.isOnboardingCreation()
+      && !expert && this.draft.agent.id !== GENERAL_ASSISTANT_ID) this.renderRoleKnowledge(fields);
     this.renderCompanyApproval(fields);
     if (this.draft.agent.id !== GENERAL_ASSISTANT_ID) this.renderResponsibilities(fields);
     this.resourceArea = null;
@@ -313,6 +315,8 @@ export class AgentEditorController {
     if (agent.id !== GENERAL_ASSISTANT_ID) return;
     const section = this.section(parent, this.t("员工审批", "Employee approvals"));
     section.classList.add("echoink-agent-company-approval");
+    section.dataset.echoinkFocusKey = "agent:employee-approval";
+    section.tabIndex = -1;
     const choices = createOriginRadioGroup(section, agent.companyApprovalMode ?? "user", this.t("员工审批", "Employee approvals"), value => {
       agent.companyApprovalMode = value === "assistant" ? "assistant" : "user";
       this.changed();
@@ -685,6 +689,26 @@ export class AgentEditorController {
     input.addEventListener("compositionend", update);
   }
 
+  private renderRoleKnowledge(parent: HTMLElement): void {
+    const label = this.t("岗位知识", "Role knowledge");
+    const section = this.section(parent, label);
+    section.classList.add("echoink-agent-editor-major");
+    const input = this.el(section, "textarea", "echoink-agent-editor-persona");
+    input.dataset.field = "knowledgeInstructions";
+    input.setAttribute("aria-label", label);
+    input.placeholder = this.t("输入工作方法、规范或标准", "Enter work methods, guidelines, or standards");
+    input.value = this.draft!.agent.knowledgeInstructions ?? "";
+    input.oninput = () => {
+      this.draft!.agent.knowledgeInstructions = input.value;
+      input.setAttribute("aria-invalid", String(this.roleKnowledgeTooLong()));
+      this.changed();
+    };
+  }
+
+  private roleKnowledgeTooLong(): boolean {
+    return agentPersonaLength(this.draft?.agent.knowledgeInstructions ?? "") > AGENT_PERSONA_MAX_LENGTH;
+  }
+
   private refresh(): void {
     if (!this.root || !this.draft) return;
     const invalidName = !normalizeAgentDisplayName(this.draft.agent.name);
@@ -694,7 +718,9 @@ export class AgentEditorController {
     const fields = this.root.querySelector("fieldset"); if (fields) fields.disabled = !!this.busy;
     this.root.setAttribute("aria-busy", String(!!this.busy));
     for (const button of Array.from(this.root.querySelectorAll<HTMLButtonElement>(".echoink-agent-editor-back,.echoink-agent-editor-header button,.echoink-agent-editor-footer button"))) button.disabled = !!this.busy;
-    if (this.saveButton) { this.saveButton.disabled = !!this.busy || agentPersonaLength(this.draft.agent.persona ?? "") > AGENT_PERSONA_MAX_LENGTH || invalidName && !this.canUseOnboardingPreset() || this.invalidAgent() || this.loadingResources || !!this.deleteCounts; setAmicroButtonPending(this.saveButton, this.busy === "save"); }
+    const overLimit = this.roleKnowledgeTooLong();
+    if (overLimit && this.status) this.status.textContent = this.t("请将岗位知识缩短到 4000 字以内。", "Shorten role knowledge to 4,000 characters or fewer.");
+    if (this.saveButton) { this.saveButton.disabled = !!this.busy || overLimit || agentPersonaLength(this.draft.agent.persona ?? "") > AGENT_PERSONA_MAX_LENGTH || invalidName && !this.canUseOnboardingPreset() || this.invalidAgent() || this.loadingResources || !!this.deleteCounts; setAmicroButtonPending(this.saveButton, this.busy === "save"); }
     for (const [id, element] of this.ownership) {
       const selected = this.draft.moduleIds.includes(id);
       const owner = getModuleOwner(this.host.settings.agentRegistry, id);
@@ -707,7 +733,7 @@ export class AgentEditorController {
     for (const { check, ids } of this.mcpChecks) { const count = ids.filter(id => this.selected(id)).length; check.checked = !!ids.length && count === ids.length; check.indeterminate = count > 0 && count < ids.length; }
   }
   private async save(): Promise<void> {
-    if (!this.draft || this.busy || this.invalidAgent()) return;
+    if (!this.draft || this.busy || this.invalidAgent() || this.roleKnowledgeTooLong()) return;
     if (agentPersonaLength(this.draft.agent.persona ?? "") > AGENT_PERSONA_MAX_LENGTH) {
       this.root?.querySelector<HTMLTextAreaElement>("[data-field=persona]")?.focus();
       return;
@@ -721,6 +747,8 @@ export class AgentEditorController {
     if (!isExpertAgent(agent)) {
       agent.position = agent.position.trim();
       agent.positionDescription = agentPositionDescription(agent).trim();
+      if (agent.knowledgeInstructions?.trim()) agent.knowledgeInstructions = agent.knowledgeInstructions.trim();
+      else delete agent.knowledgeInstructions;
     }
     this.busy = "save"; this.error = ""; this.refresh();
     try {

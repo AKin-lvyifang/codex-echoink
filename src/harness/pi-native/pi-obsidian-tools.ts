@@ -10,7 +10,7 @@ import { OBSIDIAN_CLI_COMMANDS, normalizeObsidianCliRequest, obsidianCliEffect, 
 import { PI_FINANCE_TOOL_IDS, isFinanceTool, normalizeFinanceToolRequest, financeToolEffect, financeIntentWithJudgment, type PiFinanceToolId } from "./finance-tool-policy";
 import { getDecisionClient } from "../../membership/decision-client";
 import { createPiFinanceToolDefinitions } from "./pi-finance-tool-definitions";
-import { financeValueVersion } from "../../lifestyle/finance-operation-types";
+import { FinanceLocationConflict, financeValueVersion } from "../../lifestyle/finance-operation-types";
 import { PiObsidianReadDeadline } from "./pi-obsidian-read-deadline";
 
 const { isDeepStrictEqual } = getDesktopUtil();
@@ -174,6 +174,7 @@ export class PiObsidianToolSecurity implements PiVaultAdditionalToolSecurityPort
       if (request && effect === "read") signal?.throwIfAborted();
       this.calls.set(event.toolCallId, call);
     } catch (error) {
+      if (isFinanceTool(event.toolName) && error instanceof FinanceLocationConflict) return { block: true as const, reason: error.message };
       const code = error instanceof Error ? error.message : "tool_policy_blocked";
       return { block: true as const, reason: ["approval_denied", "approval_cancelled", "authorization_failed"].includes(code) || /^obsidian_[a-z_]+$/u.test(code) || /^finance_/u.test(code) ? code : "tool_policy_blocked" };
     }

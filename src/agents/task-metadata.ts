@@ -2,7 +2,7 @@ import { GENERAL_ASSISTANT_ID } from "./types";
 import { normalizeAgentId } from "./registry";
 
 export type ConversationTaskStatus = "running" | "waiting" | "completed" | "interrupted";
-/** Router = a general assistant card that only dispatches; worker = a task the router dispatched. */
+/** Router = a general assistant card that can dispatch; worker = a task the router dispatched. */
 export type ConversationCompanyRole = "router" | "worker";
 export interface TaskPendingResponse {
   runId: string;

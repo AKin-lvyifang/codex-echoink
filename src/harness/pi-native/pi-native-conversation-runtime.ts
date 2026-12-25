@@ -1,3 +1,4 @@
+import { isSettingsTool, settingsReceipt } from "./pi-settings-history";
 import { GENERAL_ASSISTANT_ID } from "../../agents/types";
 import { COMPANY_ROUTER_TOOLS } from "../../agents/capability-core";
 import { ToolRoundBudget } from "../../agents/tool-round-budget";
@@ -131,7 +132,7 @@ import {
   normalizePiChatPreparedDocuments,
   preflightPiAnthropicDocumentRequest
 } from "./pi-document-context";
-import { RESOURCE_LOOKUP, directResourceToolNames } from "../resource-lookup";
+import { RESOURCE_LOOKUP, directResourceToolNames, routerDirectToolNames } from "../resource-lookup";
 import { shortSocialTurn } from "../short-social-turn";
 import type { PersonalMemorySourceReference } from "../../settings/settings";
 import { calculatePiEffectiveInputBudget, latestPiContextLedger } from "./pi-context-budget";
@@ -457,6 +458,7 @@ export interface PiNativeAgentSessionFactoryResult {
   memoryToolNames?: readonly string[];
   /** Existing authorized read-only external Tools that `/ask` may use for freshness checks. */
   externalReadToolNames?: readonly string[];
+  webPageReadToolNames?: readonly string[];
   isToolCurrentlyEnabled?: (name: string) => boolean;
   warnings?: readonly string[];
 }
@@ -783,6 +785,7 @@ interface ActiveConversation {
   planToolNames: readonly string[];
   memoryToolNames: readonly string[];
   externalReadToolNames: readonly string[];
+  webPageReadToolNames?: readonly string[];
   isToolCurrentlyEnabled?: (name: string) => boolean;
   registeredToolNames: ReadonlySet<string>;
   sessionManager: SessionManager;
@@ -1581,7 +1584,6 @@ export class PiNativeConversationRuntime {
     const selectionAnnotations = normalizeSelectionAnnotations(request.selectionAnnotations);
     const documents = normalizePiChatPreparedDocuments(request.documents);
     const mode = normalizePiChatMode(request.mode);
-    const permission = normalizePiWorkspacePermission(request.permission);
     let catalog = await this.catalog.get(request.conversationId);
     if (!catalog) {
       const cwd = await this.options.resolveConversationCwd(
@@ -1610,6 +1612,10 @@ export class PiNativeConversationRuntime {
     }
 
     assertPiSubmissionActive(request.signal);
+    // Reports share the user's session, never its write authority. A bound judgment
+    // has a separate approval-only tool registry and needs the original permission.
+    const permission = catalog.companyRole === "router" && request.companyProgrammatic && !request.companyApprovalKey
+      ? "read-only" : normalizePiWorkspacePermission(request.permission);
     // Pi's extension callbacks are observational and cannot veto the SDK's prompt.
     // Verify before judgment or any model work, then keep the package private to this run.
     const verifiedCommunityExpert = catalog.agentId ? await this.options.verifyCommunityExpertRun?.(catalog.agentId) : undefined;
@@ -2517,6 +2523,7 @@ export class PiNativeConversationRuntime {
       const direct = new Set(directResourceToolNames(run.requestText, names));
       if (active.catalog.companyRole === "router") {
         for (const name of COMPANY_ROUTER_TOOLS) direct.add(name);
+        if (!run.companyProgrammatic) for (const name of routerDirectToolNames(names, active.webPageReadToolNames)) direct.add(name);
       }
       const branch = active.sessionManager.getBranch();
       if (run.requiresFreshnessVerification) direct.add("web_search");
@@ -3691,6 +3698,7 @@ export class PiNativeConversationRuntime {
       generationInputBudget: created.generationInputBudget,
       defaultToolNames: Object.freeze(created.session.getActiveToolNames()),
       isToolCurrentlyEnabled: created.isToolCurrentlyEnabled,
+      webPageReadToolNames: created.webPageReadToolNames,
       planToolNames: Object.freeze([
         ...(created.planToolNames ?? [])
       ]),
@@ -7830,8 +7838,10 @@ function runtimeToolPayloadForProjection(
   execution: Readonly<ActiveProductRun>,
   toolName: string,
   payload: unknown,
-  isError = false
+  isError?: boolean
 ): unknown {
+  // Only terminal events supply isError. Never send proposed values as progress or as a receipt.
+  if (isSettingsTool(toolName) && isError === undefined) return undefined;
   if (!execution.knowledgeObservation) {
     return payload;
   }
@@ -7846,6 +7856,10 @@ function runtimeToolPayloadForProjection(
       });
     }
     return Object.freeze({ status: isError ? "failed" : "completed", ...(details?.userReceipt ? { userReceipt: details.userReceipt } : {}) });
+  }
+  if (isSettingsTool(toolName)) {
+    const card = settingsReceipt(toolName, safeAgentToolResultDetails(payload));
+    if (card) return { details: { source: "echoink-settings", ...card } };
   }
   const metadata = piKnowledgeToolDisplayMetadata(toolName, payload);
   return Object.freeze({

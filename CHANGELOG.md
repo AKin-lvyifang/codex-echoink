@@ -1,5 +1,57 @@
 # Changelog
 
+## 2.10.6 - 2026-12-25
+<!-- release-type: feat -->
+### 2.10.6 · 总助能办小事，也会帮你招人
+
+![EchoInk 2.10.6 总助能办小事，也会帮你招人](https://raw.githubusercontent.com/AKin-lvyifang/codex-echoink/2.10.6/assets/releases/echoink-agent-2.10.6-release.png)
+
+### 中文
+
+类型：新功能
+
+#### 更新内容
+
+- **小事直接交给总助。** 总助可以查笔记、改一小段文字、记一笔账。电脑端还能加待办、用 Obsidian 命令行查询。写文档、整理大量资料这类大活，仍然交给员工。记账需要开启财务并具备 PRO 或 Max 权益。
+- **长期工作缺人手，总助会申请招人。** 电脑端的招聘卡会列出岗位、职责和首项任务。你可以核对岗位知识，勾选需要的技能和 MCP 工具。点「同意招聘」后，新员工才会上岗并接手任务。
+- **给现有员工补上新方法。** 已有合适的普通员工时，总助可以在电脑端申请给他补充岗位知识、技能或工具。点「同意补充」后才会保存。你也可以在员工编辑页自己修改「岗位知识」。
+- **让 Agent 帮你改设置。** 在电脑端说“把自动归档改成 30 天”，Agent 会列出修改前后的差异，你确认后才保存。API Key、云同步和员工审批仍需自己到设置里改。
+- 修复电脑端总助调用 Obsidian 命令行查询失败的问题。
+- **补记 2.10.4 的两项修复。** 修改笔记时，批准按钮不再随滚动消失。会话文件的修改时间变化后，消息也能正常发出。
+
+#### 如何使用
+
+1. 在电脑端打开总助对话，直接说“帮我加一条待办，明天交报告”。已开启财务的 PRO 或 Max 用户也可以说“早餐 16 元，帮我记一笔”。
+2. 在可写的对话里，看到招聘卡、补充能力卡或「修改 EchoInk 设置」卡时，先核对内容，再决定是否点「同意招聘」「同意补充」或「确认修改」。
+
+#### 下载与升级
+
+在 Obsidian 的第三方插件页检查更新。手动升级时，从本页下载 `main.js`、`manifest.json` 和 `styles.css`，替换插件目录里的同名文件，保留 `data.json`。需要 Obsidian 1.11.4 或更新版本。
+
+### English
+
+**2.10.6 · Your chief assistant handles small tasks and helps you hire**
+
+Type: New
+
+#### What's new
+
+- **Give your assistant a small task.** It can find a note, edit a passage or log an expense. On desktop, it can also add a to-do and run Obsidian CLI queries. It still delegates larger jobs like drafting reports or organizing a collection of notes. Logging expenses requires PRO or Max with Finance enabled.
+- **Hire for ongoing work.** When your team needs a specialist, the **Hire** card on desktop shows the role, duties and first task. Review any role knowledge and select the skills and MCP tools you want to grant. The new employee joins and gets the assignment only after you select **Hire**.
+- **Teach an existing employee a new method.** On desktop, the assistant can propose adding role knowledge, skills or tools to a regular employee. Select **Approve update** to save the changes. You can also edit **Role knowledge** in the employee editor.
+- **Ask an agent to change a setting.** On desktop, try “Archive conversations after 30 days.” Review the old and new values before you confirm. You still manage API keys, Cloud Sync and employee approvals yourself in settings.
+- Fixed an issue that prevented the assistant from running Obsidian CLI queries on desktop.
+- **Two fixes shipped in 2.10.4.** The approval button now stays visible when you scroll while reviewing a note edit. You can send messages even if the conversation file’s modification time has changed.
+
+#### How to use
+
+1. Open a chat with your assistant on desktop and say “Add a to-do to submit my report tomorrow.” If you have PRO or Max with Finance enabled, try “Log 16 yuan for breakfast.”
+2. In a chat with write access, review the **Hire**, **Update capabilities** or **Change EchoInk settings** card. If you agree, select **Hire**, **Approve update** or **Confirm changes**, respectively.
+
+#### Download and upgrade
+
+Check for updates in Obsidian’s Community plugins settings. To upgrade manually, download `main.js`, `manifest.json` and `styles.css` from this release and replace the matching files in your plugin folder. Keep `data.json`. Requires Obsidian 1.11.4 or later.
+
 ## 2.10.5 - 2026-12-25
 <!-- release-type: feat -->
 ### 2.10.5 · 打开 Life，看看最近过得怎么样

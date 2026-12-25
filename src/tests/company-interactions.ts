@@ -10,6 +10,10 @@ import { companyApprovals, companyDecisionBinding, CompanyInteractionController,
 import { chooseCompanyProjectRoot, companyRouterPermission, ensureCompanyProjectFolder } from "../company/folder-bridge";
 import { createCompanyHost, startCompanyService } from "../company/plugin-host";
 import { CompanyConversationCard } from "../ui/codex-view/company-card";
+import { ConversationProposals } from "../ui/codex-view/conversation-proposals";
+import { ProposalCards } from "../ui/codex-view/proposal-cards";
+import { AgentSettingsService } from "../plugin/agent-settings";
+import type { ChatMessage, StoredSession } from "../settings/settings";
 import { CodexMessageListRenderer } from "../ui/codex-view/message-list";
 import { CodexView } from "../ui/codex-view";
 import { InteractionDockController } from "../ui/codex-view/interaction-dock";
@@ -32,6 +36,7 @@ export async function runCompanyInteractionTests(document: Document): Promise<vo
   installCompanyTestDom(document);
   const root = await mkdtemp(path.join(tmpdir(), "echoink-company-interactions-"));
   try {
+    await proposalRows(document);
     await sharedSurfaces(document, path.join(root, "shared.json"));
     await questionDraftSurvivesProjectRefresh(document, path.join(root, "question-draft.json"));
     await approvalFocusContrast(document);
@@ -43,6 +48,65 @@ export async function runCompanyInteractionTests(document: Document): Promise<vo
     await reportDeliveryAfterApproval(path.join(root, "uncertain-report"), false);
     console.log("PASS company interactions: H3/H4 shared broker and Question surfaces, M1 proposal, M5 directory/access, M6 truthful acceptance, final-report outbox drains once after approval turns");
   } finally { await rm(root, { recursive: true, force: true }); }
+}
+
+async function proposalRows(document: Document) {
+  const identity = { conversationId: "assistant", piSessionId: "pi", productRunId: "r", toolCallId: "change" };
+  const message: ChatMessage = { role: "tool", title: "settings_update", text: "", id: "pi:pi:leaf:a:tool:change", runId: "r", createdAt: 1 };
+  const session = { id: identity.conversationId, piSessionId: "pi", bodyAuthority: "pi_session_only", messages: [message] } as StoredSession;
+  const broker = new PiAgentApprovalBroker();
+  const service = new AgentSettingsService({ settings: { settingsLanguage: "zh-CN" } } as never, {} as never);
+  const plugin = { companyService: null, onCompanyProposalsChanged: () => () => {}, settings: { activeSessionId: session.id, settingsLanguage: "zh-CN" }, getAgentSettings: () => service,
+    piAgentApprovalBinding: broker.bindingFor.bind(broker), subscribePiAgentApproval: broker.subscribeRun.bind(broker) } as unknown as CodexForObsidianPlugin;
+  const owner = new AbortController();
+  const opened: string[] = [];
+  const source = new ConversationProposals(plugin, session, () => cards.refresh(), dest => opened.push(dest), owner.signal);
+  const cards = new ProposalCards(session, plugin, source, document.defaultView!);
+  const row = document.body.createDiv(), other = document.body.createDiv();
+  const answer = row.createDiv({ cls: "codex-assistant-turn-final" });
+  const footer = answer.createDiv({ cls: "codex-agent-footer" });
+  const rows = [{ element: row, messageIds: [message.id], hasProposals: true }, { element: other, messageIds: ["unrelated"], hasProposals: true }];
+  const changes = [{ key: "autoArchiveDays", name: "自动归档", before: 0, beforeText: "关闭", after: 30, afterText: "30 天" }];
+  const issue = (requestId: string) => {
+    const card = service.card("not_saved", changes);
+    service.publish(identity, card);
+    return broker.waitForDecision({ ...identity, requestId, target: "EchoInk", preview: "retry", settingsCard: card });
+  };
+  const primary = () => row.querySelector<HTMLButtonElement>(".echoink-proposal-host button.is-primary");
+  try {
+    const first = issue("original");
+    cards.render(rows);
+    const old = primary()!;
+    assert.equal(old.textContent, "重试");
+    assert.ok(old.closest(".echoink-proposal-host") === footer.previousElementSibling);
+    assert.equal(other.childElementCount, 0);
+    cards.render(rows);
+    assert.ok(primary() === old, "an unchanged approval survives a viewport refresh");
+    old.click(); old.click(); assert.equal(await first, true);
+    const next = issue("same-preview-new-ticket");
+    await waitUntil(() => !!primary() && primary() !== old);
+    old.click(); assert.ok(broker.bindingFor(identity), "the detached button cannot approve a replacement");
+    row.querySelector<HTMLButtonElement>("button.is-secondary")!.click();
+    assert.equal(await next, false);
+    message.settingsCard = { outcome: "not_saved", state: "fail", rows: changes, message: "设置未能保存，原设置保持不变。请重试。" };
+    cards.render(rows);
+    assert.equal(row.querySelector("button"), null);
+    assert.equal(row.querySelectorAll("table").length, 1);
+    assert.equal(row.querySelector("[role=alert]")?.textContent, "设置未能保存，原设置保持不变。");
+    message.settingsCard = { outcome: "unverified", state: "fail", message: "保存结果未能核实，请打开设置核对，不要重复执行。", rows: [
+      ...changes, { key: "finance", name: "财务", before: false, after: true, beforeText: "关闭", afterText: "开启" },
+      { key: "todoReminders", name: "待办到期提醒", before: false, after: true, beforeText: "关闭", afterText: "开启" }
+    ] };
+    cards.render(rows);
+    assert.equal(row.querySelector("[role=alert]")?.textContent, "保存结果未能核实，请打开设置核对。");
+    for (const jump of row.querySelectorAll<HTMLButtonElement>("button")) {
+      assert.equal(jump.textContent, "前往设置");
+      jump.click();
+    }
+    assert.deepEqual(opened, ["autoArchive", "modules", "todoReminders"]);
+    assert.equal(broker.bindingFor(identity), null);
+    console.log("PASS desktop proposal DOM: scoped row, stable control, identical retry ticket replacement, historical receipt has no approval");
+  } finally { cards.dispose(); owner.abort(); broker.dispose(); row.remove(); other.remove(); }
 }
 
 async function compactTooltipLifecycle(document: Document): Promise<void> {

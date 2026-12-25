@@ -7,7 +7,7 @@ export type CompanyApprovalDecision = "approve" | "reject" | "defer";
 export interface CompanyApprovalTicket {
   readonly key: string;
   readonly dispatch: CompanyDispatch;
-  readonly binding: Pick<PiAgentApprovalDecisionBinding, "deleteAction" | "target" | "preview"> & { decide(decision: "approve" | "reject"): boolean | Promise<boolean> };
+  readonly binding: Pick<PiAgentApprovalDecisionBinding, "deleteAction" | "humanOnly" | "target" | "preview"> & { decide(decision: "approve" | "reject"): boolean | Promise<boolean> };
 }
 export interface CompanyApprovalHost {
   tickets(): readonly CompanyApprovalTicket[];
@@ -81,7 +81,8 @@ export class CompanyApprovalCoordinator {
     }
   }
   private eligible(ticket: CompanyApprovalTicket): boolean {
-    return !ticket.binding.deleteAction && ticket.dispatch.permission !== "read-only"
+    return ticket.dispatch.id !== ticket.dispatch.routerConversationId
+      && !ticket.binding.humanOnly && !ticket.binding.deleteAction && ticket.dispatch.permission !== "read-only"
       && (ticket.dispatch.turnPermission ?? ticket.dispatch.permission) !== "read-only" && this.host.canJudge(ticket);
   }
   private current(judgment: Judgment): CompanyApprovalTicket | undefined {

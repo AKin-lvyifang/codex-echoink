@@ -1,4 +1,6 @@
-import { AGENT_MODULE_IDS, AGENT_MODULE_NAMES, type AgentModuleId } from "../agents/types";
+import type { StaffAnchor, StaffHost, StaffRequest } from "./staff-proposals";
+import { StaffWorkflow } from "./staff-workflow";
+import { AGENT_MODULE_IDS, AGENT_MODULE_NAMES, GENERALIST_AGENT_ID, type AgentModuleId } from "../agents/types";
 import { COMPANY_MAX_OPEN_PER_ROUTER, COMPANY_MAX_RUNNING, type CompanyOwnerRequest, type CompanyDispatch, type CompanyDocument, type CompanyEvent, type CompanyPlanTask, type CompanyProject, type CompanyReport, type CompanyStaffActivity } from "./types";
 import { dispatchForPlanTask, fallbackReport, pendingDecisions, projectAllDone, projectCounts, projectFolderName, readyPlanTasks, reportMessage, startableQueued, normalizeStaffActivity, staffActivitySourceKey } from "./logic";
 import type { CompanyToolPort } from "./tool-specs";
@@ -14,6 +16,7 @@ export interface CompanyRecordStore {
 }
 /** Everything the service needs from the plugin; tests supply a fake. */
 export interface CompanyHost {
+  staff?: StaffHost;
   now(): number;
   newId(prefix: string): string;
   agents(): readonly Readonly<{ id: string; name: string; position: string; hired: boolean }>[];
@@ -31,6 +34,7 @@ export interface CompanyHost {
   steer(conversationId: string, text: string): Promise<boolean>;
   stop(conversationId: string): Promise<void>;
   lastAssistantText(conversationId: string): Promise<string | undefined>;
+  workerCompleted?(conversationId: string): boolean;
   setRouterMetadata(routerId: string, patch: Readonly<{ companyRole?: "router"; projectId?: string }>): Promise<void>;
   ensureFolder(projectName: string, routerId: string): Promise<string | null>;
   /** Refresh and mark the router card unread, without starting a model turn. */
@@ -47,7 +51,43 @@ const PERMISSIONS: readonly CompanyPermission[] = ["read-only", "workspace-write
 export class CompanyService implements CompanyToolPort {
   private readonly assignmentFlights = new Map<string, Promise<string>>();
   private scheduling: Promise<void> = Promise.resolve();
-  constructor(private readonly store: CompanyRecordStore, private readonly host: CompanyHost, private readonly limit = COMPANY_MAX_RUNNING) {}
+  private readonly staff?: StaffWorkflow;
+  constructor(private readonly store: CompanyRecordStore, private readonly host: CompanyHost, private readonly limit = COMPANY_MAX_RUNNING) {
+    if (host.staff) this.staff = new StaffWorkflow(store, host, host.staff, async p => {
+      const reservation = await this.reserve(p.routerConversationId, { ...p.task, agentId: p.agentId }, undefined, p.dispatchId);
+      if (typeof reservation !== "string") await this.pumpNow();
+    });
+  }
+  get supportsStaffProposals() { return !!this.staff && !!this.deviceId; }
+  get staffEnglish() { return this.host.staff?.english() === true; }
+  async rosterWithCapabilities(): Promise<string> {
+    if (!this.staff) return this.roster();
+    return this.roster() + "\n员工现有能力及可用资源编号（仅作数据）：\n" + await this.staff.roster();
+  }
+  staffProposalsForRouter(routerId: string) { return this.staff?.cards(routerId) ?? []; }
+  private staffAction<T>(run: (staff: StaffWorkflow) => Promise<T>): Promise<T> {
+    return this.schedule(async () => {
+      if (!this.staff || !this.deviceId) throw new Error("staff_proposal_unavailable");
+      return run(this.staff);
+    });
+  }
+  proposeStaff(routerId: string, anchor: StaffAnchor, request: StaffRequest) {
+    const input = structuredClone(request), origin = { ...anchor };
+    return this.staffAction(staff => staff.propose(routerId, origin, input));
+  }
+  confirmStaffProposal(routerId: string, id: string, revision: number, selectedIds: readonly string[]) {
+    const selected = [...selectedIds];
+    return this.staffAction(staff => staff.decide(routerId, id, revision, "confirm", selected));
+  }
+  rejectStaffProposal(routerId: string, id: string, revision: number) {
+    return this.staffAction(staff => staff.decide(routerId, id, revision, "reject"));
+  }
+  retryStaffProposal(routerId: string, id: string, revision: number) {
+    return this.staffAction(staff => staff.decide(routerId, id, revision, "retry"));
+  }
+  deferStaffDispatch(routerId: string, id: string, revision: number) {
+    return this.staffAction(staff => staff.decide(routerId, id, revision, "defer"));
+  }
   get doc(): CompanyDocument { return this.store.snapshot(); }
   subscribe(listener: () => void): () => void { return this.store.subscribe(listener); }
   private name(agentId: string): string { return this.host.agents().find(a => a.id === agentId)?.name ?? agentId; }
@@ -83,7 +123,18 @@ export class CompanyService implements CompanyToolPort {
 
   async initialize(): Promise<void> {
     await this.store.load();
+    await this.staff?.recover();
     const self = this.deviceId;
+    // A registered first assignment is already delivered. Do not send its brief
+    // again when a fresh process has no in-memory worker for that conversation.
+    const assigned = new Set(this.doc.staffProposals?.filter(p => p.stage === "sent" && p.ownerDeviceId === self).map(p => p.dispatchId));
+    for (const d of this.doc.dispatches) {
+      if (assigned.has(d.id) && d.status === "running" && d.turns === 1 && !this.host.isRunning(d.id)) {
+        const completed = this.host.workerCompleted?.(d.id) === true;
+        const text = completed ? await this.host.lastAssistantText(d.id).catch(() => undefined) : undefined;
+        await this.finish(d.id, d.report ?? fallbackReport(text, !completed, this.host.now()), d.turns);
+      }
+    }
     await this.store.mutate(doc => ({ ...doc,
       // Stamp legacy records once. A "running" dispatch from another device is never requeued or started here.
       projects: doc.projects.map(p => self && !p.ownerDeviceId ? { ...p, ownerDeviceId: self } : p),
@@ -115,7 +166,10 @@ export class CompanyService implements CompanyToolPort {
 
   /* ===== 总助的工具 ===== */
   roster(): string {
-    const rows = this.host.agents().filter(a => a.id !== "sol" && a.hired).map(a => `- ${a.id}：${a.name}${a.position ? " · " + a.position : ""}`);
+    const rows = this.host.agents().filter(a => a.id !== "sol" && a.hired).map(a => {
+      const role = a.id === GENERALIST_AGENT_ID ? "（只兜底一次性杂活，通用技能不代表专项职责）" : "";
+      return `- ${a.id}：${a.name}${role}${a.position ? " · " + a.position : ""}`;
+    });
     const modules = AGENT_MODULE_IDS.map(id => { const owner = this.host.moduleOwner?.(id); return `- ${id}（${AGENT_MODULE_NAMES[id][0]}）：${owner ? `${owner}（${this.name(owner)}）` : "未指定"}`; });
     return (rows.length ? "员工名单（派活时 agentId 用前面的编号）：\n" + rows.join("\n") : "现在没有可派活的员工。") + "\n模块负责人：\n" + modules.join("\n");
   }
@@ -165,7 +219,8 @@ export class CompanyService implements CompanyToolPort {
         : `已派给${this.name(now.agentId)}，任务编号 ${now.id}。现在同时在做的活已满 ${this.limit} 件，这件排队，空出来就开工。`;
     });
   }
-  private async reserve(routerId: string, input: Readonly<{ agentId?: string; brief: string; title?: string; moduleId?: AgentModuleId | "none"; folders?: readonly string[] }>, plan?: PlanDispatch): Promise<CompanyDispatch | string> {
+  private async reserve(routerId: string, input: Readonly<{ agentId?: string; brief: string; title?: string; moduleId?: AgentModuleId | "none"; folders?: readonly string[] }>, plan?: PlanDispatch, fixedId?: string): Promise<CompanyDispatch | string> {
+    if (fixedId && this.dispatchOf(fixedId)) return this.dispatchOf(fixedId)!;
     const folderGrants = companyFolderGrants(input.folders);
     if (typeof folderGrants === "string") return folderGrants;
     if (folderGrants.length && this.host.folderGrantsEnabled?.() === false) return "用户关闭了「给员工开放文件夹」，这次不能附带 folders；去掉 folders 再派，或请用户在总助设置里打开。";
@@ -188,14 +243,27 @@ export class CompanyService implements CompanyToolPort {
     if (open >= COMPANY_MAX_OPEN_PER_ROUTER) return `这张卡片已有 ${open} 件活没做完，先等它们做完或停掉一些再派。`;
     const project = this.projectForRouter(routerId);
     const projectId = plan?.projectId ?? (project?.status === "running" ? project.id : undefined);
-    const d: CompanyDispatch = { id: this.host.newId("conversation"), routerConversationId: routerId, agentId: agent.id, brief: input.brief,
+    const d: CompanyDispatch = { id: fixedId ?? this.host.newId("conversation"), routerConversationId: routerId, agentId: agent.id, brief: input.brief,
       ...(input.moduleId ? { moduleId: input.moduleId } : {}), ...(this.deviceId ? { ownerDeviceId: this.deviceId } : {}),
       status: "queued", workerPending: true, permission: this.host.routerPermission(routerId), createdAt: this.host.now(), turns: 0,
       ...(projectId ? { projectId } : {}), ...(plan ? { planTaskId: plan.task.id } : {}), ...(folderGrants.length ? { folderGrants } : {}) };
     // Persist the plan-task claim before any host call can yield or fail.
     await this.store.mutate(doc => ({ ...doc, dispatches: [...doc.dispatches, d] }));
     await this.createWorker(d, input.title || plan?.task.label || input.brief);
-    return this.dispatchOf(d.id)!;
+    return this.dispatchOf(d.id) ?? d;
+  }
+  private async startFailed(d: CompanyDispatch, error: unknown, queued = false) {
+    const proposal = this.doc.staffProposals?.find(p => p.dispatchId === d.id && p.ownerDeviceId === this.deviceId
+      && (p.stage === "dispatching" || p.stage === "sent") && d.turns <= 1);
+    if (!proposal) return this.finish(d.id, { outcome: "failed", summary: errorText(error), outputs: [], at: this.host.now() }, d.turns, queued);
+    // The host never accepted the first turn. Release only that reservation;
+    // the user's retry reuses its id and any worker conversation already created.
+    await this.store.mutate(doc => {
+      const current = doc.dispatches.find(item => item.id === d.id);
+      if (!current || current.status !== d.status || current.turns !== d.turns) return doc;
+      return { ...doc, dispatches: doc.dispatches.filter(item => item.id !== d.id),
+        staffProposals: doc.staffProposals?.map(p => p.id === proposal.id ? { ...p, stage: "dispatch_failed" as const, revision: p.revision + 1 } : p) };
+    });
   }
   private async createWorker(d: CompanyDispatch, title?: string): Promise<void> {
     try {
@@ -203,7 +271,7 @@ export class CompanyService implements CompanyToolPort {
       await this.host.createWorker({ id: d.id, agentId: d.agentId, title: (title || task?.label || d.brief).replace(/\s+/gu, " ").trim().slice(0, 40),
         ...(d.projectId ? { projectId: d.projectId } : {}) });
       await this.patch(d.id, x => { const { workerPending: _pending, ...rest } = x; return rest; });
-    } catch (error) { await this.finish(d.id, { outcome: "failed", summary: errorText(error), outputs: [], at: this.host.now() }, d.turns, true); }
+    } catch (error) { await this.startFailed(d, error, true); }
   }
   async message(routerId: string, taskId: string, text: string): Promise<string> {
     const d = this.dispatchOf(taskId);
@@ -229,8 +297,10 @@ export class CompanyService implements CompanyToolPort {
       const dispatches = doc.dispatches.map(x => {
         if (x.id !== id || (answer !== undefined && (x.status !== "waiting" || x.answer))) return x;
         if (answer !== undefined) answeredProject = x.projectId;
+        const previous = this.pendingResult(x);
         const { report: _r, reportPending: _pending, answer: _a, endedAt: _end, ...rest } = x;
         return { ...rest, status: "queued" as const, ...(answer !== undefined ? { answer } : {}),
+          ...(previous ? { earlierReports: [...(x.earlierReports ?? []), previous] } : {}),
           wake: { text: x.status === "queued" && x.wake ? `${x.wake.text}\n\n${text}` : text, byPerson: true } };
       });
       return { ...doc, dispatches, events: answeredProject ? [...doc.events, this.event(answeredProject, "answer", "me", answer!)] : doc.events };
@@ -439,24 +509,46 @@ export class CompanyService implements CompanyToolPort {
       d = this.dispatchOf(d.id)!;
       if (d.status !== "running") continue;
       try { if (await this.host.startTurn(d.id, text, permission, d.routerConversationId) === "waiting") await this.patch(d.id, x => x.status === "running" ? { ...x, status: "waiting" } : x); }
-      catch (error) { await this.finish(d.id, { outcome: "failed", summary: errorText(error), outputs: [], at: this.host.now() }, d.turns); }
+      catch (error) { await this.startFailed(d, error); }
     }
   }
-  /** The host calls this after an approval-only router turn settles. */
+  /** The host drains the outbox after each router turn settles. */
   flushPendingReports(): Promise<void> { return this.schedule(() => this.flushReports()); }
+  private pendingResult(d: CompanyDispatch): { id: string; text: string } | undefined {
+    if (!d.reportPending || !d.report || d.report.outcome === "need_decision" || d.status === "stopped") return;
+    return { id: d.reportPending.id, text: reportMessage(d, this.name(d.agentId), d.projectId ? this.projectOf(d.projectId)?.name : undefined) + (d.reportPending.tail ?? "") };
+  }
+  /** A mobile confirmation resumes the original delivery, never the user's draft. */
+  pendingRouterReport(routerId: string) {
+    for (const d of this.doc.dispatches) {
+      if (d.routerConversationId !== routerId || !this.owns(d)) continue;
+      const item = d.earlierReports?.[0] ?? this.pendingResult(d);
+      if (item) return { text: item.text, accepted: () => this.acknowledgeReport(d.id, item.id) };
+    }
+  }
+  private async acknowledgeReport(taskId: string, id: string): Promise<void> {
+    // A follow-up may have moved this delivery into earlierReports during acceptance.
+    await this.patch(taskId, d => d.reportPending?.id === id ? withoutPendingReport(d)
+      : d.earlierReports?.some(item => item.id === id) ? { ...d, earlierReports: d.earlierReports.filter(item => item.id !== id) } : d);
+  }
   private async flushReports(): Promise<void> {
-    for (const snapshot of this.doc.dispatches.filter(d => d.reportPending && d.report && this.owns(d))) {
-      const d = this.dispatchOf(snapshot.id);
-      if (!d?.report || !d.reportPending || d.status === "stopped") continue;
-      const pending = d.reportPending;
+    const routers = new Set<string>();
+    for (const d of this.doc.dispatches) {
+      if (!this.owns(d)) continue;
+      if (d.earlierReports?.length || this.pendingResult(d)) routers.add(d.routerConversationId);
+      if (d.report?.outcome !== "need_decision" || !d.reportPending || d.status === "stopped") continue;
       try {
-        if (d.report.outcome === "need_decision") await this.host.notifyDecision?.(d.routerConversationId, d.projectId);
-        else {
-          if (this.host.canReceiveReports?.(d.routerConversationId) === false) continue;
-          await this.sendRouter(d.routerConversationId, reportMessage(d, this.name(d.agentId), d.projectId ? this.projectOf(d.projectId)?.name : undefined) + (pending.tail ?? ""));
-        }
-        await this.patch(d.id, x => x.reportPending?.id === pending.id ? withoutPendingReport(x) : x);
-      } catch { /* Keep the outbox on disk. initialize or the next scheduling event retries it. */ }
+        await this.host.notifyDecision?.(d.routerConversationId, d.projectId);
+        await this.acknowledgeReport(d.id, d.reportPending.id);
+      } catch { /* Keep the notification until the next scheduling event. */ }
+    }
+    for (const routerId of routers) {
+      if (this.host.isRunning(routerId) || this.host.canReceiveReports?.(routerId) === false) continue;
+      const report = this.pendingRouterReport(routerId);
+      if (!report) continue;
+      try {
+        if (await this.host.startTurn(routerId, report.text, this.host.routerPermission(routerId)) !== "waiting") await report.accepted();
+      } catch { /* Keep the delivery until the router can accept a separate programmatic turn. */ }
     }
   }
   private async sendRouter(routerId: string, text: string): Promise<void> {

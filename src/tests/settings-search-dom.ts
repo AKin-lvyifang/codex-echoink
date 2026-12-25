@@ -23,6 +23,7 @@ import { DESKTOP_SETTINGS_TABS, desktopSettingsTabLabel, resolveDesktopSettingsR
 import { normalizeAgentRegistry, removeAgentDefinition, setModuleOwner } from "../agents/registry";
 import type { AgentDefinition, AgentModuleId } from "../agents/types";
 import { EchoInkViewService } from "../plugin/view-service";
+import { openPluginSettings } from "../ui/codex-view/header-controller";
 
 const categories: SettingsTab[] = ["general", "layout", "providers", "resources", "knowledgeBase", "review", "todos", "account"];
 
@@ -663,6 +664,21 @@ async function checkSettingsEntryFocus(win: Window & typeof globalThis, schedule
       const conversation = f.tab.containerEl.querySelector<HTMLElement>('[data-echoink-focus-key="knowledge:collections:answer"]')!;
       assert.ok(conversation, "the closed-to-open service path restores the collection subpage, not only the stored route token");
       assert.equal(win.document.activeElement, conversation);
+      const entry = { app: f.plugin.app, plugin: f.plugin } as never;
+      for (const [destination, selector] of [
+        ["models", ".codex-provider-saved-section"], ["quickChat", ".echoink-quick-chat-drawer > summary"],
+        ["life", ".echoink-life-settings"], ["todoReminders", "[data-todo-reminder-toggle]"],
+        ["employeeApproval", ".echoink-agent-company-approval"]
+      ] as const) {
+        reopened?.cleanup();
+        openPluginSettings(entry, destination);
+        await scheduler.flush();
+        const target = f.tab.containerEl.querySelector(selector);
+        assert.ok(target, `${destination} section is mounted`);
+        const focused = win.document.activeElement;
+        assert.ok(focused === target || destination === "todoReminders" && focused === target.closest(".setting-item"),
+          `${destination} focus = ${focused?.getAttribute("data-echoink-focus-key")}`);
+      }
     } finally { reopened?.cleanup(); }
     console.log("PASS settings entry focus: linking, direct and native-search conversation locations, and five other detail routes avoid Return");
   } finally {

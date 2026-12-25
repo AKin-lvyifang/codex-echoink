@@ -148,8 +148,9 @@ export async function runTaskResumeTests(root: string, createHost: (...args: any
     assert.equal((await f.catalog.get("A"))!.taskStatus, "interrupted");
     const previousDesktop = Platform.isDesktopApp; Platform.isDesktopApp = true;
     try {
-      const routerPrepared = await plugin.prepareTaskResume("A");
-      assert.ok(routerPrepared.resumeContext, "legacy desktop Sol keeps recovery facts without requiring its old module grants");
+      await assert.rejects(plugin.prepareTaskResume("A"), /未开启「.*」。请在 Agent 设置/, "desktop Sol also rechecks capability changes before resuming");
+      general.disabledCapabilityIds = [];
+      assert.ok((await plugin.prepareTaskResume("A")).resumeContext, "restoring permissions permits desktop Sol to resume");
       assert.equal(requests, beforeCapabilityFailure, "preparing router continuation never starts a model");
     } finally { Platform.isDesktopApp = previousDesktop; }
     general.disabledCapabilityIds = [];

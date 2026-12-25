@@ -1023,6 +1023,7 @@ export async function runCustomToolCallingRuntimeTests(): Promise<void> {
 }
 
 export async function runPiNativeConversationRuntimeTests(): Promise<void> {
+  await assertSettingsReceiptSurvivesKnowledgeTurn();
   await runOutputContinuationProjectionTests();
   await runPiKnowledgeResilienceTests();
   await runOutputContinuationRuntimeTests();
@@ -1591,6 +1592,38 @@ async function assertFreshnessRoutesExternalReadToolsAcrossWorkflows(): Promise<
     skills,
     now: () => Date.UTC(2026, 7, 30)
   });
+}
+
+async function assertSettingsReceiptSurvivesKnowledgeTurn(): Promise<void> {
+  const conversationId = "settings-knowledge";
+  await withFixture(["settings-knowledge-run"], async fixture => {
+    fixture.configureFactoryTools({ registered: ["settings_update"], defaults: ["settings_update"], planAllowed: [] });
+    const run = await fixture.submit({ conversationId, text: "结合我的知识库调整云同步设置", submittedAt: 1 });
+    const events: PiChatRuntimeEvent[] = [];
+    fixture.runtime.subscribeProductRun(run.productRunId, event => events.push(structuredClone(event)));
+    const session = fixture.latestSession();
+    const card = { state: "fail", outcome: "denied", destination: "sync", rows: [],
+      message: "不能代改或读取此项。请前往设置 → 账号与会员 → 云同步手动操作，请勿在对话中发送密钥。" };
+    session.startTool("settings-call", "settings_update", { changes: [{ key: "cloudSync", value: "PRIVATE_INPUT_CANARY" }] });
+    session.finishToolResult("settings-call", "settings_update", { details: { source: "echoink-settings", ...card },
+      content: [{ type: "text", text: "PRIVATE_CONTENT_CANARY" }] }, true);
+    session.finishSuccessful("请前往设置。");
+    await run.result;
+    const end = events.find(event => event.type === "tool_execution_end");
+    assert.ok(end?.type === "tool_execution_end" && end.privacySafe);
+    assert.deepEqual(end.result, { details: { source: "echoink-settings", ...card } });
+    const read = async () => (await fixture.runtime.readProjection(conversationId)).messages.find(m => m.role === "tool" && m.title === "settings_update");
+    const live = await read();
+    await fixture.runtime.releaseConversation(conversationId);
+    const reopened = await read();
+    assert.deepEqual(live?.settingsCard, card);
+    assert.deepEqual(reopened?.settingsCard, card);
+    assert.doesNotMatch(JSON.stringify([events, live, reopened]), /PRIVATE_/u);
+    console.log("PASS settings receipt through Knowledge runtime filtering, Pi Session close and cold reopen");
+  }, { knowledge: {
+    async retrieveChat() { return { status: "no_evidence", references: [], providerResourceText: "" }; },
+    async verifyAskReferences(input) { return { status: "valid", references: input.references }; }
+  } });
 }
 
 async function assertRelatedNormalChatPreflightsAndReadsKnowledge(): Promise<void> {

@@ -2415,6 +2415,8 @@ body:not(.is-mobile) .codex-provider-model-choice-points{color:var(--text-muted)
 .echoink-knowledge-linking-preview-note p { white-space: pre-wrap; }
 .echoink-knowledge-linking-error { color: var(--text-error); }
 .echoink-knowledge-linking-located { animation: echoink-linking-locate 1.8s ease-out; }
+.echoink-settings-demo .setting-item[data-echoink-focus-key="todo:reminder"]:focus-visible { background: var(--soft); }
+.echoink-settings-demo .setting-item[data-echoink-focus-key="todo:reminder"]:focus-visible::after { box-shadow: none; }
 @keyframes echoink-linking-locate {
   0%, 55% { background-color: var(--background-modifier-hover); }
   100% { background-color: transparent; }

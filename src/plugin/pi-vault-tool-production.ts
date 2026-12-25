@@ -318,6 +318,7 @@ export function createPiVaultProductionWriteExecutionPort(
 }
 
 export async function recoverPiVaultDomainReceipts(input: {
+  readonly agentSettings?: import("./agent-settings").AgentSettingsService;
   readonly receipts: FileDomainReceiptStore;
   readonly domainService: VaultDomainService;
   readonly finance?: LifestyleFinanceService;
@@ -353,6 +354,21 @@ export async function recoverPiVaultDomainReceipts(input: {
           return { status: verified ? "completed" : "uncertain", safeSummary: verified ? "finance_original_operation_verified" : "finance_result_uncertain_query_original_operation",
             readback: { checkedAt: now(), readbackVerified: verified, observedTargetVersion: verified ? context.targetVersion : null,
               safeSummary: verified ? "Original financial target identity and expected fields verified; no replay" : "Original target not verified; no replay" } };
+        });
+      }
+      continue;
+    }
+    if (view.toolId === "settings_update") {
+      const op = view.operationIdentity;
+      if (view.recoveryState === "not_started") {
+        await input.receipts.persistReceipt({ operationIdentity: op, status: "cancelled", safeSummary: "settings_not_started",
+          readback: { checkedAt: now(), readbackVerified: false, observedTargetVersion: null, safeSummary: "settings_not_started" } });
+      } else {
+        await input.receipts.recoverMissingReceipt(op, async context => {
+          const verified = await input.agentSettings?.verifyStored(context.targetVersion).catch(() => false) ?? false;
+          const summary = verified ? "设置已按原提议保存，未重复执行，请核对功能状态。" : "设置结果无法确认，未重复执行，请核对当前设置。";
+          return { status: verified ? "completed" : "uncertain", safeSummary: summary,
+            readback: { checkedAt: now(), readbackVerified: verified, observedTargetVersion: verified ? context.targetVersion : null, safeSummary: summary } };
         });
       }
       continue;
@@ -430,9 +446,36 @@ export async function loadPiVaultToolProductState(input: {
       ...(input.productRunId ? { productRunId: input.productRunId } : {})
     })
   ]);
+  // Re-confirmation creates a new ticket for the same Pi call. A superseded
+  // cancellation or failed receipt must not hide the current approval.
+  const latest = new Map<string, { attempt: number; operation: string }>();
+  const origins = new Map<string, string>();
+  const superseded = new Set<string>();
+  for (const { ticket } of approvalStates) {
+    if (ticket.toolId !== "settings_update") continue;
+    const { originalCallId, attempt } = plainRecord(ticket.targetVersion);
+    if (typeof originalCallId !== "string" || typeof attempt !== "number") continue;
+    const key = JSON.stringify([ticket.piSessionId, ticket.productRunId, originalCallId]);
+    const previous = latest.get(key);
+    if (previous && previous.attempt > attempt) superseded.add(ticket.operationIdentity);
+    else {
+      if (previous) superseded.add(previous.operation);
+      latest.set(key, { attempt, operation: ticket.operationIdentity });
+      origins.set(ticket.operationIdentity, originalCallId);
+    }
+  }
+  const project = <T extends PiChatUiToolApprovalView | PiChatUiToolReceiptView>(view: T): T[] => {
+    if (!view.operationIdentity) return [view];
+    if (superseded.has(view.operationIdentity)) return [];
+    const toolCallId = origins.get(view.operationIdentity);
+    if (!toolCallId || view.toolCallId === toolCallId) return [view];
+    const projected = { ...view, toolCallId };
+    Object.freeze(projected);
+    return [projected];
+  };
   return Object.freeze({
-    approvals: Object.freeze(approvalStates.map(approvalUiView)),
-    receipts: Object.freeze(receiptViews.map(receiptUiView))
+    approvals: Object.freeze(approvalStates.map(approvalUiView).flatMap(project)),
+    receipts: Object.freeze(receiptViews.map(receiptUiView).flatMap(project))
   });
 }
 

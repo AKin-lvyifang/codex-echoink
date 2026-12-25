@@ -26,6 +26,7 @@ import { agentPositionDescription } from "../agents/identity";
 import { isAgentHired } from "../agents/persona";
 import type { TurnOptions } from "../ui/turn-options";
 import { CompanyService, type CompanyHost } from "./service";
+import { createStaffHost } from "./staff-host";
 import { CompanyStore } from "./store";
 import { companyRouterPermission, ensureCompanyProjectFolder } from "./folder-bridge";
 import { notifyCompanyDecision, observeCompanyInteractions } from "./interaction-bridge";
@@ -55,7 +56,7 @@ export function createCompanyHost(plugin: CodexForObsidianPlugin, deviceId?: str
     newId: prefix => newId(prefix),
     agents: () => plugin.settings.agentRegistry.agents.map(agent => ({ id: agent.id, name: agent.name, position: agentPositionDescription(agent), hired: isAgentHired(agent) })),
     moduleOwner: module => getModuleOwner(plugin.settings.agentRegistry, module)?.id ?? null,
-    ...(deviceId ? { deviceId: () => deviceId } : {}),
+    ...(deviceId ? { deviceId: () => deviceId, staff: createStaffHost(plugin) } : {}),
     routerPermission: routerId => companyRouterPermission(plugin, routerId),
     createWorker: input => {
       const existing = workerFlights.get(input.id); if (existing) return existing;
@@ -76,6 +77,7 @@ export function createCompanyHost(plugin: CodexForObsidianPlugin, deviceId?: str
       if (outcome !== "running" && outcome !== "completed") throw new Error("任务未能开始。请在 设置 → 模型服务 中检查模型。");
     },
     isRunning: id => runs().isTurnActive(id),
+    workerCompleted: id => session(id)?.taskStatus === "completed",
     canReceiveReports: routerId => !plugin.companyApprovalCoordinator?.hasPendingJudgment(routerId)
       && !(runs().isTurnActive(routerId) && runs().lastTurnOptions.get(routerId)?.companyApprovalKey),
     steer: async (id, text) => {
@@ -107,7 +109,7 @@ export async function startCompanyService(plugin: CodexForObsidianPlugin): Promi
     stopCoordinator = plugin.companyApprovalCoordinator.start();
     unsubscribeInteractions = observeCompanyInteractions(plugin);
     const flushReports = () => {
-      if (!service.doc.dispatches.some(dispatch => dispatch.reportPending)) return;
+      if (!service.doc.dispatches.some(dispatch => dispatch.reportPending || dispatch.earlierReports?.length)) return;
       void service.flushPendingReports().catch(error => console.error("EchoInk pending company reports could not flush", error));
     };
     // A failed/uncertain judgment falls back only after run() returns, just after its settled event.

@@ -234,6 +234,20 @@ export async function runFinanceOperationsToolTests(root: string) {
   assert.deepEqual(gym.data.createdCategories, ["健身"], "a category the Agent needs is created instead of refused");
   const gymCategory = f.plugin.settings.lifestyle.finance.categories.find((c: { name: string }) => c.name === "健身");
   assert.equal(gymCategory?.active, true); assert.equal(gymCategory?.icon, "dumbbell", "the icon is guessed from the built-in library");
+  const files = f.app.vault.getFiles;
+  for (const message of ["发现多份财务账本，未猜测使用哪一份，也未创建新账本 /private/fixture", "I/O error: /private/fixture"]) {
+    f.app.vault.getFiles = () => { throw new Error(message); };
+    assert.equal((await call("finance_query", { action: "catalog" })).reason, "tool_policy_blocked");
+  }
+  f.app.vault.getFiles = files;
+  await f.write("财务（finance）/账本.base", "another ledger");
+  const beforeConflict = f.app.vault.getFiles().map(file => file.path).sort();
+  const previousConfirmations = confirmations;
+  const conflictReasons = [(await call("finance_query", { action: "catalog" })).reason, (await call("finance_record", input)).reason];
+  assert.deepEqual(conflictReasons, Array(2).fill("发现多份财务账本，未猜测使用哪一份，也未创建新账本"));
+  assert.equal(confirmations, previousConfirmations);
+  assert.deepEqual(f.app.vault.getFiles().map(file => file.path).sort(), beforeConflict);
+  console.log("PASS finance_query and finance_record return the exact multiple-ledger reason without approval or writes. Unknown errors and paths stay private.");
   f.plugin.settings.lifestyle.finance.enabled = false;
   assert.equal((await call("finance_query", { action: "catalog" })).reason, "finance_plugin_disabled");
   console.log("PASS finance tool safety: formal schemas, Plan/read-only, frozen human intent/no duplicate confirmation, no model confirmation flag, distinct purchases, callback version conflict, persistent receipt failure/no repeat and original-ID read-only recovery");

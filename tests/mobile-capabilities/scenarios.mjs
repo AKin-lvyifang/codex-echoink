@@ -36,6 +36,29 @@ export async function runMobileCapabilityScenarios(api) {
   let passed = 0;
   async function test(name, run) { await run(); passed++; console.log(`OK ${name}`); }
 
+  await test("mobile router and employee share note, web and module permissions, with distinct company roles", async () => {
+    const f = await setup({ agentId: "sol" });
+    const policy = (agentId, companyRole) => new MobileCapabilityPolicy({ store: f.store, settings: () => f.settings, agentId, companyRole, permission: "workspace-write" });
+    const router = policy("sol", "router"), employee = policy("generalist", "worker");
+    f.settings.tavily = { enabled: true, apiKey: "synthetic-no-network" };
+    for (const role of [router, employee]) {
+      assert.doesNotThrow(() => role.assertTool("note_create", { path: "普通/新笔记.md" }));
+      assert.doesNotThrow(() => role.assertTool("web_search", { query: "example" }));
+      assert.throws(() => role.assertTool("finance_record"), code(/pro_required/u));
+      assert.throws(() => role.assertTool("obsidian_cli", { command: "version" }), code(/unknown_tool/u));
+    }
+    assert.doesNotThrow(() => router.assertTool("task_dispatch"));
+    assert.throws(() => employee.assertTool("task_dispatch"), code(/agent_disabled/u));
+    f.settings.tavily.enabled = false;
+    await f.store.update(state => { state.permission = "read-only"; });
+    for (const role of [router, employee]) {
+      assert.throws(() => role.assertTool("web_search", {}), code(/module_disabled/u));
+      assert.throws(() => role.assertTool("note_create", { path: "普通/新笔记.md" }), code(/read_only/u));
+      assert.doesNotThrow(() => role.assertTool("note_read", { path: "普通/笔记.md" }));
+    }
+    f.search.dispose();
+  });
+
   await test("empty bindings allow ordinary tools and both mobile path checks while preserving switches and filtering", async () => {
     const f = await setup({ agentId: "sol", withApp: true });
     f.settings.knowledgeBase.folderBindings = emptyKnowledgeFolderBindings();

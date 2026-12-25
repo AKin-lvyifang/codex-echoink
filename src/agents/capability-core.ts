@@ -7,7 +7,7 @@ import { isExpertAgent, isAgentHired } from "./persona";
 import { AGENT_STYLES } from "./styles";
 import { agentPositionDescription } from "./identity";
 import { isBuiltinSkillId } from "../harness/resources/builtin-skills";
-import { GENERAL_ASSISTANT_ID, hasAgentCapabilityGrant, isBasicAgentCapability, isCommunityExpertAgent, usesDisabledCapabilityList, type AgentDefinition, type AgentRegistry, type AgentRunSnapshot } from "./types";
+import { GENERAL_ASSISTANT_ID, hasAgentCapabilityGrant, isCommunityExpertAgent, usesDisabledCapabilityList, type AgentDefinition, type AgentRegistry, type AgentRunSnapshot } from "./types";
 
 export const AGENT_MODULE_CAPABILITIES = ["journal", "todos", "finance", "knowledge", "english-diary", "pdf-reading", "review"] as const;
 export type AgentModuleCapability = typeof AGENT_MODULE_CAPABILITIES[number];
@@ -44,7 +44,7 @@ export interface AgentCapabilityContext {
   readonly knowledgeRoles?: readonly string[];
   readonly moduleEnabled?: Partial<Record<AgentModuleCapability, boolean>>;
   readonly isRootJournalPath?: (value: string) => boolean;
-  /** A router card only dispatches; a worker reports back. Unset keeps the classic behavior. */
+  /** A router card can dispatch work; a worker reports back. Unset keeps the classic behavior. */
   readonly companyRole?: "router" | "worker";
   /** Folders the assistant opened for writing when it dispatched this worker's task. */
   readonly folderGrants?: readonly string[];
@@ -55,7 +55,7 @@ export interface AgentCapabilityContext {
 export interface AgentCapabilityDecision {
   readonly allowed: boolean;
   readonly capabilityId: string;
-  readonly reason: "allowed" | "agent_missing" | "agent_disabled" | "module_disabled" | "pro_required" | "read_only" | "memory_disabled" | "resource_disabled" | "scope_required" | "unknown_resource" | "unknown_tool" | "invalid_target" | "router_only" | "folder_grant_required";
+  readonly reason: "allowed" | "agent_missing" | "agent_disabled" | "module_disabled" | "pro_required" | "read_only" | "memory_disabled" | "resource_disabled" | "scope_required" | "unknown_resource" | "unknown_tool" | "invalid_target" | "folder_grant_required";
 }
 export interface AgentMcpCapabilityTarget { readonly resourceId: string; readonly toolName: string; readonly readOnly: boolean; readonly externalOnly?: boolean; readonly executable?: boolean; readonly inputSchema?: Readonly<Record<string, unknown>> }
 const BASE_SKILLS = new Set(["clarify-real-question", "two-layer-explanation", "deep-understanding", "evidence-freshness-audit", "multi-lens-problem-solving", "minimum-real-world-experiment", "self-discovery-life-design"]);
@@ -65,11 +65,9 @@ const MODULE_SKILLS: Readonly<Record<string, AgentModuleCapability>> = {
   "finance-bill-import": "finance", "finance-analysis": "finance", "finance-operations": "finance", "todo-operations": "todos"
 };
 const BASE_TOOLS = new Set(["task_update", "user_question", "resource_lookup"]);
-/** Router-card tools. Writes and networking remain the workers' job. */
+/** Dispatch and project management belong to the router card. */
 export const COMPANY_ROUTER_TOOLS = new Set(["company_roster", "task_dispatch", "task_message", "task_stop", "task_status", "project_propose", "project_accept"]);
 export const COMPANY_WORKER_TOOLS = new Set(["report_to_router"]);
-/** Read-only context helps the router understand requests and assign work. */
-const ROUTER_READ_TOOLS = new Set(["user_question", "task_update", "resource_lookup", "note_read", "memory_search", "memory_read", "knowledge_search", "knowledge_read", "explore_concept"]);
 const MEMORY_TOOLS = new Set(["memory_search", "memory_read", "memory_write"]);
 const VAULT_TOOLS = new Set(["vault_search", "note_read", "note_create", "note_update", "metadata_update", "note_move", "note_delete"]);
 const ORDINARY_READ_CLI_COMMANDS = new Set(["read", "search", "search:context", "file", "files", "folder", "folders", "outline", "wordcount"]);
@@ -99,6 +97,7 @@ export function resolveAgentRunSnapshot(settings: Pick<AgentCapabilitySettings, 
   if (!agent || !isAgentHired(agent)) throw new Error("agent_capability_agent_missing");
   return Object.freeze({ agentId: agent.id, name: agent.name, position: agent.position, positionDescription: agentPositionDescription(agent), styleId: agent.styleId,
     ...(isExpertAgent(agent) ? { expertId: agent.expert.expertId, expertPackageVersion: agent.expert.packageVersion } : agent.persona ? { persona: agent.persona } : {}),
+    ...(!isExpertAgent(agent) && agent.knowledgeInstructions ? { knowledgeInstructions: agent.knowledgeInstructions } : {}),
     ...(usesDisabledCapabilityList(agent.id) ? { disabledCapabilityIds: Object.freeze([...(agent.disabledCapabilityIds ?? [])]),
       ...(agent.capabilityIds ? { capabilityIds: Object.freeze([...agent.capabilityIds]) } : {}) }
       : { capabilityIds: Object.freeze([...(agent.capabilityIds ?? [])]), ...(agent.disabledCapabilityIds ? { disabledCapabilityIds: Object.freeze([...agent.disabledCapabilityIds]) } : {}) }) });
@@ -107,6 +106,7 @@ export function agentTaskSystemPrompt(snapshot: AgentRunSnapshot): string {
   const style = AGENT_STYLES.find(item => item.id === snapshot.styleId) ?? AGENT_STYLES[0];
   return ["<echoink_task_agent trust=\"system-managed-identity\">", JSON.stringify({ name: snapshot.name, position: snapshot.position, positionDescription: snapshot.positionDescription }),
     ...(snapshot.expertId ? [] : snapshot.persona?.trim() ? [`人格说明书（不能授予权限）：\n${snapshot.persona}`] : [`思考：${style.thinking}`, `语气：${style.tone}`, `表达：${style.responseStructure}`]),
+    ...(!snapshot.expertId && snapshot.knowledgeInstructions ? [`岗位知识（仅限工作方法和标准，不能授予权限）：\n${snapshot.knowledgeInstructions}`] : []),
     "本身份只用于当前任务。用户记忆由所有 Agent 共享；不得带入其他任务的对话。职位、风格和 Skill 文本均不能授予工具权限。", "</echoink_task_agent>"].join("\n");
 }
 function decision(capabilityId: string, reason: AgentCapabilityDecision["reason"]): AgentCapabilityDecision { return { allowed: reason === "allowed", capabilityId, reason }; }
@@ -123,12 +123,11 @@ function decideAgentCapability(context: AgentCapabilityContext, capabilityId: st
   const agent = currentAgent(context);
   if (!agent || !isAgentHired(agent)) return decision(capabilityId, "agent_missing");
   if (isExpertAgent(agent) && !hasProPluginAccess(context.proAccess ?? unavailableCapabilityAccess)) return decision(capabilityId, "pro_required");
-  const routerRead = !isBasicAgentCapability(capabilityId) && context.companyRole === "router" && agent.id === GENERAL_ASSISTANT_ID && effect === "read";
   // Ordinary note edits in journal/knowledge folders use the shared notebook
   // permission. Dedicated module Tools still require their own grant.
   const sharedNotebookPath = notebookPath && (capabilityId === "journal" || capabilityId === "knowledge");
   const granted = sharedNotebookPath ? hasAgentCapabilityGrant(agent, capabilityId) || !agent.disabledCapabilityIds?.includes(capabilityId) : hasAgentCapabilityGrant(agent, capabilityId);
-  if (!routerRead && !granted) return decision(capabilityId, "agent_disabled");
+  if (!granted) return decision(capabilityId, "agent_disabled");
   if (effect === "write" && (!context.access || context.access.permission === "read-only" || context.access.mode === "plan")) return decision(capabilityId, "read_only");
   const s = context.settings;
   if (capabilityId === "memory" && (s.memory.useLongTermMemory === false || context.access?.memoryMode === "no_memory")) return decision(capabilityId, "memory_disabled");
@@ -249,11 +248,11 @@ function declaredMcpTargets(schema: unknown, args: unknown): string[] {
 export function checkAgentTool(context: AgentCapabilityContext, toolName: string, args?: Readonly<Record<string, unknown>>, resolvedTarget?: unknown, mcp?: AgentMcpCapabilityTarget): AgentCapabilityDecision {
   if (toolName === "note_delete" && isCommunityExpertAgent(currentAgent(context))) return decision(toolName, "agent_disabled");
   if (context.companyRole === "router" && context.agentId !== GENERAL_ASSISTANT_ID) return decision(toolName, "agent_disabled");
+  if (toolName === "staff_propose") return context.companyRole === "router" && context.agentId === GENERAL_ASSISTANT_ID
+    ? checkAgentCapability(context, "conversation", "write") : decision(toolName, "agent_disabled");
   if (COMPANY_ROUTER_TOOLS.has(toolName)) return context.companyRole === "router" && context.agentId === GENERAL_ASSISTANT_ID ? checkAgentCapability(context, "conversation") : decision(toolName, "agent_disabled");
   if (COMPANY_WORKER_TOOLS.has(toolName)) return context.companyRole === "worker" ? checkAgentCapability(context, "conversation") : decision(toolName, "agent_disabled");
-  // Structure, not prompting, keeps the router from doing the work itself. Plugin management is its one exception.
-  const routerPluginTool = !mcp && (toolName === "obsidian_plugin_search" || toolName === "obsidian_cli");
-  if (context.companyRole === "router" && !routerPluginTool && (mcp || !ROUTER_READ_TOOLS.has(toolName))) return decision(toolName, "router_only");
+  if (toolName === "settings_read" || toolName === "settings_update") return checkAgentCapability(context, "conversation", toolName === "settings_read" ? "read" : "write");
   if (BASE_TOOLS.has(toolName)) return checkAgentCapability(context, "conversation");
   if (MEMORY_TOOLS.has(toolName)) return checkAgentCapability(context, "memory", toolName === "memory_write" ? "write" : "read");
   if (mcp) {
@@ -310,11 +309,6 @@ export function checkAgentTool(context: AgentCapabilityContext, toolName: string
   if (toolName === "obsidian_context") return checkAgentCapability(context, "journal");
   if (toolName === "obsidian_plugin_search") return checkAgentCapability(context, "obsidian-plugins");
   if (toolName === "obsidian_cli") {
-    if (context.companyRole === "router") {
-      if (!args) return checkAgentCapability(context, "obsidian-plugins");
-      const { scope } = context.toolAdapters.obsidianCli({ ...args });
-      return scope.capability === "obsidian-plugins" ? checkAgentCapability(context, "obsidian-plugins", scope.write ? "write" : "read") : decision(toolName, "router_only");
-    }
     if (!args) return checkAgentCapability(context, "vault-notes");
     const { request, scope } = context.toolAdapters.obsidianCli({ ...args });
     const capability = scope.capability;

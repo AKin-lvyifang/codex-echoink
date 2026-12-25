@@ -1,3 +1,5 @@
+import { testConversationProposals } from "./conversation-proposals";
+import { testStaffProposals } from "./company-staff";
 import { runModuleOwnerTests } from "./module-owners";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, readFile } from "node:fs/promises";
@@ -6,7 +8,7 @@ import * as path from "node:path";
 import { CompanyStore } from "../company/store";
 import { CompanyService, type CompanyHost } from "../company/service";
 import { normalizeCompanyDocument, projectCounts, projectMilestones, staffActivitySourceKey } from "../company/logic";
-import { checkAgentTool, type AgentCapabilityContext } from "../agents/capability-core";
+import { checkAgentTool, COMPANY_ROUTER_TOOLS, type AgentCapabilityContext } from "../agents/capability-core";
 import { defaultAgentRegistry, normalizeAgentRegistry, removeAgentDefinition } from "../agents/registry";
 import { normalizeConversationTaskMetadata } from "../agents/task-metadata";
 
@@ -41,6 +43,8 @@ export async function runCompanyTests(): Promise<void> {
   const ok = (name: string) => { passed++; console.log(`ok ${passed} - ${name}`); };
   try {
     runModuleOwnerTests();
+    await testStaffProposals(path.join(dir, "proposals.json"), fakeHost().host);
+    await testConversationProposals(path.join(dir, "conversation-proposals.json"), fakeHost().host);
     /* 通才是默认员工，和总助一样不能删 */
     const registry = normalizeAgentRegistry({ schemaVersion: 1, agents: [{ id: "sol", name: "总助" }, { id: "lin", name: "研究员" }], moduleOwners: {} });
     assert.deepEqual(registry.agents.map(a => a.id), ["sol", "lin", "generalist"], "通才追加在最后，不打乱已有顺序");
@@ -119,19 +123,28 @@ export async function runCompanyTests(): Promise<void> {
       ok("unassigned dependent work retains the original project task when assigned later");
     }
 
-    /* 结构保证分工：总助卡片只有调度工具，写和联网一律拒绝 */
+    /* 工作工具同权，调度和汇报分属不同角色。 */
     const base = { settings: { agentRegistry: registry, memory: {}, lifestyle: { finance: { enabled: true } }, pdfReading: { enabled: true }, englishDiary: { enabled: true },
       tavily: { enabled: false } as never, knowledgeBase: { folderBindings: null } }, resources: [], access: { permission: "workspace-write", mode: "agent", memoryMode: "normal" },
       relativeTarget: (v: string) => v, resolvePath: (v: string) => v, knowledgeRoles: [], toolAdapters: { isTodoTool: () => false, normalizeTodoToolRequest: () => undefined, isFinanceTool: () => false,
         financeEffect: () => "read", obsidianCli: () => ({ request: {}, scope: { capability: "knowledge", write: false } }) } } as unknown as AgentCapabilityContext;
     const router = { ...base, agentId: "sol", companyRole: "router" as const };
-    assert.equal(checkAgentTool(router, "task_dispatch").allowed, true);
+    const employee = { ...base, agentId: "generalist", companyRole: "worker" as const };
+    for (const tool of COMPANY_ROUTER_TOOLS) {
+      assert.equal(checkAgentTool(router, tool).allowed, true, tool);
+      assert.equal(checkAgentTool(employee, tool).allowed, false, tool);
+    }
     assert.equal(checkAgentTool(router, "note_read").allowed, true);
-    for (const tool of ["note_create", "note_update", "web_search", "knowledge_maintain", "pdf_reading_process", "workspace_create", "vault_search"]) assert.equal(checkAgentTool(router, tool).reason, "router_only", tool);
+    for (const tool of ["note_create", "note_update", "web_search", "knowledge_maintain", "pdf_reading_process", "workspace_create", "vault_search"]) {
+      assert.deepEqual(checkAgentTool(router, tool), checkAgentTool(employee, tool), tool);
+    }
+    assert.equal(checkAgentTool(router, "note_create").allowed, true);
+    assert.equal(checkAgentTool(router, "web_search").reason, "module_disabled");
+    assert.equal(checkAgentTool(router, "pdf_reading_process").reason, "pro_required");
     assert.equal(checkAgentTool(router, "report_to_router").allowed, false);
     assert.equal(checkAgentTool({ ...base, agentId: "sol" }, "task_dispatch").allowed, false, "旧会话不带角色，拿不到调度工具");
     assert.equal(checkAgentTool({ ...base, agentId: "generalist", companyRole: "worker" }, "report_to_router").allowed, true);
-    ok("总助只拿到调度工具；旧会话不受影响；员工才能汇报");
+    ok("总助和员工共用工作权限，只有总助调度、员工汇报");
 
     assert.equal(normalizeConversationTaskMetadata({ companyRole: "router", projectId: " p1 " }).projectId, "p1");
     assert.equal(normalizeConversationTaskMetadata({ companyRole: "boss" }).companyRole, undefined);
@@ -204,14 +217,19 @@ export async function runCompanyTests(): Promise<void> {
     assert.equal(grantHost.workers.length, 2, "rejected dispatches create no worker");
     ok("派活开放文件夹：规范化、持久化、总助开关与配置目录保护");
 
-    /* 员工忘了汇报：用最后一条回复兜底；卡片正忙就插话，不另开一轮 */
+    /* 员工忘了汇报时用最后一条回复兜底，不能插入正在运行的用户轮次。 */
     const w2 = (await service.dispatch("card-1", { agentId: "lin", brief: "查一下 X" }), f.workers[1]);
     f.last.set(w2, "X 是 Y。"); f.running.add("card-1"); f.settle(w2);
     await service.onWorkerSettled(w2, "completed", Number.MAX_SAFE_INTEGER);
     assert.equal(service.dispatchOf(w2)?.report?.fallback, true);
-    assert.match(f.steered.at(-1)!.text, /X 是 Y/u);
+    assert.ok(service.dispatchOf(w2)?.reportPending);
+    assert.equal(f.steered.length, 0);
     f.running.delete("card-1");
-    ok("忘了汇报用最后回复兜底；卡片在忙时作为插话送到");
+    await service.flushPendingReports();
+    assert.match(f.turns.at(-1)!.text, /X 是 Y/u);
+    assert.equal(service.dispatchOf(w2)?.reportPending, undefined);
+    f.settle("card-1");
+    ok("忘了汇报用最后回复兜底，用户轮次结束后再送达");
 
     /* 叫停：只能停自己卡片派的活；停下后迟到的收尾不改状态、不再回卡片；空位让给排队的活 */
     // 真实插件里，中断员工会立刻触发一轮结束的收尾；在停的过程中就收尾，复现竞态

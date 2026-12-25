@@ -6,7 +6,7 @@ import { parse, stringify } from "yaml";
 import { classifyImport, parseYuan, type FinanceImportRow } from "./finance-domain";
 import { FINANCE_BILINGUAL_ROOT, FINANCE_BILINGUAL_TRANSACTIONS, FINANCE_DEFAULT_ROOT, FINANCE_DEFAULT_TRANSACTIONS, FINANCE_LEGACY_ROOT, isEchoInkFinanceBase, isFinanceRootName } from "./finance-paths";
 import type { FinanceEntry, LifestyleStoreCore } from "./store-core";
-import type { FinanceRecordPatch, FinanceRecordSnapshot } from "./finance-operation-types";
+import { FinanceLocationConflict, type FinanceRecordPatch, type FinanceRecordSnapshot } from "./finance-operation-types";
 import { diaryFinanceCandidates } from "./finance-diary";
 
 export const FINANCE_DIRECTORY = `${FINANCE_DEFAULT_ROOT}/${FINANCE_DEFAULT_TRANSACTIONS}`;
@@ -203,10 +203,10 @@ export class FinanceLedger {
         if (isEchoInkFinanceBase(await vault.read(file))) bases.push(file);
       } catch { /* An unrelated Base is not an EchoInk finance ledger. */ }
     }
-    if (bases.length > 1) throw new Error("发现多份财务账本，未猜测使用哪一份，也未创建新账本");
+    if (bases.length > 1) throw new FinanceLocationConflict("ledgers");
     const roots = [FINANCE_DEFAULT_ROOT, FINANCE_BILINGUAL_ROOT, FINANCE_LEGACY_ROOT]
       .filter((path) => vault.getAbstractFileByPath(path));
-    if (!bases.length && roots.length > 1) throw new Error("发现多个财务目录，未合并或覆盖旧账目");
+    if (!bases.length && roots.length > 1) throw new FinanceLocationConflict("directories");
     this.root = bases.length ? bases[0].path.slice(0, bases[0].path.lastIndexOf("/")) : roots[0] ?? FINANCE_DEFAULT_ROOT;
     this.basePath = bases[0]?.path ?? `${this.root}/ledger.base`;
     const baseFilterPath = bases[0] ? await this.baseFilterDirectory(bases[0]) : null;

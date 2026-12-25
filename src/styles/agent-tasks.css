@@ -232,3 +232,86 @@ button.echoink-company-button { height: auto; min-height: 30px; padding: 4px 10p
 /* Match the existing 14px virtual-message row gap at durable acceptance. */
 .codex-container .echoink-submission.is-desktop-chain { gap: 14px; }
 .codex-container .echoink-submission.is-desktop-chain > .codex-message { margin-bottom: 0; }
+
+/* Desktop proposal cards live in their original virtual row, outside the folded work record. */
+.codex-virtual-row .codex-action-item.echoink-proposal-source { display: none; }
+.echoink-proposal-host {
+  --proposal-bg: var(--echoink-theme-bg, var(--background-primary));
+  --proposal-text: var(--echoink-theme-text, var(--text-normal));
+  --proposal-secondary: var(--echoink-theme-secondary, var(--text-muted));
+  --proposal-border: var(--echoink-theme-line, var(--background-modifier-border));
+  --proposal-soft: var(--echoink-theme-hover, var(--background-modifier-hover));
+  --proposal-fill: var(--echoink-control-fill, var(--interactive-accent));
+  --proposal-on-fill: var(--echoink-control-on-fill, var(--text-on-accent));
+  --proposal-label: 48px;
+  min-width: 0; margin-top: 16px; color: var(--proposal-text);
+}
+.echoink-proposal-host:lang(en) { --proposal-label: 72px; }
+.echoink-proposal-host * { box-sizing: border-box; min-width: 0; }
+.echoink-proposal-host [hidden] { display: none; }
+.echoink-proposal-host .echoink-company-proposal { padding: 12px; border: 1px solid var(--proposal-border); border-radius: 12px; background: var(--proposal-bg); }
+.echoink-proposal-host .echoink-company-proposal.is-settings { gap: 12px; }
+.echoink-proposal-host h2 { font: inherit; font-weight: 600; color: inherit; letter-spacing: normal; }
+.echoink-proposal-intro { font-size: 14px; line-height: 1.68; white-space: pre-wrap; }
+.echoink-proposal-name, .echoink-proposal-name > div { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.echoink-proposal-name > div { align-items: baseline; flex: 0 1 auto; max-width: calc(100% - 36px); }
+.echoink-proposal-name img { width: 28px; height: 28px; border-radius: 50%; object-fit: cover; flex: none; }
+.echoink-proposal-host .echoink-company-caption, .echoink-proposal-host dt { color: var(--proposal-secondary); font-size: 12px; }
+.echoink-proposal-host .echoink-company-facts, .echoink-proposal-task { display: grid; grid-template-columns: var(--proposal-label) minmax(0, 1fr); gap: 6px 12px; align-items: baseline; }
+.echoink-proposal-host .echoink-company-facts dd, .echoink-proposal-detail { white-space: pre-wrap; }
+.echoink-proposal-host .is-added { font-weight: 600; }
+.echoink-proposal-detail { margin-top: -2px; font-size: 13px; line-height: 1.65; color: var(--proposal-secondary); }
+.echoink-proposal-task { padding-top: 10px; border-top: 1px solid var(--proposal-border); }
+.echoink-proposal-name .echoink-proposal-disclosure { margin-inline: auto -4px; }
+.echoink-proposal-disclosure summary { list-style: none; display: inline-flex; align-items: center; gap: 2px; min-height: 24px; padding: 2px 4px; font-size: 12px; line-height: 1.6; color: var(--proposal-secondary); cursor: pointer; border-radius: 6px; }
+.echoink-proposal-disclosure summary::-webkit-details-marker { display: none; }
+.echoink-proposal-disclosure svg { width: 13px; height: 13px; vertical-align: middle; transition: transform 150ms ease-out; }
+.echoink-proposal-disclosure[open] svg { transform: rotate(90deg); }
+.echoink-proposal-options { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; }
+.echoink-proposal-options.is-tools { gap: 6px 8px; }
+.echoink-proposal-tools { display: flex; flex-direction: column; align-items: flex-start; margin-top: 4px; color: var(--proposal-secondary); font-size: 12px; }
+.echoink-proposal-choice { display: inline-flex; gap: 6px; align-items: center; min-height: 24px; max-width: 100%; border-radius: 6px; cursor: pointer; }
+.echoink-proposal-choice .echoink-origin-control[data-slot=checkbox] {
+  display: inline-flex; flex: 0 0 16px; align-items: center; justify-content: center; padding: 0; margin: 0;
+  width: 16px; height: 16px; min-height: 16px; border: 1px solid color-mix(in srgb, var(--proposal-text) 35%, var(--proposal-bg));
+  border-radius: 4px; background: var(--proposal-bg); box-shadow: none; outline: none; opacity: 1;
+}
+.echoink-proposal-choice [data-slot=checkbox]:is([data-state=checked],[data-state=indeterminate]) { background: var(--proposal-fill); color: var(--proposal-on-fill); border-color: var(--proposal-fill); }
+.echoink-proposal-choice:focus-within, .echoink-proposal-choice:hover, .echoink-proposal-disclosure summary:is(:hover,:focus-visible) { background: var(--proposal-soft); color: var(--proposal-text); outline: none; box-shadow: none; }
+.echoink-proposal-host button.echoink-company-button.echoink-origin-control[data-slot=button] {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; align-self: flex-start;
+  max-width: 100%; min-height: 30px; height: auto; padding: 4px 10px; font: inherit; color: var(--proposal-text);
+  border: 1px solid var(--proposal-border); border-radius: 6px; background: var(--proposal-bg); box-shadow: none; outline: none; transition: transform 130ms ease, background-color 140ms ease;
+}
+.echoink-proposal-host button.echoink-company-button.echoink-origin-control[data-slot=button].is-primary { min-width: 84px; background: var(--proposal-fill); color: var(--proposal-on-fill); border-color: transparent; }
+.echoink-proposal-host button.echoink-company-button.echoink-origin-control[data-slot=button].is-primary:enabled:hover { background: color-mix(in srgb, var(--proposal-fill) 86%, var(--proposal-on-fill)); color: var(--proposal-on-fill); }
+.echoink-proposal-host button.echoink-company-button.echoink-origin-control[data-slot=button]:is(:focus-visible,:enabled:hover) { background: var(--proposal-soft); color: var(--proposal-text); box-shadow: none; outline: none; }
+.echoink-proposal-host button.echoink-company-button.echoink-origin-control[data-slot=button]:enabled:active { transform: scale(.97); }
+.echoink-proposal-host button.echoink-company-button.echoink-origin-control[data-slot=button][aria-busy=true] { opacity: 1; }
+.echoink-proposal-host button.echoink-company-button.echoink-origin-control[data-slot=button] svg, .echoink-proposal-result svg { width: 16px; height: 16px; flex: none; vertical-align: middle; }
+.echoink-proposal-host button.echoink-company-button.echoink-origin-control[data-slot=button][aria-busy=true] svg { width: 14px; height: 14px; animation: echoink-task-spin .9s linear infinite; }
+.echoink-proposal-result { display: flex; align-items: flex-start; gap: 7px; color: var(--proposal-secondary); }
+.echoink-proposal-result > span { display: flex; flex: none; margin-top: 2px; }
+.echoink-proposal-result strong { display: block; color: var(--proposal-text); font-weight: 600; }
+.echoink-proposal-result strong + div { margin-top: 2px; }
+.echoink-proposal-result.is-error { color: var(--text-error); }
+.echoink-proposal-result.is-warning svg { color: var(--echoink-theme-warn, var(--text-warning)); }
+.echoink-proposal-result.is-success svg { color: var(--text-success); }
+.echoink-proposal-issue { display: flex; flex-direction: column; gap: 8px; }
+.echoink-proposal-host .is-settings .echoink-proposal-result:not(.is-error) { border-top: 1px solid var(--proposal-border); padding-top: 8px; }
+.echoink-proposal-diff { width: 100%; border-collapse: collapse; table-layout: fixed; font: inherit; color: inherit; margin: 0; }
+.echoink-proposal-diff :is(td,th) { text-align: left; font-weight: 400; vertical-align: middle; padding: 8px 0; overflow-wrap: anywhere; border: none; }
+.echoink-proposal-diff thead th { font-size: 12px; padding: 0 0 6px; color: var(--proposal-secondary); }
+.echoink-proposal-diff th:first-child { width: 33%; }
+.echoink-proposal-diff tbody :is(td,th) { border-top: 1px solid var(--proposal-border); }
+.echoink-proposal-diff :is(td,th):nth-child(3) { width: 12%; color: var(--proposal-secondary); }
+.echoink-proposal-host:lang(en) .echoink-proposal-diff th:first-child { width: 29%; padding-right: 6px; }
+.echoink-proposal-host:lang(en) .echoink-proposal-diff :is(td,th):nth-child(3) { width: 8%; }
+.echoink-proposal-diff td:nth-child(2) { color: var(--proposal-secondary); }
+.echoink-proposal-diff td:last-child { font-weight: 600; }
+.echoink-proposal-diff svg { width: 14px; height: 14px; vertical-align: middle; }
+.echoink-proposal-diff .is-applied { padding: 1px 2px; background: var(--echoink-theme-active, var(--proposal-soft)); border-radius: 4px; }
+@media (prefers-reduced-motion: reduce) {
+  .echoink-proposal-host button.echoink-company-button.echoink-origin-control[data-slot=button], .echoink-proposal-disclosure svg { transition: none; }
+  .echoink-proposal-host button.echoink-company-button.echoink-origin-control[data-slot=button][aria-busy=true] svg { animation: none; }
+}

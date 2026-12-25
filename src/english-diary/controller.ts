@@ -126,7 +126,10 @@ export class EnglishDiaryController implements EnglishDiaryViewHost {
     this.plugin.settings.englishDiary.enabled = enabled;
     try { await this.plugin.saveSettings(true); }
     catch (error) { this.plugin.settings.englishDiary.enabled = previous; throw error; }
-    if (!enabled) {
+    this.applyEnabled();
+  }
+  applyEnabled(): void {
+    if (!this.enabled()) {
       this.dispose();
       this.plugin.app.workspace.detachLeavesOfType(ENGLISH_DIARY_VIEW);
       this.plugin.app.workspace.detachLeavesOfType(ENGLISH_EXPRESSION_VIEW);

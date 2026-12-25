@@ -89,15 +89,18 @@ export class LifestyleService {
     this.plugin.settings.lifestyle[kind].enabled = enabled;
     try { await this.plugin.saveSettings(true); }
     catch (error) { this.plugin.settings.lifestyle[kind].enabled = previous; throw error; }
+    try { await this.applyFinanceEnabled(); }
+    catch (error) { if (!this.disposed) new Notice(`财务账目尚未准备完成。${userFacingErrorText(error, "请稍后重新打开财务。")}`); }
+  }
+
+  async applyFinanceEnabled(): Promise<void> {
     if (this.disposed) return;
-    if (enabled && this.plugin.app.workspace.layoutReady) {
-      try { await this.finance.initialize(); }
-      catch (error) { if (!this.disposed) new Notice(`财务账目尚未准备完成。${userFacingErrorText(error, "请稍后重新打开财务。")}`); }
+    try {
+      if (!this.plugin.settings.lifestyle.finance.enabled) this.finance.cancelAll();
+      else if (this.plugin.app.workspace.layoutReady) await this.finance.initialize();
+    } finally {
+      if (!this.disposed) { this.refresh(); this.plugin.notifyHomeSurfacesChanged(); }
     }
-    if (this.disposed) return;
-    if (!enabled) this.finance.cancelAll();
-    this.refresh();
-    this.plugin.notifyHomeSurfacesChanged();
   }
 
   refresh(): void { if (!this.disposed) for (const view of this.views) view.render(); }

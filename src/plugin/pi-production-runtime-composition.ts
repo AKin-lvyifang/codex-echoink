@@ -1,4 +1,4 @@
-import { RESOURCE_LOOKUP, RESOURCE_LOOKUP_DESCRIPTION, RESOURCE_LOOKUP_SCHEMA, lookupSkillOptions, lookupToolNames, resourceLookupLineCount, resourceLookupReadKind, type ResourceLookupItem } from "../harness/resource-lookup";
+import { RESOURCE_LOOKUP, RESOURCE_LOOKUP_DESCRIPTION, RESOURCE_LOOKUP_SCHEMA, isWebPageReader, lookupSkillOptions, lookupToolNames, toolReadHint, resourceLookupLineCount, resourceLookupReadKind, type ResourceLookupItem } from "../harness/resource-lookup";
 import { appendRequestContext } from "../harness/pi/prompt-cache";
 import { lowCostRecallModel } from "../membership/recall-model";
 import { SHORT_SOCIAL_SYSTEM } from "../harness/short-social-turn";
@@ -18,12 +18,13 @@ import { knowledgeRoleStatus } from "../knowledge-base/root-paths";
 import { createKnowledgeSystemTools, knowledgeSystemInlineExtension, KNOWLEDGE_SYSTEM_TOOLS } from "../harness/pi-native/pi-knowledge-system-tools";
 import { maintenanceTreePlacementPrompt, type MaintenanceTreeAnalysisRequest } from "../knowledge-base/maintenance-tree-analysis";
 import { maintenanceDomainCatalog } from "../knowledge-base/maintenance-domain-catalog";
-import { Platform, TFile } from "obsidian";
+import { TFile } from "obsidian";
 import type { CompanyService } from "../company/service";
 import { CompanyToolSecurity, createCompanyRouterTools, createCompanyWorkerTools } from "../company/tools";
 import { companyRouterPrompt, companyWorkerPrompt } from "../company/prompts";
 import { companyHumanTurnBackground, createCompanyRuntimeContext } from "../company/runtime-context";
 import type { CompanyApprovalCoordinator } from "../company/approval-coordinator";
+import { PiSettingsToolSecurity, createPiSettingsTools } from "../harness/pi-native/pi-settings-tools";
 import { PiDiagramToolSecurity, createPiDiagramToolDefinition } from "../harness/pi-native/pi-diagram-tools";
 import { getExcalidrawService } from "../excalidraw/service";
 import { parseDrawingOutput } from "../excalidraw/elements";
@@ -37,7 +38,7 @@ import type { WorkspaceService } from "../workspace/service";
 import { PiConceptToolSecurity, createPiConceptTool } from "../harness/pi-native/pi-concept-tool";
 import { createConceptExplorerPort } from "../knowledge-base/obsidian-concept-explorer";
 import { AgentCapabilityDeniedError } from "../agents/capability-denial";
-import type { AgentCapabilityDecision } from "../agents/capability-core";
+import { COMPANY_ROUTER_TOOLS, type AgentCapabilityDecision } from "../agents/capability-core";
 import { requireInlineGeneration } from "../inline-agent/access";
 import { INLINE_PROPOSAL_CONTEXT_TYPE, INLINE_PROPOSAL_SYSTEM_PROMPT, inlineProposalContextContent, type InlineModelRequest } from "../inline-agent/protocol";
 import { createGenerationRuntimePort } from "./generation-production";
@@ -343,6 +344,7 @@ const fsp = getDesktopFsPromises();
 const path = getDesktopPath();
 
 export interface PiProductionPluginHost {
+  getAgentSettings?(): import("./agent-settings").AgentSettingsService;
   /** One-person company dispatcher; null on mobile or before it loads. */
   readonly companyService?: CompanyService | null;
   readonly companyApprovalCoordinator?: CompanyApprovalCoordinator | null;
@@ -702,7 +704,8 @@ export async function createPiProductionRuntimeBundle(
   await recoverPiVaultDomainReceipts({
     receipts,
     domainService: vaultDomainService,
-    finance: plugin.lifestyle?.finance
+    finance: plugin.lifestyle?.finance,
+    agentSettings: plugin.getAgentSettings?.()
   });
   await recoverProductionPiMcpDomainReceipts(plugin, receipts);
   const writeExecution: PiVaultToolWriteExecutionPort =
@@ -1416,7 +1419,8 @@ export function createInlineProposalDispatchGuard(input: Readonly<InlineProposal
 export function createPiKnowledgeInlineExtension(input: Readonly<{
   knowledgeBindings?: () => import("../knowledge-base/folder-bindings").KnowledgeFolderBindings | null | undefined;
   knowledgeDirectoryExists?: (directory: string) => boolean;
-  pauseKnowledgeWriteTools?: () => void;
+  companyRole?: "router" | "worker";
+  pauseKnowledgeWriteTools?: (keep: ReadonlySet<string>) => void;
   vaultSecurity: InlineExtension;
   currentAgentSnapshot?(): AgentRunSnapshot | Promise<AgentRunSnapshot>;
   privateAgentContext?(text: string): Promise<string>;
@@ -1562,10 +1566,12 @@ export function createPiKnowledgeInlineExtension(input: Readonly<{
         if (!shortReply && !inlineProposal && input.knowledgeBindings && (!turn || turn.kind === "chat" || turn.kind === "maintain")) {
           const bindings = input.knowledgeBindings();
           const issue = knowledgeWikiWriteIssue(bindings, input.knowledgeDirectoryExists);
-          systemPrompt += `\n\n${knowledgeWriteContextPrompt(bindings, issue)}`;
+          systemPrompt += `\n\n${knowledgeWriteContextPrompt(bindings, issue, input.companyRole)}`;
           if (issue && (turn?.kind === "maintain" || requestsKnowledgeWrite(input.currentRequestText?.() ?? event.prompt))) {
-            // A broken destination is a settings decision, not a failed write to retry.
-            input.pauseKnowledgeWriteTools?.();
+            // Keep only the already admitted coordination tools when a Knowledge write must pause.
+            const keep = input.companyRole === "router" ? [...COMPANY_ROUTER_TOOLS, "approval_decide", "staff_propose"]
+              : input.companyRole === "worker" ? ["report_to_router"] : [];
+            input.pauseKnowledgeWriteTools?.(new Set(keep));
           }
         }
         const drawingRequested = input.currentDrawingRequested?.() === true;
@@ -2449,7 +2455,18 @@ async function createProductionAgentSession(input: {
   const approvalTool = companyRole === "router" && input.input.companyApprovalKey
     ? input.plugin.companyApprovalCoordinator?.decisionTool(input.input.catalog.conversationId, input.input.companyApprovalKey) : undefined;
   if (input.input.companyApprovalKey && !approvalTool) throw new Error("company_approval_scope_invalid");
-  const companyTools = approvalTool ? [approvalTool] : companyPort && companyRole === "router" ? createCompanyRouterTools(companyPort, input.input.catalog.conversationId)
+  const canProposeStaff = () => {
+    const access = input.input.currentWorkspaceAccess?.();
+    return !!companyPort?.supportsStaffProposals && companyRole === "router" && !approvalTool && input.input.currentCompanyProgrammatic?.() === false
+      && !!access && access.permission !== "read-only" && access.mode !== "plan";
+  };
+  const companyTools = approvalTool ? [approvalTool] : companyPort && companyRole === "router" ? createCompanyRouterTools(companyPort, input.input.catalog.conversationId, {
+    service: companyPort, current: toolCallId => {
+      if (!canProposeStaff()) return undefined;
+      const { piSessionId, productRunId, userEntryId } = input.input.currentToolExecutionContext();
+      return { piSessionId, productRunId, userEntryId, toolCallId };
+    }
+  })
     : companyPort && companyRole === "worker" ? createCompanyWorkerTools(companyPort, input.input.catalog.conversationId) : [];
   const companySecurity = companyTools.length ? new CompanyToolSecurity(companyTools.map(tool => tool.name)) : null;
   // The task ID exists before a run is bound (Skill loading happens during activation).
@@ -2472,6 +2489,8 @@ async function createProductionAgentSession(input: {
       requireAgentCapability(checkAgentCapability(context, "conversation"));
       return;
     }
+    if (approvalTool) throw new Error("company_approval_scope_invalid");
+    if (name === "staff_propose" && !canProposeStaff()) throw new Error("staff_proposal_unavailable");
     if (!access) throw new Error("agent_capability_workspace_unavailable");
     const workspaceDecision = piWorkspaceToolDecision({ ...access, toolName: name, toolArguments: { ...args },
       planToolNames: linkingBatch ? [PI_KNOWLEDGE_LINKING_TOOL] : planToolNames,
@@ -2586,6 +2605,17 @@ async function createProductionAgentSession(input: {
       });
     }
   });
+  const settingsService = input.plugin.getAgentSettings?.();
+  const settingsSecurity = settingsService && new PiSettingsToolSecurity({
+    service: settingsService, approvals: input.approvals, receipts: input.receipts, broker: input.approvalBroker,
+    userId: localPiVaultUserId(input.deviceScope.deviceIdDigest), deviceId: input.deviceScope.deviceIdDigest,
+    assertAllowed: assertToolAllowed,
+    identity: () => {
+      const { vaultId, conversationId, piSessionId, productRunId } = input.input.currentToolExecutionContext();
+      return { vaultId, conversationId, piSessionId, productRunId };
+    }
+  });
+  const settingsTools = settingsSecurity ? createPiSettingsTools(settingsSecurity) : [];
   const userQuestionSecurity = new PiUserQuestionToolSecurity();
   const obsidianSecurity = new PiObsidianToolSecurity({
     assertToolAllowed,
@@ -2727,7 +2757,7 @@ async function createProductionAgentSession(input: {
     }
   });
   const conceptTool = createPiConceptTool(conceptSecurity);
-  const mcpSnapshot: PiMcpCustomToolSnapshot = linkingBatch || companyRole === "router" ? { toolNames: [], customTools: [], toolSecurity: [], warnings: [] } : await discoverPiMcpTools(input, mcpSecurity, async call => {
+  const mcpSnapshot: PiMcpCustomToolSnapshot = linkingBatch || approvalTool ? { toolNames: [], customTools: [], toolSecurity: [], warnings: [] } : await discoverPiMcpTools(input, mcpSecurity, async call => {
     const descriptor = mcpSnapshot.toolSecurity.find(tool => tool.resourceId === call.resourceId && tool.toolName === call.toolName);
     if (!descriptor || !await isPiMcpToolCurrentlyAllowed(input.plugin, descriptor)) throw new Error("agent_capability_mcp_admission_revoked");
     await assertToolAllowed(descriptor.name, call.arguments, undefined, { productRunId: call.executionContext.productRunId, toolCallId: call.toolCallId });
@@ -2808,6 +2838,7 @@ async function createProductionAgentSession(input: {
         }
       },
       ...(companySecurity ? [companySecurity] : []),
+      ...(settingsSecurity ? [settingsSecurity] : []),
       webSearchSecurity,
       mcpSecurity,
       taskPlanSecurity,
@@ -2920,13 +2951,16 @@ async function createProductionAgentSession(input: {
       const references: KnowledgeReference[] = [];
       const enable = new Set<string>();
       const admitted = new Set(input.input.currentDiscoverableTools?.() ?? []);
+      const active = created.session.getActiveToolNames();
       const lookup = async (item: ResourceLookupItem, index: number) => {
         try {
           if (signal?.aborted) throw new Error("已停止");
           if (item.action === "tools") {
             return lookupToolNames(item, created.session.getAllTools().filter(tool => admitted.has(tool.name) && tool.name !== RESOURCE_LOOKUP),
-              names => names.forEach(name => enable.add(name)));
+              names => names.forEach(name => enable.add(name)), [...active, ...enable]);
           }
+          const hint = toolReadHint(item, [...admitted], [...active, ...enable]);
+          if (hint) return { hint };
           if (item.kind === "skill") {
             const coordinator = input.plugin.getSkillRuntimeCoordinator?.();
             if (!coordinator) throw new Error("技能不可用");
@@ -3065,7 +3099,8 @@ async function createProductionAgentSession(input: {
   const inlineExtension = createPiKnowledgeInlineExtension({
     knowledgeBindings: () => input.plugin.settings.knowledgeBase.folderBindings,
     knowledgeDirectoryExists: () => knowledgeRoleStatus(input.vaultRootPath, "wiki") === "ready",
-    pauseKnowledgeWriteTools: () => created.session.setActiveToolsByName([]),
+    companyRole,
+    pauseKnowledgeWriteTools: keep => created.session.setActiveToolsByName(created.session.getActiveToolNames().filter(name => keep.has(name))),
     vaultSecurity: security.inlineExtension,
     currentAgentSnapshot: async () => { const context = await liveCapabilityContext(); return resolveAgentRunSnapshot(context.settings, context.agentId); },
     privateAgentContext: async text => {
@@ -3074,7 +3109,8 @@ async function createProductionAgentSession(input: {
       let companyPrompt = "";
       if (companyRole && company) {
         const project = companyRole === "router" ? company.projectForRouter(input.input.catalog.conversationId) : (() => { const d = company.dispatchOf(input.input.catalog.conversationId); return d?.projectId ? company.projectOf(d.projectId) : undefined; })();
-        companyPrompt = companyRole === "router" ? companyRouterPrompt(project?.status === "proposed" ? undefined : project, company.status(input.input.catalog.conversationId)) : companyWorkerPrompt(project);
+        companyPrompt = companyRole === "router" ? companyRouterPrompt(project?.status === "proposed" ? undefined : project, company.status(input.input.catalog.conversationId),
+          canProposeStaff() && created.session.getActiveToolNames().includes("staff_propose")) : companyWorkerPrompt(project);
       }
       const staffBackground = companyHumanTurnBackground({ agentId: context.agentId, companyRole,
         companyProgrammatic: input.input.currentCompanyProgrammatic?.() === true, background: () => company?.staffActivityBackground() ?? "" });
@@ -3206,6 +3242,7 @@ async function createProductionAgentSession(input: {
 
   const registeredTools = systemTask ? createKnowledgeSystemTools(systemService!, systemTask.conversationId) : linkingBatch ? [createPiKnowledgeLinkingTool(linkingBatch)] : [
     lookupTool,
+    ...settingsTools,
     createWebSearchTool(webSearchSecurity),
     ...vaultTools,
     ...workspaceTools,
@@ -3300,6 +3337,7 @@ async function createProductionAgentSession(input: {
   });
   created.session.setActiveToolsByName(!configured.toolCalling ? [] : systemTask ? [...KNOWLEDGE_SYSTEM_TOOLS] : linkingBatch ? [PI_KNOWLEDGE_LINKING_TOOL] : [
     RESOURCE_LOOKUP,
+    ...settingsTools.map(tool => tool.name),
     WEB_SEARCH_TOOL_NAME,
     ...PI_VAULT_TOOL_IDS,
     ...workspaceTools.map(tool => tool.name),
@@ -3319,6 +3357,7 @@ async function createProductionAgentSession(input: {
   ]);
   const planToolNames = systemTask ? [...KNOWLEDGE_SYSTEM_TOOLS] : [
     RESOURCE_LOOKUP,
+    ...settingsTools.filter(tool => tool.name === "settings_read").map(tool => tool.name),
     ...workspaceTools.filter(tool => tool.name === "workspace_read").map(tool => tool.name),
     "explore_concept",
     "todo_query",
@@ -3348,10 +3387,11 @@ async function createProductionAgentSession(input: {
     providerSettingsId: configured.provider.id,
     providerDisplayName: configured.provider.name,
     supportsToolCalling: configured.toolCalling,
+    webPageReadToolNames: mcpSnapshot.toolSecurity.filter(tool => tool.readOnly && !tool.destructive && isWebPageReader(tool.toolName)).map(tool => tool.name),
     isToolCurrentlyEnabled: (name) => {
       if (name === "approval_decide") return configured.toolCalling && !!approvalTool && !!input.input.companyApprovalKey
         && input.plugin.companyApprovalCoordinator?.isJudging(input.input.companyApprovalKey) === true;
-      if (approvalTool) return false;
+      if (approvalTool || name === "staff_propose" && !canProposeStaff()) return false;
       if (!configured.toolCalling || name === "diagram_create" && drawingService.disabledReason()) return false;
       const descriptor = mcpSnapshot.toolSecurity.find(tool => tool.name === name);
       const base = createPiAgentCapabilityContext(input.plugin, input.input.catalog.agentId ?? "sol", publicationResources, input.input.currentWorkspaceAccess?.());
@@ -3489,11 +3529,9 @@ function withCompanyContext(plugin: PiProductionPluginHost, context: AgentCapabi
   return { ...context, companyRole, ...(folderGrants.length ? { folderGrants } : {}) };
 }
 
-/** Preflight and slash commands need the same role boundary as explicit Knowledge tools. */
+/** Preflight and slash commands use the same grants as explicit Knowledge tools. */
 export function checkPiKnowledgeAction(context: AgentCapabilityContext, effect: "read" | "write" | "resource" = "read"): AgentCapabilityDecision {
-  return context.companyRole === "router" && (context.agentId !== GENERAL_ASSISTANT_ID || effect !== "read")
-    ? { allowed: false, capabilityId: "knowledge", reason: "router_only" }
-    : checkAgentCapability(context, "knowledge", effect);
+  return checkAgentCapability(context, "knowledge", effect);
 }
 
 export function createPiKnowledgeCapabilityPolicy(plugin: PiProductionPluginHost, catalog: FileConversationCatalog) {
@@ -3526,8 +3564,6 @@ export async function assertTaskResumeCapabilities(
   };
   const basic = checkAgentCapability(context, "conversation");
   if (!basic.allowed) fail(basic.reason, basic.capabilityId);
-  // Desktop Sol continues as a router; old module grants and pending write tools are historical context.
-  if (Platform.isDesktopApp && context.agentId === GENERAL_ASSISTANT_ID) return;
   for (const capability of requiredCapabilities) {
     const result = checkAgentCapability(context, capability);
     if (!result.allowed) fail(result.reason, result.capabilityId);

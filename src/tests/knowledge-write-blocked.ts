@@ -48,6 +48,30 @@ export async function runKnowledgeWriteBlockedTests(): Promise<void> {
   assert.match(ready.systemPrompt, /资料\/知识/u);
   assert.deepEqual(activeTools, originalTools);
 
+  for (const role of ["router", "worker"] as const) {
+    let configured = false;
+    const extension = createPiKnowledgeInlineExtension({ vaultSecurity: () => {}, companyRole: role,
+      currentTurn: () => ({ kind: "chat", providerResourceText: "", references: [] }),
+      knowledgeBindings: () => configured ? config : null,
+      pauseKnowledgeWriteTools: keep => { activeTools = activeTools.filter(name => keep.has(name)); } });
+    await extension.factory({ on: (name: string, handler: (...args: any[]) => any) => handlers.set(name, handler) } as never);
+    for (configured of [false, true]) {
+      for (const prompt of ["写一份产品方案文档", "把 Inbox 里的笔记都整理一遍", "深入调研三家笔记软件的定价并写成报告", "帮我整理资料，建立知识库"]) {
+        const routing = role === "router" ? ["company_roster", "task_dispatch", "project_propose", "staff_propose"] : ["report_to_router"];
+        activeTools = [...routing, "note_create"];
+        const response = await handlers.get("before_agent_start")!({ systemPrompt: "EchoInk", prompt });
+        assert.ok(routing.every(name => activeTools.includes(name)), prompt);
+        if (!configured && role === "router") {
+          assert.match(response.systemPrompt, /task_dispatch/u);
+          assert.doesNotMatch(response.systemPrompt, /只用一两句说明这个目录问题|先用 task_dispatch/u);
+        }
+        if (!configured && prompt.includes("建立知识库")) assert.deepEqual(activeTools, routing);
+        if (configured) assert.ok(activeTools.includes("note_create"));
+      }
+    }
+  }
+  console.log("PASS router dispatch and worker escalation with and without a Wiki destination");
+
   const failure = await secureVaultToolResult({ toolId: "metadata_update", effectType: "user_write", egressPolicy: "echoink-configured-provider-v1", sizeLimitBytes: 8000,
     value: { status: "failed", readback: { source: { snapshot: { content: "原文".repeat(10000) } } }, error: { code: "version_conflict", message: "Changed" } },
     egress: new EchoInkVaultToolEgressPolicy() });

@@ -9,6 +9,8 @@ import type { PiConversationProjection } from "../harness/pi-native/contracts";
 import { TOOL_ROUND_STOP_MESSAGE } from "../agents/tool-round-budget";
 import { KnowledgeSystemConversationCard } from "./codex-view/knowledge-system-card";
 import { CompanyConversationCard } from "./codex-view/company-card";
+import { ConversationProposals, type ProposalDestination } from "./codex-view/conversation-proposals";
+import { ProposalCards } from "./codex-view/proposal-cards";
 import { companyRouterWaiting } from "../company/interaction-bridge";
 import { renderExpertConversationDecorations } from "./codex-view/expert-decorations";
 import { projectCounts } from "../company/logic";
@@ -264,6 +266,7 @@ export class CodexView extends ItemView {
   private inlineTaskDetail?: InlineTaskDetailView;
   private knowledgeSystemCard?: KnowledgeSystemConversationCard;
   private companyCard?: CompanyConversationCard;
+  private proposalCards?: ProposalCards;
   private inlineTaskDispose?: () => void;
   private inlineTaskObservedHost?: InlineTaskHost;
   private inlineComposerKey = "";
@@ -1764,6 +1767,7 @@ export class CodexView extends ItemView {
     this.pressFeedbackDispose?.(); this.pressFeedbackDispose = undefined;
     this.xiaoechoCatalogDispose?.(); this.xiaoechoCatalogDispose = undefined;
     this.companyCard?.dispose(); this.companyCard = undefined;
+    this.proposalCards?.dispose(); this.proposalCards = undefined;
     this.knowledgeSystemCard?.dispose(); this.knowledgeSystemCard = undefined;
     this.smartJudgmentUnsubscribe?.(); this.smartJudgmentUnsubscribe = undefined;
     this.smartJudgmentNotice?.dispose(); this.smartJudgmentNotice = undefined;
@@ -2188,7 +2192,23 @@ export class CodexView extends ItemView {
     updateInputPlaceholderAction(this.headerHost());
   }
   private applyStatus(): void { applyStatusAction(this.headerHost()); }
-  private openPluginSettings(): void { openPluginSettingsAction(this.headerHost()); }
+  private openPluginSettings(destination?: ProposalDestination): void {
+    openPluginSettingsAction(this.headerHost(), destination);
+  }
+  private renderProposalCards(session: StoredSession, rows: readonly MessageListRenderedRow[]): void {
+    if (this.proposalCards && this.proposalCards.session !== session) {
+      this.proposalCards.dispose();
+      this.proposalCards = undefined;
+    }
+    if (!this.proposalCards) {
+      if (!Platform.isDesktopApp || this.viewLifecycleAbortController.signal.aborted || session.bodyAuthority !== "pi_session_only"
+        || !session.piSessionId || !rows.some(row => row.hasProposals)) return;
+      const source = new ConversationProposals(this.plugin, session, () => this.proposalCards?.refresh(),
+        destination => this.openPluginSettings(destination), this.viewLifecycleAbortController.signal);
+      this.proposalCards = new ProposalCards(session, this.plugin, source, this.virtualListEl.ownerDocument.defaultView!);
+    }
+    this.proposalCards.render(rows);
+  }
   private renderTabs(): void {
     if (this.taskUiMounted) { this.renderTaskPages(); return; }
     renderTabsView(this.sessionHost());
@@ -2302,7 +2322,7 @@ export class CodexView extends ItemView {
         productRunId,
         toolCallId
       });
-      if (binding) return { binding, messageId: message.id };
+      if (binding && !binding.settingsCard) return { binding, messageId: message.id };
     }
     return null;
   }
@@ -2694,7 +2714,10 @@ export class CodexView extends ItemView {
   private clearKnowledgeBaseRunProgressTimer(): void { clearKnowledgeBaseRunProgressTimerAction(this.messageHost()); }
   private isMessagesNearBottom(): boolean { return isMessagesNearBottomAction(typeof (this as unknown as { messageHost?: unknown }).messageHost === "function" ? this.messageHost() : this as unknown as CodexMessageHost); }
   private isMessagesAtBottom(): boolean { return isMessagesAtBottomAction(typeof (this as unknown as { messageHost?: unknown }).messageHost === "function" ? this.messageHost() : this as unknown as CodexMessageHost); }
-  private resetVirtualWindow(): void { resetVirtualWindowAction(this.messageHost()); }
+  private resetVirtualWindow(): void {
+    this.proposalCards?.dispose(); this.proposalCards = undefined;
+    resetVirtualWindowAction(this.messageHost());
+  }
   private ensureSession(): StoredSession {
     if (this.taskUiMounted && (this.taskNavigation.page.kind === "list" || !this.taskDetailLoaded)) return {
       id: this.taskNavigation.draftKey, title: "", cwd: this.plugin.getVaultPath(), messages: [], createdAt: 0, updatedAt: 0

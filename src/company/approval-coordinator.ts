@@ -41,7 +41,7 @@ export function createCompanyApprovalCoordinator(plugin: CodexForObsidianPlugin)
       const ticket = plugin.companyService ? companyApprovals(plugin, plugin.companyService.doc, { includeJudging: true }).find(item => item.key === key) : undefined;
       const worker = ticket ? runs.lastTurnOptions.get(ticket.dispatch.id) : undefined;
       if (!options || options.permission === "read-only" || options.mode === "plan"
-        || !ticket || ticket.dispatch.routerConversationId !== routerId || ticket.binding.deleteAction
+        || !ticket || ticket.dispatch.routerConversationId !== routerId || ticket.binding.humanOnly || ticket.binding.deleteAction
         || ticket.dispatch.permission === "read-only" || ticket.dispatch.turnPermission === "read-only"
         || worker?.permission === "read-only" || worker?.mode === "plan"
         || current.permission === "read-only" || current.mode === "plan") throw new Error("company_approval_router_unavailable");

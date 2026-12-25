@@ -86,6 +86,8 @@ export interface CompanyDispatch {
   readonly report?: CompanyReport;
   /** Durable outbox entry. Clear only the entry that was successfully delivered. */
   readonly reportPending?: { readonly id: string; readonly tail?: string };
+  /** Previous results still awaiting delivery when the worker received a follow-up. */
+  readonly earlierReports?: readonly { readonly id: string; readonly text: string }[];
   /** Answer given to a need_decision report, before it is sent back. */
   readonly answer?: string;
   /** First message for the next turn of a queued, already-started task. byPerson wakes may use one slot beyond the limit. */
@@ -123,6 +125,7 @@ export interface CompanyDocument {
   readonly dispatches: readonly CompanyDispatch[];
   readonly events: readonly CompanyEvent[];
   /** Optional in old schemaVersion 1 documents. Kept separately from company-dispatched work. */
+  readonly staffProposals?: readonly import("./staff-proposals").StaffProposal[];
   readonly staffActivities?: readonly CompanyStaffActivity[];
   readonly ownerRequests?: readonly CompanyOwnerRequest[];
 }

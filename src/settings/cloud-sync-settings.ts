@@ -17,6 +17,8 @@ export function renderDesktopCloudSync(plugin: CodexForObsidianPlugin, parent: H
   const controller = plugin.cloudSync;
   const section = createSettingsSection(parent, { title: zh ? "云同步" : "Cloud sync", surface: "group" });
   section.addClass("echoink-cloud-sync-settings");
+  section.dataset.echoinkFocusKey = "account:cloud-sync";
+  section.tabIndex = -1;
   const header = section.querySelector<HTMLElement>(".echoink-settings-section-header")!;
   const status = header.createSpan({ cls: "echoink-cloud-sync-status", attr: { role: "status" } });
   const group = createSettingsGroup(section);

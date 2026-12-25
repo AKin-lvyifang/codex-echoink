@@ -58,7 +58,6 @@ const denialMessages: Record<AgentCapabilityDecision["reason"], string> = {
   unknown_resource: "此 Skill 或资源不存在或尚未接通。",
   unknown_tool: "此工具尚未接通，无法执行。",
   invalid_target: "目标不在当前允许范围内，请重新选择。",
-  router_only: "总助只负责派活，这件事要交给员工去做。",
   folder_grant_required: "这个文件夹还没开放给这位员工写入：请总助派活时开放它，或直接找这位员工来写。"
 };
 /** Local UI receives useful copy; diagnostic consumers retain the exact shared failure code. */

@@ -1,3 +1,4 @@
+import { isSettingsTool, settingsReadOutput, settingsReceipt } from "./pi-settings-history";
 import { isObsidianCliRead } from "./obsidian-cli-policy";
 import { TOOL_ROUND_STOP_MESSAGE } from "../../agents/tool-round-budget";
 import { knowledgeResultText, uniqueNotePaths } from "../../types/composer-submission";
@@ -1119,6 +1120,7 @@ export class PiChatUiProjector {
         toolName,
         args: existing?.processInput,
         result: message.details ?? resultText,
+        resultDetails: message.details,
         resultText,
         privacySafe: context.privacySafeToolRuns.has(toolCallId),
         maintenanceContext: !!runId && context.maintenanceRunIds.has(runId),
@@ -1621,6 +1623,7 @@ export class PiChatUiProjector {
       toolName: event.toolName,
       args: existing?.processInput,
       result: event.result,
+      resultDetails: plainObject(event.result)?.details ?? event.result,
       resultText: displayUnknown(event.result),
       privacySafe: event.privacySafe === true,
       maintenanceContext: event.maintenanceContext === true,
@@ -1991,6 +1994,7 @@ function toolMessage(input: {
   readonly toolName: string;
   readonly args?: unknown;
   readonly result?: unknown;
+  readonly resultDetails?: unknown;
   readonly resultText?: string;
   readonly privacySafe?: boolean;
   readonly maintenanceContext?: boolean;
@@ -2050,6 +2054,22 @@ function toolMessage(input: {
       createdAt: input.createdAt,
       completedAt: input.completedAt
     };
+  }
+  if (isSettingsTool(input.toolName)) {
+    // Hide raw changes even on the initial tool call. A rejected batch may include a protected value.
+    const card = settingsReceipt(input.toolName, input.resultDetails);
+    if (card) {
+      return {
+        id: toolMessageId(input.scope, input.toolCallId), role: "tool", itemType: "dynamicToolCall", processKind: "tool",
+        title: input.toolName, settingsCard: card, text: card.message, processInput: undefined, processOutput: card.message,
+        processInputAvailability: "empty", processOutputAvailability: "provided", processContentAvailability: "provided",
+        status: input.status, runId: input.runId, turnId: input.runId, createdAt: input.createdAt, completedAt: input.completedAt
+      };
+    }
+    const read = input.toolName === "settings_read" && !input.privacySafe && input.status === "completed"
+      ? settingsReadOutput(input.resultDetails) : undefined;
+    input = read ? { ...input, args: undefined, result: read, resultText: read }
+      : { ...input, args: undefined, privacySafe: input.privacySafe || input.result !== undefined };
   }
   const privateCopy = isWorkspaceTool(input.toolName) || input.privacySafe || input.maintenanceContext === true || input.status === "failed"
     ? privacySafeKnowledgeToolCopy(input.toolName, input.status, input.result, input.resultText)

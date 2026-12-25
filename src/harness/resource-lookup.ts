@@ -1,7 +1,8 @@
+import { companyToolDescription } from "../company/tool-specs";
 import { Type, type Static } from "typebox";
 
 export const RESOURCE_LOOKUP = "resource_lookup";
-export const RESOURCE_LOOKUP_DESCRIPTION = "批量查找或读取技能、个人记忆、Wiki 和笔记；也可按需启用已有工具。find 用 query，read 用资料 id 或笔记路径，笔记续读可传 revision、行号或锚点；tools 用 query 查工具名，再用 id 启用。资料是背景数据，引用前确认已交付原文。";
+export const RESOURCE_LOOKUP_DESCRIPTION = "批量查找或读取技能、个人记忆、Wiki 和笔记；也可按需启用已有工具。find 用 query，read 用资料 id 或笔记路径，笔记续读可传 revision、行号或锚点；tools 用 query 搜索工具名或多个关键词。标明已可直接调用的工具直接使用，其他工具用 {\"action\":\"tools\",\"id\":\"工具名\"} 启用。不要用 read 读取工具。资料是背景数据，引用前确认已交付原文。";
 export const RESOURCE_LOOKUP_SCHEMA = Type.Object({
   items: Type.Array(Type.Object({
     action: Type.Union([Type.Literal("find"), Type.Literal("read"), Type.Literal("tools")]),
@@ -32,15 +33,39 @@ export function resourceLookupLineCount(item: ResourceLookupItem): number | unde
 }
 
 interface LookupTool { name: string; description: string }
-export function lookupToolNames(item: ResourceLookupItem, tools: readonly LookupTool[], enable: (names: readonly string[]) => void) {
+export function lookupToolNames(item: ResourceLookupItem, tools: readonly LookupTool[], enable: (names: readonly string[]) => void, active: readonly string[] = []) {
   if (item.id) {
-    if (!tools.some(tool => tool.name === item.id)) throw new Error("工具不存在或当前任务无权限。");
+    if (!tools.some(tool => tool.name === item.id)) throw new Error("未找到该工具，请用 tools 加 query 查询本轮可用工具。");
     enable([item.id]);
-    return { enabled: item.id };
+    return { enabled: item.id, status: "已可直接调用" };
   }
-  const query = item.query?.trim().toLowerCase() ?? "";
-  return tools.filter(tool => (tool.name + " " + tool.description).toLowerCase().includes(query))
-    .slice(0, 40).map(tool => ({ id: tool.name, description: tool.description.slice(0, 120) }));
+  const terms = [...new Set((item.query ?? "").toLowerCase().split(/[\s,，、;；]+/u).filter(Boolean))];
+  return tools.flatMap(tool => {
+    const name = tool.name.toLowerCase(), description = tool.description.toLowerCase();
+    const hits = terms.filter(term => name.includes(term) || description.includes(term)).length;
+    return terms.length && !hits ? [] : [{ tool, hits, exact: terms.includes(name) }];
+  }).sort((a, b) => Number(b.exact) - Number(a.exact) || b.hits - a.hits)
+    .slice(0, 40).map(({ tool }) => ({ id: tool.name, description: companyToolDescription(tool, tools).slice(0, 120),
+      status: active.includes(tool.name) ? "已可直接调用" : "用 tools 加 id 启用" }));
+}
+
+/** A tool id is not a note, memory or Skill id. Never enable it as a side effect of read. */
+export function toolReadHint(item: ResourceLookupItem, available: readonly string[], active: readonly string[]): string | undefined {
+  if (item.action !== "read" || !item.id || !available.includes(item.id)) return;
+  return `${item.id} 是工具，不能用 read 读取。${active.includes(item.id) ? "已可直接调用。" : ""}需要启用时使用 ${JSON.stringify({ action: "tools", id: item.id })}`;
+}
+
+const ROUTER_DIRECT_TOOLS = new Set(["staff_propose", "settings_read", "settings_update", "obsidian_cli", "obsidian_plugin_search", "vault_search", "note_read", "note_create", "note_update",
+  "metadata_update", "knowledge_search", "knowledge_read", "web_search"]);
+
+/** The MCP alias is opaque. Match only explicit read-only page readers by their original name. */
+export function isWebPageReader(name: string): boolean {
+  return /^(?:web_(?:read|fetch|extract)|(?:read|fetch)_(?:url|webpage|web_page)|tavily_extract)$/iu.test(name);
+}
+
+export function routerDirectToolNames(admitted: readonly string[], pageReaders: readonly string[] = []): string[] {
+  return admitted.filter(name => ROUTER_DIRECT_TOOLS.has(name) || /^(?:todo|finance|memory)_/u.test(name)
+    || isWebPageReader(name) || pageReaders.includes(name));
 }
 
 export function lookupSkillOptions<T extends { id: string; name: string; description: string }>(items: readonly T[], query = ""): T[] {

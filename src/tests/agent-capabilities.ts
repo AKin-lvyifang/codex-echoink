@@ -47,8 +47,7 @@ import { resolveComposerReasoningState } from "../ui/composer-reasoning";
 import { registerKnowledgeFolderBindings } from "../knowledge-base/root-paths";
 import { runOrdinaryNoteReadCapabilityTests } from "./ordinary-note-read-capabilities";
 
-/** 2026-11-25: the assistant may manage Obsidian plugins directly; everything else stays dispatch-only. */
-function routerPluginCapabilityTests(): void {
+function routerCapabilityTests(): void {
   const settings = structuredClone(DEFAULT_SETTINGS);
   settings.agentRegistry.agents.push({ id: "plain", name: "同事", avatar: { kind: "default" }, position: "", styleId: "execution", capabilityIds: [] });
   const base: AgentCapabilityContext = { settings, agentId: "sol", vaultRoot: "/synthetic/router-plugins", resources: [], access: { permission: "workspace-write", mode: "agent", memoryMode: "normal" } };
@@ -57,13 +56,39 @@ function routerPluginCapabilityTests(): void {
   assert.equal(checkAgentTool(router, "obsidian_cli").allowed, true, "the CLI tool is published to the assistant");
   assert.equal(checkAgentTool(router, "obsidian_cli", { command: "plugin:install", id: "calendar", enable: true }).allowed, true, "the assistant installs plugins itself");
   assert.equal(checkAgentTool(router, "obsidian_cli", { command: "plugins" }).allowed, true);
-  assert.equal(checkAgentTool(router, "obsidian_cli", { command: "read", path: "a.md" }).reason, "router_only", "other CLI work is still dispatched");
-  assert.equal(checkAgentTool(router, "note_create", { relativePath: "a.md" }).reason, "router_only");
+  const queries = [{ command: "version" }, { command: "files", ext: "md" }, { command: "read", path: "a.md" }];
+  assert.deepEqual(queries.map(args => [args.command, checkAgentTool(router, "obsidian_cli", args).reason]),
+    [["version", "allowed"], ["files", "allowed"], ["read", "allowed"]], "router CLI queries must reach the native port");
+  assert.equal(checkAgentTool(router, "note_create", { relativePath: "a.md" }).allowed, true);
+  settings.tavily = { enabled: true, apiKey: "synthetic-no-network" };
+  settings.pdfReading.enabled = true;
+  const employee = { ...base, agentId: "plain", companyRole: "worker" as const };
+  const parity = (tool: string, args: Record<string, unknown>, expected: string, access = base.access) => {
+    const actual = checkAgentTool({ ...router, access }, tool, args);
+    assert.deepEqual(actual, checkAgentTool({ ...employee, access }, tool, args), tool);
+    assert.equal(actual.reason, expected, `${tool} ${args.command ?? ""}`);
+  };
+  for (const args of [...queries, { command: "properties" }, { command: "search", query: "test" }, { command: "open", path: "a.md" }]) {
+    parity("obsidian_cli", args, "allowed");
+  }
+  parity("web_search", { query: "example" }, "allowed");
+  parity("pdf_reading_process", {}, "pro_required");
+  settings.pdfReading.enabled = false;
+  parity("pdf_reading_process", {}, "module_disabled");
+  for (const [tool, args] of [
+    ["obsidian_cli", { command: "daily:append", content: "a" }],
+    ["obsidian_cli", { command: "plugin:install", id: "calendar" }],
+    ["note_create", { relativePath: "a.md" }], ["knowledge_maintain", { stage: "write", pageId: "p" }]
+  ] as const) {
+    parity(tool, args, "allowed");
+    parity(tool, args, "read_only", { ...base.access!, permission: "read-only" });
+    parity(tool, args, "read_only", { ...base.access!, mode: "plan" });
+  }
   assert.equal(checkAgentTool({ ...router, access: { permission: "read-only", mode: "agent", memoryMode: "normal" } }, "obsidian_cli", { command: "plugin:install", id: "calendar" }).reason, "read_only", "read-only still blocks plugin changes");
   assert.equal(checkAgentTool({ ...router, agentId: "plain" }, "obsidian_plugin_search", { query: "x" }).reason, "agent_disabled", "only the assistant can be a router");
   assert.equal(checkAgentTool({ ...base, agentId: "plain" }, "obsidian_plugin_search", { query: "x" }).allowed, true, "every non-expert Agent manages plugins");
   assert.equal(checkAgentTool({ ...base, agentId: "plain" }, "todo_query", {}).reason === "agent_disabled", false, "module tools need no grant");
-  console.log("PASS assistant plugin exception, router-only boundary and built-in module work for every Agent");
+  console.log("PASS router CLI version/files/read, note creation and plugin management");
 }
 
 /** 2026-11-25: per-Agent model and effort; absent follows the conversation. */
@@ -106,7 +131,7 @@ function agentModelTests(): void {
 }
 
 export async function runAgentCapabilitiesTests(root: string): Promise<void> {
-  routerPluginCapabilityTests();
+  routerCapabilityTests();
   agentModelTests();
   runDesktopDirectoryCapabilityTests();
   assert.ok(root && path.basename(root).startsWith("capabilities-run-"));
@@ -294,6 +319,23 @@ export async function runAgentCapabilitiesTests(root: string): Promise<void> {
 
   const official = officialCliFixture(fixture, root);
   const native = createObsidianNativePort(fixture.app, adapter, () => "journal", { transport: official.transport });
+  const routerSecurity = new PiObsidianToolSecurity({
+    assertToolAllowed: async (name, args, target) => requireAgentCapability(checkAgentTool({ ...context(), companyRole: "router" }, name, args, target)),
+    currentAccess: () => access, currentRunIdentity: () => identity
+  });
+  const routerCli = createPiObsidianToolDefinitions(native, routerSecurity).find(tool => tool.name === "obsidian_cli")!;
+  for (const input of [{ command: "version" }, { command: "files", ext: "md" }, { command: "read", path: "wiki/source.md" },
+    { command: "properties" }, { command: "search", query: "Existing" }]) {
+    const event = { toolName: "obsidian_cli", toolCallId: `router-${input.command}`, input };
+    const start = official.calls.length;
+    assert.equal(await routerSecurity.handleToolCall(event as never), undefined, input.command);
+    await routerCli.execute(event.toolCallId, input, undefined, undefined);
+    const result = await routerSecurity.handleToolResult(event as never);
+    assert.equal(result.details.status, "completed", result.content[0].text);
+    assert.ok(official.calls.slice(start).some(argv => argv[0] === input.command), input.command);
+    if (input.command === "read") assert.match(result.content[0].text, /Existing knowledge/u);
+  }
+  console.log("PASS router version, files, read, properties and search reached the simulated CLI through the native port");
   const cliSecurity = new PiObsidianToolSecurity({ assertToolAllowed: allow, currentAccess: () => access, currentRunIdentity: () => identity, approvals, receipts, userId: "fixture-user", deviceId: "fixture-device", confirmation: { async confirm() { confirmations++; return true; } } });
   const cliTools = createPiObsidianToolDefinitions(native, cliSecurity);
   settings.agentRegistry.agents.push({ id: "diary-only", name: "日记", avatar: { kind: "default" }, position: "日记", styleId: "companion", capabilityIds: ["journal"] });

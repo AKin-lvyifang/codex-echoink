@@ -68,6 +68,42 @@ export async function runCompanySchedulerTests(): Promise<void> {
   const ok = (name: string) => { passed++; console.log(`ok scheduler ${passed} - ${name}`); };
   try {
     {
+      const saved = file(), f = fixture(saved); await f.service.initialize();
+      f.running.add("router");
+      const d = await dispatch(f);
+      await complete(f, d.id);
+      assert.ok(f.service.dispatchOf(d.id)?.reportPending);
+      await f.service.message("router", d.id, "请再复核一次");
+      assert.equal(f.service.dispatchOf(d.id)?.turns, 2);
+      await f.service.report(d.id, { outcome: "done", summary: "已复核", outputs: [] });
+      f.running.delete(d.id); await f.service.onWorkerSettled(d.id, "completed", 0);
+      assert.equal(f.steers.length, 0);
+      const reopened = fixture(saved); await reopened.service.initialize();
+      for (let index = 0; index < 3; index++) {
+        reopened.running.delete("router");
+        await reopened.service.flushPendingReports();
+      }
+      const reports = reopened.turns.filter(turn => turn.id === "router").map(turn => turn.text.match(/摘要：([^\n]+)/u)?.[1]);
+      console.log("QA7 follow-up deliveries", JSON.stringify(reports));
+      assert.deepEqual(reports, ["已完成", "已复核"], "each result must survive rework and reach the original router once, in order");
+      ok("同任务追加要求，原汇报和新汇报分别送达一次");
+    }
+    {
+      const f = fixture(file()); await f.service.initialize();
+      f.running.add("router");
+      const d = await dispatch(f);
+      await complete(f, d.id);
+      await f.service.message("router", d.id, "继续第二轮");
+      f.running.delete("router"); await f.service.flushPendingReports();
+      assert.equal(f.service.dispatchOf(d.id)?.status, "running", "the follow-up can run during delivery");
+      assert.match(f.turns.at(-1)!.text, /摘要：已完成/u);
+      await complete(f, d.id, "failed");
+      f.running.delete("router"); await f.service.flushPendingReports();
+      assert.match(f.turns.at(-1)!.text, /摘要：执行失败/u);
+      assert.equal(f.turns.filter(turn => turn.id === "router").length, 2);
+      ok("第二轮还在执行时送达第一轮，第二轮失败仍可正常汇报");
+    }
+    {
       const f = fixture(file()); await f.service.initialize();
       for (let i = 0; i < 5; i++) await dispatch(f);
       const [a, b] = f.service.doc.dispatches;
@@ -129,7 +165,9 @@ export async function runCompanySchedulerTests(): Promise<void> {
       assert.equal(f.service.dispatchOf(b.id)?.status, "failed");
       assert.ok(f.service.dispatchOf(b.id)?.endedAt);
       assert.equal(f.service.dispatchOf(c.id)?.status, "running");
-      assert.ok(f.steers.some(s => /request rejected/u.test(s.text)), "failed start is reported through the same settlement path");
+      assert.ok(f.service.dispatchOf(b.id)?.reportPending);
+      f.running.delete("router"); await f.service.flushPendingReports();
+      assert.ok(f.turns.some(s => s.id === "router" && /request rejected/u.test(s.text)), "failed start is reported in its own turn");
       assert.equal(f.service.dispatchOf(b.id)?.reportPending, undefined);
       ok("启动失败落终态并汇报，空位继续交给下一件");
     }
@@ -309,7 +347,10 @@ export async function runCompanySchedulerTests(): Promise<void> {
       gate.resolve(); await completing;
       assert.equal(f.service.dispatchOf(d.id)?.reportPending?.id, "new-delivery", "acknowledging old delivery must not clear a new outbox entry");
       await f.service.initialize();
-      assert.ok(f.steers.some(s => /更新的汇报/u.test(s.text))); assert.equal(f.service.dispatchOf(d.id)?.reportPending, undefined);
+      assert.equal(f.steers.length, 0);
+      assert.equal(f.service.dispatchOf(d.id)?.reportPending?.id, "new-delivery");
+      f.running.delete("router"); await f.service.flushPendingReports();
+      assert.match(f.turns.at(-1)!.text, /更新的汇报/u); assert.equal(f.service.dispatchOf(d.id)?.reportPending, undefined);
       ok("异步投递成功只清自身标识，不吞掉期间写入的新汇报");
     }
     {

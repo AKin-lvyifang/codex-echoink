@@ -1,3 +1,5 @@
+import { createCompanyRouterTools } from "../company/tools";
+import { settingsForDataSave } from "../plugin/settings-store";
 import assert from "node:assert/strict";
 import { CURRENT_SESSION_VERSION, VERSION, SessionManager, ModelRuntime, SettingsManager, createAgentSession, defineTool } from "@earendil-works/pi-coding-agent";
 import { InMemoryCredentialStore, InMemoryModelsStore, Type } from "@earendil-works/pi-ai";
@@ -5,6 +7,7 @@ import { fauxProvider, fauxAssistantMessage } from "@earendil-works/pi-ai/provid
 import { createControlledPiToolRegistration, createControlledVaultResourceLoader } from "../harness/pi-native/controlled-resources";
 import { FileProductRunStore } from "../harness/pi-native/file-product-run-store";
 import { PiNativeConversationRuntime } from "../harness/pi-native/pi-native-conversation-runtime";
+import { buildPiNativeProviderContext } from "../harness/pi-native/pi-native-controlled-provider";
 import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -14,7 +17,7 @@ import { companyHumanTurnBackground, createCompanyRuntimeContext } from "../comp
 import { companyRouterPrompt, companyWorkerPrompt } from "../company/prompts";
 import { CompanyService, type CompanyHost } from "../company/service";
 import { CompanyStore } from "../company/store";
-import { recordDirectStaffActivity, startCompanyService } from "../company/plugin-host";
+import { createCompanyHost, recordDirectStaffActivity, startCompanyService } from "../company/plugin-host";
 import { CompanyApprovalCoordinator } from "../company/approval-coordinator";
 import { PiAgentApprovalBroker } from "../plugin/pi-agent-approval-broker";
 import CodexForObsidianPlugin from "../main";
@@ -27,6 +30,7 @@ import { ExpertContentService } from "../experts/service";
 import { FileConversationCatalog } from "../harness/pi-native/file-conversation-catalog";
 import type { PiMcpToolSecurityDescriptor } from "../harness/pi-native/pi-mcp-custom-tool-adapter";
 import { piWorkspaceAllowsTool } from "../harness/pi-native/pi-workspace-access";
+import { lookupToolNames, toolReadHint } from "../harness/resource-lookup";
 import { KnowledgeAgentIndex } from "../knowledge-base/knowledge-agent-index";
 import { emptyKnowledgeFolderBindings } from "../knowledge-base/folder-bindings";
 import { registerKnowledgeFolderBindings } from "../knowledge-base/root-paths";
@@ -42,18 +46,45 @@ const writeAccess = { permission: "workspace-write", mode: "agent", memoryMode: 
 export async function runCompanyRuntimeTests(): Promise<void> {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), "echoink-company-runtime-")));
   try {
+    await staffToolAndRegistry(path.join(root, "staff"));
     await knowledgeAndToolPolicies(path.join(root, "vault"));
+    toolLookup();
     await expertWorkerContext(path.join(root, "expert"));
     await programmaticTurnBoundaries(path.join(root, "turns"));
     await legacyRouterTakeover(path.join(root, "legacy"));
-    console.log("PASS company runtime: role-aware Knowledge preflight, MCP publication, narrow router reads and expert worker context");
+    console.log("PASS company runtime: Knowledge and MCP parity, read-only relays, isolated judgments and expert worker context");
   } finally { await rm(root, { recursive: true, force: true }); }
+}
+
+function toolLookup(): void {
+  const catalog = [
+    { name: "obsidian_plugin_search", description: "使用 obsidian_cli 管理插件" },
+    { name: "vault_search", description: "搜索文件列表和版本" },
+    { name: "obsidian_cli", description: "官方命令" },
+    { name: "workspace_create", description: "制作页面" }
+  ];
+  const enabled: string[] = [];
+  const find = (query: string) => lookupToolNames({ action: "tools", query }, catalog, names => enabled.push(...names), ["obsidian_cli"]);
+  const results = find("obsidian_cli 版本 文件列表");
+  assert.ok(Array.isArray(results));
+  assert.deepEqual(results.map(item => item.id), ["obsidian_cli", "vault_search", "obsidian_plugin_search"]);
+  assert.equal(results[0].status, "已可直接调用");
+  assert.equal(results[1].status, "用 tools 加 id 启用");
+  const english = find("OBSIDIAN_CLI version files");
+  assert.ok(Array.isArray(english) && english[0].id === "obsidian_cli");
+  assert.match(toolReadHint({ action: "read", id: "obsidian_cli" }, ["obsidian_cli"], ["obsidian_cli"])!, /已可直接调用.*"tools".*"obsidian_cli"/u);
+  assert.equal(toolReadHint({ action: "read", id: "note.md" }, ["obsidian_cli"], []), undefined);
+  assert.deepEqual(enabled, []);
+  lookupToolNames({ action: "tools", id: "workspace_create" }, catalog, names => enabled.push(...names));
+  assert.deepEqual(enabled, ["workspace_create"]);
+  console.log("PASS multi-term tool ranking, active/available labels and mistaken read guidance");
 }
 
 async function knowledgeAndToolPolicies(root: string): Promise<void> {
   const fixture = await nativeJournalFixture(root), settings = fixture.plugin.settings;
   settings.agentRegistry = normalizeAgentRegistry(settings.agentRegistry);
   settings.memory.useLongTermMemory = true;
+  settings.tavily = { enabled: true, apiKey: "synthetic-no-network" };
   const bindings = emptyKnowledgeFolderBindings();
   bindings.roles.wiki = { ...bindings.roles.wiki, enabled: true, readPaths: ["Wiki"], writePath: "Wiki" };
   settings.knowledgeBase.folderBindings = bindings;
@@ -87,7 +118,11 @@ async function knowledgeAndToolPolicies(root: string): Promise<void> {
     assert.match((await knowledge.retrieveAsk(request)).providerResourceText, /COMPANY_RUNTIME_EVIDENCE/u);
     assert.ok(indexCalls > 0, "router user requests reach real Knowledge retrieval");
     assert.equal(checkPiKnowledgeAction(context("router"), "read").allowed, true);
-    for (const effect of ["resource", "write"] as const) assert.equal(checkPiKnowledgeAction(context("router"), effect).reason, "router_only");
+    for (const effect of ["resource", "write"] as const) {
+      assert.deepEqual(checkPiKnowledgeAction(context("router"), effect), checkPiKnowledgeAction(context("worker"), effect));
+      assert.equal(checkPiKnowledgeAction(context("router"), effect).allowed, true);
+    }
+    assert.equal(checkPiKnowledgeAction({ ...context("router"), access: { ...writeAccess, permission: "read-only" } }, "write").reason, "read_only");
     for (const id of ["worker", "classic"]) {
       assert.equal(await policy.isConversationKnowledgeAllowed(id, false), true);
       const result = await knowledge.retrieveAsk({ ...request, conversationId: id, piSessionId: `session-${id}` });
@@ -97,15 +132,19 @@ async function knowledgeAndToolPolicies(root: string): Promise<void> {
     assert.ok(indexCalls > 0, "worker and classic requests actually reach production retrieval");
     const classic = (await catalog.get("classic"))!;
     await catalog.updateTaskMetadata("classic", { companyRole: "router" }, classic.taskMetadataUpdatedAt);
-    assert.equal(await policy.isConversationKnowledgeAllowed("classic", false), true, "router retains read-only Knowledge");
-    assert.equal(await policy.isConversationKnowledgeAllowed("classic", true), false, "writes read current catalog metadata");
+    assert.equal(await policy.isConversationKnowledgeAllowed("classic", false), true, "router retains Knowledge reads");
+    assert.equal(await policy.isConversationKnowledgeAllowed("classic", true), true, "adopting the router role preserves maintenance access");
 
     const router = context("router");
     for (const tool of ["note_read", "memory_search", "memory_read", "knowledge_search", "knowledge_read", "explore_concept"]) {
       assert.equal(isPiAgentToolPublished(router, tool), true, tool);
       assert.equal(checkAgentTool(router, tool, tool === "note_read" ? { relativePath: "Wiki/evidence.md" } : {}).allowed, true, tool);
     }
-    for (const tool of ["memory_write", "note_create", "knowledge_maintain", "vault_search", "web_search", "project_start", "approval_decide"]) {
+    for (const tool of ["memory_write", "note_create", "knowledge_maintain", "vault_search", "web_search"]) {
+      assert.equal(isPiAgentToolPublished(router, tool), true, tool);
+      assert.deepEqual(checkAgentTool(router, tool, {}), checkAgentTool(context("worker"), tool, {}), tool);
+    }
+    for (const tool of ["project_start", "approval_decide"]) {
       assert.equal(isPiAgentToolPublished(router, tool), false, tool);
       assert.equal(checkAgentTool(router, tool, {}).allowed, false, tool);
     }
@@ -121,14 +160,21 @@ async function knowledgeAndToolPolicies(root: string): Promise<void> {
       contractFingerprint: "fixture", inputSchema: { type: "object", properties: {}, additionalProperties: false } };
     const writeDescriptor = { ...descriptor, name: "company_mcp_write", toolName: "write", readOnly: false };
     for (const target of [descriptor, writeDescriptor]) {
-      assert.equal(isPiAgentToolPublished(router, target.name, target), false, "router never receives MCP definitions");
+      assert.equal(isPiAgentToolPublished(router, target.name, target), true, "router gets admitted MCP definitions");
+      const descriptorArgs = { resourceId: target.resourceId, toolName: target.toolName, readOnly: target.readOnly, inputSchema: target.inputSchema };
+      assert.equal(checkAgentTool(router, target.name, {}, undefined, descriptorArgs).allowed, true);
+      assert.deepEqual(checkAgentTool(router, target.name, {}, undefined, descriptorArgs), checkAgentTool(context("worker"), target.name, {}, undefined, descriptorArgs));
+      assert.equal(isPiAgentToolPublished({ ...router, access: { ...writeAccess, permission: "read-only" } }, target.name, target), target.readOnly);
       assert.equal(isPiAgentToolPublished(context("worker"), target.name, target), true, "workers keep admitted MCP tools");
       assert.equal(isPiAgentToolPublished(context(), target.name, target), true, "classic tasks keep admitted MCP tools");
     }
     assert.equal(isPiAgentToolPublished({ ...context("worker"), access: { ...writeAccess, permission: "read-only" } }, writeDescriptor.name, writeDescriptor), false);
     resources[0].enabled = false;
+    assert.equal(isPiAgentToolPublished(router, descriptor.name, descriptor), false);
     assert.equal(isPiAgentToolPublished(context("worker"), descriptor.name, descriptor), false, "full publication checks the MCP resource state");
     resources[0].enabled = true;
+    settings.agentRegistry.agents.find(agent => agent.id === "sol")!.disabledCapabilityIds = ["mcp:company-mcp:read"];
+    assert.equal(isPiAgentToolPublished(router, descriptor.name, descriptor), false, "router reads honor disabled MCP capabilities");
     settings.agentRegistry.agents.find(agent => agent.id === "generalist")!.disabledCapabilityIds = ["mcp:company-mcp:read"];
     assert.equal(isPiAgentToolPublished(context("worker"), descriptor.name, descriptor), false, "Agent MCP revocation still applies");
     assert.equal(fixture.providerCalls(), 0);
@@ -197,6 +243,7 @@ async function programmaticTurnBoundaries(root: string): Promise<void> {
   const productRuns = new FileProductRunStore({ storageRootPath: path.join(root, "private"), vaultId: catalog.vaultId, catalog });
   let retrievals = 0, memoryPreparations = 0, providers = 0, sequence = 0;
   const scopes: Array<string | undefined> = [], publications: string[][] = [], providerContexts: string[] = [];
+  const cliChecks: Array<{ query: boolean; append: boolean; open: boolean }> = [];
   let approvalCoordinator: CompanyApprovalCoordinator | undefined;
   const approvalBroker = new PiAgentApprovalBroker();
   const noBackgroundAction = async () => { throw new Error("staff background must not start work"); };
@@ -219,7 +266,13 @@ async function programmaticTurnBoundaries(root: string): Promise<void> {
       scopes.push(input.companyApprovalKey);
       const provider = fauxProvider({ provider: "company-offline", api: "openai-completions",
         models: [{ id: "company-offline-model", reasoning: false, contextWindow: 32000, maxTokens: 1024 }] });
-      provider.setResponses(Array.from({ length: 6 }, () => async (context: { tools?: readonly { name: string }[] }) => {
+      provider.setResponses(Array.from({ length: 12 }, () => async (context: { tools?: readonly { name: string }[] }) => {
+        const access = input.currentWorkspaceAccess!()!;
+        const cliAllowed = (toolArguments: Record<string, unknown>) => piWorkspaceAllowsTool({
+          ...access, toolName: "obsidian_cli", toolArguments, planToolNames: [], memoryToolNames: [], externalReadToolNames: []
+        });
+        cliChecks.push({ query: cliAllowed({ command: "version" }), append: cliAllowed({ command: "daily:append", content: "text" }),
+          open: cliAllowed({ command: "open", path: "file.md" }) });
         providers++; publications.push((context.tools ?? []).map(tool => tool.name)); providerContexts.push(JSON.stringify(context)); return fauxAssistantMessage("离线测试完成。");
       }));
       const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(), modelsPath: null, allowModelNetwork: false });
@@ -227,18 +280,25 @@ async function programmaticTurnBoundaries(root: string): Promise<void> {
       const model = provider.getModel();
       const approval = input.companyApprovalKey ? approvalCoordinator?.decisionTool("router-turns", input.companyApprovalKey) : undefined;
       const inlineExtension = createPiKnowledgeInlineExtension({ vaultSecurity: pi => { pi.on("tool_call", () => {}); pi.on("tool_result", event => ({ content: event.content, details: event.details, isError: event.isError })); }, currentTurn: input.currentKnowledgeTurnContext,
-        privateAgentContext: async () => [companyHumanTurnBackground({ agentId: input.catalog.agentId ?? "sol", companyRole: input.catalog.companyRole,
+        privateAgentContext: async (): Promise<string> => [
+          companyRouterPrompt(undefined, undefined, session.getActiveToolNames().includes("staff_propose")),
+          companyHumanTurnBackground({ agentId: input.catalog.agentId ?? "sol", companyRole: input.catalog.companyRole,
           companyProgrammatic: input.currentCompanyProgrammatic?.() === true, background: () => backgroundCompany.staffActivityBackground() }),
           input.companyApprovalKey ? approvalCoordinator?.judgmentPrompt("router-turns", input.companyApprovalKey) ?? "" : ""].filter(Boolean).join("\n\n"),
         currentMemoryTurn: input.currentMemoryTurnContext,
         personalMemory: { prepareTurnContext: async () => { memoryPreparations++; return { revision: 1, agent: "", user: null, injectionKeys: [] }; },
           loadFixedContext: async () => { throw new Error("unexpected legacy recall"); } } as never });
-      const { session } = await createAgentSession({ cwd: root, agentDir: root, modelRuntime, model, noTools: "builtin", customTools: approval ? [approval] : [],
+      const tools = approval ? [approval] : ["resource_lookup", "note_create", "memory_write", "note_read", "task_dispatch", "obsidian_cli",
+        "obsidian_plugin_search", "todo_query", "todo_add", "finance_record", "finance_query", "knowledge_search", "knowledge_read",
+        "note_update", "metadata_update", "vault_search", "web_search", "mcp_reader", "mcp_other", "workspace_create", "staff_propose", "settings_read", "settings_update"].map(name =>
+        defineTool({ name, label: name, description: "Offline permissions fixture", parameters: Type.Object({}),
+          execute: async () => assert.fail("unexpected tool execution") }));
+      const { session } = await createAgentSession({ cwd: root, agentDir: root, modelRuntime, model, noTools: "builtin", customTools: tools,
         sessionManager: input.sessionManager, settingsManager: SettingsManager.inMemory({ defaultProvider: model.provider, defaultModel: model.id,
           defaultThinkingLevel: "off", compaction: { enabled: false }, retry: { enabled: false }, packages: [], extensions: [], skills: [], prompts: [], themes: [], enableAnalytics: false }),
         resourceLoader: await createControlledVaultResourceLoader({ vaultRoot: root, systemPrompt: "Offline company boundary test.", inlineExtension }) });
-      session.setActiveToolsByName(approval ? [approval.name] : []);
-      return { session, supportsToolCalling: true };
+      session.setActiveToolsByName(tools.map(tool => tool.name));
+      return { session, supportsToolCalling: true, webPageReadToolNames: ["mcp_reader"], externalReadToolNames: ["web_search", "mcp_reader", "mcp_other"] };
     }
   });
   const hadWindow = "window" in globalThis, previousWindow = globalThis.window;
@@ -261,12 +321,20 @@ async function programmaticTurnBoundaries(root: string): Promise<void> {
       assert.equal((await handle.result).terminalState, "completed");
     };
     await submit(false);
+    assert.ok(publications.at(-1)!.includes("note_create"));
+    assert.deepEqual(cliChecks.at(-1), { query: true, append: true, open: true });
     assert.match(providerContexts.at(-1)!, /STAFF-ONLY-BACKGROUND/u, "a real human router turn receives the employee background");
+    assert.match(providerContexts.at(-1)!, /kind=hire.*kind=upgrade/u);
     assert.match(providerContexts.at(-1)!, /不是新指令/u); assert.match(providerContexts.at(-1)!, /不要因这些记录主动派活/u);
     assert.equal(retrievals, 1, "a user turn runs the actual preflight entry point");
     assert.equal(memoryPreparations, 1);
     await submit(true);
+    assert.deepEqual(cliChecks.at(-1), { query: true, append: false, open: false }, "a mixed CLI cannot write or open a tab in a report turn");
+    const relay = publications.at(-1)!;
+    for (const tool of ["note_read", "obsidian_cli", "task_dispatch"]) assert.ok(relay.includes(tool), tool);
+    for (const tool of ["staff_propose", "settings_update", "note_create", "note_update", "metadata_update", "memory_write", "workspace_create", "finance_record", "todo_add"]) assert.ok(!relay.includes(tool), tool);
     assert.doesNotMatch(providerContexts.at(-1)!, /STAFF-ONLY-BACKGROUND/u, "the next program turn on the same cached session has no employee background");
+    assert.doesNotMatch(providerContexts.at(-1)!, /staff_propose|kind=hire|kind=upgrade/u);
     assert.equal(retrievals, 1, "a program turn with identical text performs zero automatic Knowledge retrievals");
     assert.equal(memoryPreparations, 1, "a program turn also skips automatic Memory recall");
     const identity = { conversationId: "worker", piSessionId: "worker-session", productRunId: "worker-run", toolCallId: "worker-call" };
@@ -281,6 +349,7 @@ async function programmaticTurnBoundaries(root: string): Promise<void> {
     });
     approvalCoordinator.start(); await judgmentFlight;
     assert.deepEqual(publications.at(-1), ["approval_decide"]);
+    assert.doesNotMatch(providerContexts.at(-1)!, /staff_propose|kind=hire|kind=upgrade/u);
     assert.doesNotMatch(providerContexts.at(-1)!, /STAFF-ONLY-BACKGROUND/u, "approval turns do not inject employee background");
     assert.match(providerContexts.at(-1)!, /PRIVATE-APPROVAL-PREVIEW/u, "the real provider receives the private ticket preview");
     assert.match(providerContexts.at(-1)!, /PRIVATE-APPROVAL-TARGET/u);
@@ -292,9 +361,21 @@ async function programmaticTurnBoundaries(root: string): Promise<void> {
     await submit(false);
     assert.match(providerContexts.at(-1)!, /STAFF-ONLY-BACKGROUND/u);
     assert.doesNotMatch(await readFile((await catalog.get("router-turns"))!.sessionFile!, "utf8"), /STAFF-ONLY-BACKGROUND/u, "employee background never becomes a conversation message");
-    assert.deepEqual(publications.at(-1), [], "the next everyday turn has no approval tool");
+    assert.equal(publications.at(-1)!.includes("approval_decide"), false, "the next everyday turn has no approval tool");
+    assert.ok(publications.at(-1)!.includes("note_create"), "the next human request keeps its own permission");
     assert.deepEqual(scopes, [undefined, "locked-ticket", undefined], "entering and leaving approval scope refreshes the real session registry");
     assert.equal(retrievals, 2); assert.equal(memoryPreparations, 2); assert.equal(providers, 4);
+    for (const request of ["用 Obsidian CLI 查一下版本，再列出 md 文件", "记个待办：明天交报告", "午饭 38", "把《蓝桉测试》里的“春游”改成“秋游”",
+      "帮我想想怎么安排下周的学习", "写一份产品方案文档", "把 Inbox 里的笔记都整理一遍", "深入调研三家笔记软件的定价并写成报告"]) {
+      await submit(false, undefined, request);
+      const exposed = publications.at(-1)!;
+      for (const name of ["obsidian_cli", "obsidian_plugin_search", "todo_query", "todo_add", "finance_query", "finance_record", "note_read",
+        "note_create", "note_update", "metadata_update", "vault_search", "knowledge_read", "knowledge_search", "memory_write", "web_search", "mcp_reader", "task_dispatch", "settings_read", "settings_update", "staff_propose"]) {
+        assert.ok(exposed.includes(name), `${request} must expose ${name} before lookup`);
+      }
+      assert.ok(!exposed.includes("mcp_other") && !exposed.includes("workspace_create"));
+    }
+    console.log("PASS eight QA inputs: admitted direct and dispatch tools in offline Pi requests, unrelated tools still deferred");
   } finally { approvalCoordinator?.dispose(); approvalBroker.dispose(); await runtime.shutdown(); if (!hadWindow) Reflect.deleteProperty(globalThis, "window"); else Object.assign(globalThis, { window: previousWindow }); }
 }
 
@@ -393,7 +474,7 @@ async function legacyRouterTakeover(root: string): Promise<void> {
     assert.equal(settings.sessions.find((shell: StoredSession) => shell.id === "legacy-sol")!.companyRole, "router");
     assert.equal(activations.get("legacy-sol"), 2, "an already-open classic session is recreated before this continuation");
     assert.notEqual(sessions.get("legacy-sol"), oldSession);
-    assert.deepEqual(sessions.get("legacy-sol")!.getActiveToolNames(), ["note_read", "task_dispatch"], "cached direct write tools cannot survive adoption");
+    assert.deepEqual(sessions.get("legacy-sol")!.getActiveToolNames(), ["note_read", "memory_write", "workspace_update", "task_dispatch"], "router adoption adds dispatch while retaining authorized writes");
     const delivered = contexts.get("legacy-sol")!.at(-1)!;
     assert.match(delivered, /LEGACY-HISTORY-MUST-STAY/u); assert.match(delivered, /echoink_company_router/u);
     assert.match(await readFile(upgraded.sessionFile!, "utf8"), /LEGACY-HISTORY-MUST-STAY/u);
@@ -485,7 +566,7 @@ async function legacyRouterTakeover(root: string): Promise<void> {
     assert.equal((await catalog.get("old-resume"))!.companyRole, "router", "recovery facts do not exempt an ordinary sol continuation from router adoption");
     assert.equal((await catalog.get("old-resume"))!.piSessionId, resumeEntry.piSessionId);
     assert.notEqual(sessions.get("old-resume"), oldResumeSession);
-    assert.deepEqual(sessions.get("old-resume")!.getActiveToolNames(), ["note_read", "task_dispatch"]);
+    assert.deepEqual(sessions.get("old-resume")!.getActiveToolNames(), ["note_read", "memory_write", "workspace_update", "task_dispatch"]);
     assert.match(contexts.get("old-resume")!.at(-1)!, /INTERRUPTED-ORDINARY-SOL-HISTORY/u);
 
     await create("busy-role");
@@ -501,4 +582,115 @@ async function legacyRouterTakeover(root: string): Promise<void> {
     await service.dispose(); await runtime.shutdown(); Platform.isDesktopApp = previousDesktop;
     if (!hadWindow) Reflect.deleteProperty(globalThis, "window"); else Object.assign(globalThis, { window: previousWindow });
   }
+}
+
+async function staffToolAndRegistry(root: string) {
+  const fixture = await nativeJournalFixture(root);
+  const settings: CodexForObsidianPlugin["settings"] = fixture.plugin.settings;
+  settings.agentRegistry = normalizeAgentRegistry(settings.agentRegistry);
+  settings.sessions = [{ id: "staff-router", companyRole: "router", agentId: "sol" } as StoredSession];
+  const resources: EchoInkResource[] = [
+    { id: "notes", name: "核对原文", kind: "skill", source: "echoink-local", bridgeMode: "prompt-only", enabled: true,
+      contentPath: "notes/SKILL.md", description: "引用来源", metadata: { contentSource: "user" } },
+    { id: "archived", name: "停用", kind: "skill", source: "echoink-local", bridgeMode: "prompt-only", enabled: false, description: "" },
+    { id: "public", name: "查询服务", kind: "mcp-server", source: "manual", bridgeMode: "native-mcp", enabled: true, description: "" }
+  ];
+  settings.resources.mcpConnections.public = { trusted: true, transport: "http", url: "https://private.invalid", headers: { x: "synthetic-private" },
+    tools: ["search", "other"].map(name => ({ name, description: name, inputSchema: {}, readOnly: true, destructive: false })),
+    toolPolicies: { search: { enabled: true, trusted: true } } };
+  let disk = settingsForDataSave(settings);
+  let writable = true, calls = 0, writes = 0, afterWriteFailure = false;
+  const view = { companyCardAccess: () => ({ ...writeAccess, mode: writable ? "agent" : "plan" }), refreshAgentTasks() {} };
+  const plugin = Object.assign(Object.create(CodexForObsidianPlugin.prototype), {
+    settings, app: fixture.app, getCodexView: () => view, buildRuntimeEchoInkResourceCatalog: async () => resources,
+    saveSettings: async (force: boolean) => { assert.equal(force, true); disk = settingsForDataSave(settings); writes++; if (afterWriteFailure) throw new Error("synthetic post-save error"); },
+    loadData: async () => structuredClone(disk)
+  }) as CodexForObsidianPlugin;
+  const host = createCompanyHost(plugin, "test-device");
+  host.createWorker = async () => {};
+  host.startTurn = async () => { calls++; };
+  host.isRunning = () => false;
+  const service = new CompanyService(new CompanyStore(path.join(root, "staff.json")), host);
+  await service.initialize();
+  let human = true;
+  const tools = createCompanyRouterTools(service, "staff-router", { service, current: toolCallId => human
+    ? { toolCallId, userEntryId: "human", productRunId: "run", piSessionId: "session" } : undefined });
+  assert.deepEqual(tools.filter(t => t.name.startsWith("staff_")).map(t => t.name), ["staff_propose"]);
+  // Reuse one desktop tool registry across a permission change, as Pi does.
+  const descriptions = tools.map(t => t.description);
+  for (const access of [writeAccess, { ...writeAccess, permission: "read-only" as const }, { ...writeAccess, mode: "plan" as const }, writeAccess]) {
+    const context = { settings, vaultRoot: root, resources: [], agentId: "sol", companyRole: "router" as const, access };
+    const active = tools.filter(t => isPiAgentToolPublished(context, t.name) && piWorkspaceAllowsTool({
+      ...access, toolName: t.name, memoryToolNames: [], planToolNames: [], externalReadToolNames: []
+    }));
+    const allowed = active.some(t => t.name === "staff_propose");
+    const request = buildPiNativeProviderContext({ systemPrompt: companyRouterPrompt(undefined, undefined, allowed),
+      messages: [], tools: active }, true, false);
+    const dispatch = request.tools?.find(t => t.name === "task_dispatch")?.description;
+    const lookup = lookupToolNames({ action: "tools", query: "task_dispatch" }, active, () => {});
+    assert.ok(Array.isArray(lookup));
+    const summary = lookup.find(t => t.id === "task_dispatch")?.description;
+    if (access.permission === "read-only" || access.mode === "plan") {
+      assert.equal(allowed, false);
+      assert.doesNotMatch(JSON.stringify([request, lookup]), /staff_propose|kind=hire|kind=upgrade|招聘|补能力/u);
+      if (access.mode !== "plan") assert.ok(dispatch, "read-only routing still works");
+    } else {
+      assert.ok(allowed);
+      const prompt = request.systemPrompt!;
+      assert.match(prompt, /业务对象/u);
+      assert.match(prompt, /通才.*不算同领域.*点名/u);
+      assert.match(prompt, /正文.*一句话.*招聘.*补能力/u);
+      assert.match(prompt, /1\. .*指定.*直接派.*\n2\. .*学会.*upgrade.*\n3\. .*长期.*hire.*\n4\. .*同领域.*upgrade.*\n5\. .*一次性.*通才/u);
+      assert.doesNotMatch(prompt, /大活先派|一位员工能完成的用 task_dispatch|航司|酒店/u);
+      assert.match(dispatch!, /学会.*staff_propose/u);
+      assert.match(summary!, /学会.*staff_propose/u);
+      const staff = request.tools!.find(t => t.name === "staff_propose")!.description;
+      assert.match(staff, /kind=hire.*长期.*同领域/u);
+      assert.match(staff, /kind=upgrade.*学会.*同领域/u);
+    }
+    assert.deepEqual(tools.map(t => t.description), descriptions, "per-turn hints must not mutate registered tools");
+  }
+  console.log("PASS desktop staffing guidance and tool descriptions: writable -> read-only -> plan -> writable");
+  const run = async (name: string, args: Record<string, unknown>) => {
+    const result = await tools.find(t => t.name === name)!.execute("tool-" + name, args, undefined, undefined, {} as never);
+    return JSON.stringify(result.content);
+  };
+  const roster = await run("company_roster", {});
+  assert.match(roster, /generalist.*一次性杂活/u);
+  assert.match(roster, /vault-skill:notes/u); assert.match(roster, /mcp:public:search/u);
+  assert.doesNotMatch(roster, /synthetic-private|private.invalid|mcp:public:other|archived/u);
+  const request = { kind: "hire", name: "何川", position: "调研员", positionDescription: "核对来源", persona: "清晰", knowledgeInstructions: "优先查原始资料",
+    reason: "需要专人持续跟进", closestAgentId: "generalist", resourceIds: ["vault-skill:notes", "mcp:public:search"],
+    task: { moduleId: "none", title: "整理来源", brief: "整理本期来源" } };
+  human = false; await assert.rejects(run("staff_propose", request)); human = true;
+  await run("staff_propose", request);
+  assert.equal(writes, 0); assert.equal(calls, 0);
+  const card = service.staffProposalsForRouter("staff-router")[0];
+  assert.equal(card.toolCallId, "tool-staff_propose"); assert.equal(card.stage, "pending");
+  assert.doesNotMatch(JSON.stringify(service.doc), /private.invalid|synthetic-private|notes\/SKILL/u);
+  const confirm = () => service.confirmStaffProposal("staff-router", card.id, card.revision, card.selectedIds);
+  writable = false; await assert.rejects(confirm()); writable = true;
+  settings.resources.mcpConnections.public.toolPolicies.search.trusted = false;
+  await assert.rejects(confirm()); settings.resources.mcpConnections.public.toolPolicies.search.trusted = true;
+  settings.resources.mcpConnections.public.tools[0].description = "changed"; await assert.rejects(confirm());
+  settings.resources.mcpConnections.public.tools[0].description = "search";
+  const owners = { ...settings.agentRegistry.moduleOwners };
+  await confirm();
+  const result = service.staffProposalsForRouter("staff-router")[0];
+  assert.equal(result.stage, "sent", JSON.stringify(result)); assert.equal(calls, 1); assert.equal(writes, 1);
+  const agent = await plugin.readSavedStaffAgent(result.agentId!);
+  assert.deepEqual(agent?.capabilityIds, request.resourceIds); assert.equal(agent?.knowledgeInstructions, request.knowledgeInstructions);
+  assert.equal(agent?.persona, request.persona); assert.deepEqual(settings.agentRegistry.moduleOwners, owners);
+  afterWriteFailure = true;
+  const upgrade = await service.proposeStaff("staff-router", { piSessionId: "session", productRunId: "run2", userEntryId: "second", toolCallId: "more" },
+    { kind: "upgrade", closestAgentId: agent!.id, agentId: agent!.id, reason: "规范更新", knowledgeInstructions: "标注日期", task: { ...request.task, moduleId: "none" } });
+  const failed = await service.confirmStaffProposal("staff-router", upgrade.id, upgrade.revision, []);
+  assert.equal(failed.stage, "dispatch_failed"); assert.equal(calls, 1);
+  assert.equal(settings.agentRegistry.agents.find(a => a.id === agent!.id)?.knowledgeInstructions, "优先查原始资料\n标注日期");
+  afterWriteFailure = false;
+  const retried = await service.retryStaffProposal("staff-router", failed.id, failed.revision);
+  assert.equal(retried.stage, "sent"); assert.equal(writes, 2); assert.equal(calls, 2);
+  settings.settingsLanguage = "en";
+  assert.equal(service.staffProposalsForRouter("staff-router")[0].heading, "何川 has joined the team");
+  console.log("PASS real desktop staff tool, live permissions, active skill and named MCP trust/contract checks, original editor save and cold registry readback");
 }

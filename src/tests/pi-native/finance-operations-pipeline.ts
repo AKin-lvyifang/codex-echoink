@@ -81,6 +81,16 @@ export async function runFinanceOperationsPipelineTests(root: string) {
     await submit("记一下早餐12元", "agent", "read-only");
     assert.equal((await f.service.readForConversation()).records.length, 1);
     assert.equal(callbacks.length, 0); assert.ok(contexts.length >= 7);
+    await f.write("财务（finance）/账本.base", "second ledger");
+    const seen: string[] = [];
+    const observe = (context: any) => seen.push(context.messages.filter((m: any) => m.role === "toolResult").at(-1).content[0].text);
+    callbacks.push(() => tool("finance_query", { action: "catalog" }, "duplicate-ledger-read"),
+      context => { observe(context); return tool("finance_record", { action: "create", record: { amountCents: 1600, category: "餐饮", description: "点心" } }, "duplicate-ledger-write"); },
+      context => { observe(context); return fauxAssistantMessage("账本有冲突，未写入。"); });
+    await submit("记点心支出16元");
+    assert.deepEqual(seen, Array(2).fill("发现多份财务账本，未猜测使用哪一份，也未创建新账本"));
+    assert.equal(confirmations, 0);
+    console.log("PASS offline provider observed original ledger conflict on both read and write through production extension.");
     console.log("PASS normal automatic Skill selection -> Pi runtime -> production security/extension -> tool continuation -> real finance readback; no skillPath/defaultSkillId/slash, direct command no repeated confirmation and read-only no write (offline Provider fixture)");
   } finally { await runtime.shutdown(); }
 }

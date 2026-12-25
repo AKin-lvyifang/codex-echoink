@@ -220,6 +220,8 @@ export interface ChatMessage {
   /** Manual save receipt projected from this conversation's durable Pi Session. */
   savedNotePath?: string;
   workspaceArtifact?: Readonly<WorkspaceArtifact>;
+  /** Validated display-only settings receipt. Never an approval binding. */
+  settingsCard?: import("../harness/pi-native/pi-settings-history").SettingsReceipt;
   generationRequest?: import("../generation/types").GenerationRequest;
   generationResult?: import("../generation/types").GenerationResult;
   id: string;

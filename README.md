@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://echoink.cn">
-    <img width="1024" alt="EchoInk 2.10.5 Open Life to see how you’ve been doing" src="assets/releases/echoink-agent-2.10.5-release.png">
+    <img width="1024" alt="EchoInk 2.10.6 Your chief assistant handles small tasks and helps you hire" src="assets/releases/echoink-agent-2.10.6-release.png">
   </a>
 </p>
 
@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://obsidian.md/plugins?id=codex-echoink"><img src="https://img.shields.io/badge/dynamic/json?logo=obsidian&color=7C3AED&label=downloads&query=%24%5B%22codex-echoink%22%5D.downloads&url=https%3A%2F%2Fraw.githubusercontent.com%2Fobsidianmd%2Fobsidian-releases%2Fmaster%2Fcommunity-plugin-stats.json&style=flat-square" alt="Downloads from Obsidian community plugins"></a>
-  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.5"><img src="https://img.shields.io/badge/version-2.10.5-0EA5E9?style=flat-square" alt="Version 2.10.5"></a>
+  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.6"><img src="https://img.shields.io/badge/version-2.10.6-0EA5E9?style=flat-square" alt="Version 2.10.6"></a>
   <img src="https://img.shields.io/badge/platform-Desktop%20%2B%20Mobile%20Beta-16A34A?style=flat-square" alt="Desktop and Mobile Beta">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20base%20%2B%20Commercial%20PRO-475569?style=flat-square" alt="MIT base + Commercial PRO — see LICENSE"></a>
 </p>
@@ -33,7 +33,7 @@
 | 📚 **Turn sources into knowledge** | Organize new material into a knowledge base, with health checkups and previewed repairs. |
 | 🧠 **Memory you can see and edit** | EchoInk learns about you over time. Browse, correct, pin, or forget any memory. |
 | 📅 **Journal, to-dos, and finances** | Add a task or log an expense in one line, and see your schedule and spending on a calendar. EchoInk can also pull tasks and expenses from your journal. |
-| 🤖 **A small AI team** | An assistant plans and delegates, role agents do the work, and you approve the decisions. |
+| 🤖 **A small AI team** | Your assistant handles small tasks and delegates bigger jobs to employees. You make the key decisions. |
 | ✏️ **Create from your sources** | Generate notes, Canvas layouts, and drawings from the material you already have. |
 | 🔌 **Your notes as context for other agents** | Share preferences and notes with other AI assistants on your computer so you can switch without starting over. |
 
@@ -117,7 +117,9 @@ You can bring your own model API key on any plan. Signed-in accounts can also re
 
 | Feature | Description | Basic | PRO |
 | --- | --- | --- | --- |
-| One-person company | The assistant delegates on desktop, iPhone, and iPad; projects start after proposal confirmation, with questions and approvals under To confirm on desktop and Pending decisions on mobile. Mobile is in Beta | ✅ | ✅ |
+| One-person company | The assistant handles small tasks and delegates larger jobs on desktop, iPhone, and iPad. Projects start after proposal confirmation, with questions and approvals under To confirm on desktop and Pending decisions on mobile. Mobile is in Beta | ✅ | ✅ |
+| Hiring and capability updates | On desktop, review and approve a proposed hire or new role knowledge, skills and tools for a regular employee before the assistant saves the changes and assigns work | ✅ | ✅ |
+| Settings changes in chat | On desktop, ask an agent to review or change preferences like automatic archiving. Confirm before saving. Paid features still require an eligible plan | ✅ | ✅ |
 | Module owners | In Agent settings, choose who gets each module’s work first. If no owner is assigned, choose one before starting. Paid modules retain their own entitlement requirements | ✅ | ✅ |
 | Multi-agent tasks | View employee tasks and outputs; review interruptions before resuming. Projects and employee conversations cannot yet be viewed or resumed across devices | ✅ | ✅ |
 | Agent models | Follow the current conversation or set a model and supported reasoning level for each Agent | ✅ | ✅ |
@@ -140,7 +142,7 @@ You can bring your own model API key on any plan. Signed-in accounts can also re
 ## Privacy at a glance
 
 - **Your notes stay local by default.** Conversations, knowledge, memory, journals, and finances are stored in your vault. Only if you turn on Cloud Sync are files in the selected scope encrypted and uploaded to echoink.cn.
-- **AI requests go to the model service you choose**, with only the content needed for that request: directly to that service with your own API key, or through echoink.cn using AI credits when you choose xiaoecho.
+- **AI requests go to the model service you choose**, with only the content needed for that request. This can include relevant preferences, role knowledge and available tools. Requests go directly to the service with your own API key or through echoink.cn using AI credits when you choose xiaoecho.
 - **echoink.cn is used for** account sign-in and PRO authorization, Cloud Sync, xiaoecho, smart judgment, Diary Persona when you choose to generate it, news, PRO Skill downloads, expert browsing, downloads, submissions and review receipts, hire reporting and online availability checks, optional weather, workbench check-ins and gift claims, problem reports you choose to send after signing in, and update checks and release notes. PRO requires an EchoInk account; chat and knowledge with your own model do not.
 - **Optional third-party services:** web search (Tavily or DeepSeek, off by default) and MinerU PDF parsing, each with its own account and billing. Selecting **Repair** downloads the stylesheet for the installed version from GitHub.
 - **On desktop, EchoInk can access files outside the vault** according to the permission mode you select, and can run the local MCP commands you configure. External memory can update selected assistants’ global instructions after you confirm each file.
@@ -172,7 +174,7 @@ The plugin file exceeds Obsidian Sync Standard's 5 MB per-file limit. Install or
 
 ## What's new
 
-**2.10.5** (2026-12-25) — Use Life on desktop and iPhone for quick notes and weekly insights. Auto-journal can catch up on seven days. See the [changelog](CHANGELOG.md) and [releases](https://github.com/AKin-lvyifang/codex-echoink/releases).
+**2.10.6** (2026-12-25) — Your assistant handles small tasks and, on desktop, can propose new hires, updates to employee capabilities and settings changes. See the [changelog](CHANGELOG.md) and [releases](https://github.com/AKin-lvyifang/codex-echoink/releases).
 
 ## License
 

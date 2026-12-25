@@ -1310,7 +1310,7 @@ function cloneProductRun(run: Readonly<PiProductRunRecord>): PiProductRunRecord 
 
 function requireAgentRunSnapshot(value: unknown): AgentRunSnapshot {
   const raw = requirePlainObject(value, "agentSnapshot");
-  requireExactKeys(raw, ["agentId", "name", "position", "styleId"], ["positionDescription", "capabilityIds", "disabledCapabilityIds", "persona", "expertId", "expertPackageVersion"], "agentSnapshot");
+  requireExactKeys(raw, ["agentId", "name", "position", "styleId"], ["positionDescription", "capabilityIds", "disabledCapabilityIds", "persona", "knowledgeInstructions", "expertId", "expertPackageVersion"], "agentSnapshot");
   if (typeof raw.position !== "string" || !["execution", "analysis", "companion", "creative"].includes(raw.styleId as string)) {
     throw new PiNativeFileStoreError("invalid-input", "Agent run snapshot identity invalid");
   }
@@ -1321,6 +1321,11 @@ function requireAgentRunSnapshot(value: unknown): AgentRunSnapshot {
   }
   for (const key of ["expertId", "expertPackageVersion"] as const) {
     if (raw[key] !== undefined) Object.assign(optional, { [key]: requireNonEmptyString(raw[key], `agentSnapshot.${key}`) });
+  }
+  if (raw.knowledgeInstructions !== undefined) {
+    if (raw.expertId !== undefined || raw.expertPackageVersion !== undefined || typeof raw.knowledgeInstructions !== "string"
+      || Array.from(raw.knowledgeInstructions).length > 4000) throw new PiNativeFileStoreError("invalid-input", "Agent job knowledge invalid");
+    Object.assign(optional, { knowledgeInstructions: raw.knowledgeInstructions });
   }
   if (raw.persona !== undefined) {
     if (typeof raw.persona !== "string" || Array.from(raw.persona).length > 4000) throw new PiNativeFileStoreError("invalid-input", "Agent run snapshot persona invalid");

@@ -91,9 +91,12 @@ export async function runCompanyApprovalTests(): Promise<void> {
   const excluded = harness();
   try {
     excluded.add("delete", { deletion: true }); excluded.add("readonly", { permission: "read-only" }); excluded.add("downgraded", { turnPermission: "read-only" });
+    excluded.add("router");
     excluded.coordinator.start();
-    assert.equal(excluded.runs.length, 0, "deletion and read-only work never reach a model");
-    for (const key of ["delete", "readonly", "downgraded"]) assert.equal(excluded.coordinator.isJudging(key), false);
+    assert.equal(excluded.runs.length, 0, "self-approval, deletion and read-only work never reach a model");
+    for (const key of ["router", "delete", "readonly", "downgraded"]) assert.equal(excluded.coordinator.isJudging(key), false);
+    assert.equal(excluded.broker.bindingFor({ conversationId: "router", piSessionId: "session-router", productRunId: "run-router", toolCallId: "call-router" })!.decide("reject"), true);
+    assert.equal(await excluded.results.get("router"), false, "the router's original ticket stays with the user");
     excluded.allowed(false); excluded.add("manual");
     assert.equal(excluded.runs.length, 0, "manual approval mode does not start the model");
   } finally { excluded.dispose(); }

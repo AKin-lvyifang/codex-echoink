@@ -1,3 +1,4 @@
+import { resolveAgentRunSnapshot } from "../agents/capability-core";
 import { PiAgentApprovalBroker } from "../plugin/pi-agent-approval-broker";
 import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -50,7 +51,7 @@ export async function createAgentRunFixture(root: string, createHost: (catalog: 
   let linkingStop: (origins: readonly string[]) => Promise<void> = async () => undefined;
   const settings = normalizeSettingsData(structuredClone(DEFAULT_SETTINGS)).settings;
   settings.agentRegistry.legacyMigrationVersion = 1;
-  settings.agentRegistry.agents.push({ id: "colleague", name: "整理员", avatar: { kind: "preset", presetId: "nova" }, position: "整理资料", styleId: "analysis", capabilityIds: ["knowledge"] });
+  settings.agentRegistry.agents.push({ id: "colleague", name: "整理员", avatar: { kind: "preset", presetId: "nova" }, position: "整理资料", styleId: "analysis", knowledgeInstructions: "标记一手来源", capabilityIds: ["knowledge"] });
   const provider = createApiProviderConfig("custom", "offline-agent-runs");
   provider.baseUrl = "https://offline.example/v1"; provider.apiKey = "offline-fixture";
   const model = createApiProviderModelConfig("custom", "agent-runs-model");
@@ -61,11 +62,7 @@ export async function createAgentRunFixture(root: string, createHost: (catalog: 
   const runtime = new PiNativeConversationRuntime({ catalog, productRuns,
     sessionApi: { codingAgentVersion: VERSION, currentSessionVersion: CURRENT_SESSION_VERSION, open: (file, dir, cwd) => SessionManager.open(file, dir, cwd) },
     resolveConversationCwd: () => root, idFactory: () => `agent-run-${++sequence}`,
-    resolveAgentRunSnapshot: entry => {
-      const agent = settings.agentRegistry.agents.find(agent => agent.id === entry.agentId)!;
-      return { agentId: agent.id, name: agent.name, position: agent.position, styleId: agent.styleId,
-        ...(agent.capabilityIds ? { capabilityIds: [...agent.capabilityIds] } : { disabledCapabilityIds: [...agent.disabledCapabilityIds ?? []] }) };
-    },
+    resolveAgentRunSnapshot: entry => resolveAgentRunSnapshot(settings, entry.agentId),
     createAgentSession: async input => {
       const task = input.catalog.conversationId;
       const faux = fauxProvider({ provider: input.runtimeProviderId!, api: "openai-completions", models: [{ id: input.modelId!, contextWindow: 32_000, maxTokens: 1024, reasoning: false }] });
@@ -436,6 +433,7 @@ async function deletionStopsBeforeHandoff(f: Fixture): Promise<void> {
   assert.equal(f.settings.agentRegistry.agents.some(agent => agent.id === "colleague"), false);
   assert.equal(f.service.turnQueue.isSessionQueuePaused("delete-task"), true);
   const runs = await f.productRuns.list("delete-task");
+  assert.equal(runs[0].agentSnapshot!.knowledgeInstructions, "标记一手来源");
   assert.equal(runs.length, 2); assert.equal(runs[0].agentSnapshot!.agentId, "colleague"); assert.equal(runs[0].terminalState, "cancelled");
   assert.ok((await f.runtime.readProjection("delete-task")).messages.some(message => message.text.includes("DELETE-TASK-CONTEXT")));
   await assert.rejects(f.plugin.deleteAgent("sol"), /cannot_be_deleted/);

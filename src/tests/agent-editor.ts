@@ -14,13 +14,13 @@ const deferred = () => { let resolve!: () => void; const promise = new Promise<v
 
 function assertCapabilityStructure(root: HTMLElement): string {
   const major = [...root.querySelectorAll(".echoink-agent-editor-major > h3")];
-  assert.deepEqual(major.map(node => node.textContent), ["模型", "人格", "负责的模块", "能用的能力"]);
+  assert.deepEqual(major.map(node => node.textContent), ["模型", "人格", "岗位知识", "负责的模块", "能用的能力"]);
   assert.equal(root.querySelectorAll(".echoink-agent-editor-resource-group").length, 1, "both capability groups share a single container");
   const group = root.querySelector<HTMLElement>(".echoink-agent-editor-resource-group")!;
   assert.equal(group.getAttribute("role"), "group");
   const labelledBy = group.getAttribute("aria-labelledby")!;
-  assert.equal(major[3].id, labelledBy, "the shared group belongs to the capabilities heading");
-  assert.equal(group.parentElement, major[3].parentElement);
+  assert.equal(major[4].id, labelledBy, "the shared group belongs to the capabilities heading");
+  assert.equal(group.parentElement, major[4].parentElement);
   // 2026-11-25: module tools are built into every non-expert Agent, so only Skills and MCP remain.
   assert.equal(group.querySelectorAll(":scope > .echoink-agent-editor-resource-section").length, 2);
   assert.deepEqual([...group.querySelectorAll("h4")].map(node => node.textContent), ["技能", "MCP"]);
@@ -39,6 +39,7 @@ export async function runAgentEditorTests(win: Window & typeof globalThis): Prom
     this.append(node); return node;
   };
   Object.assign(win.Element.prototype, {
+    empty(this: Element) { this.replaceChildren(); },
     addClass(...names: string[]) { this.classList.add(...names); }, removeClass(...names: string[]) { this.classList.remove(...names); },
     toggleClass(name: string, value: boolean) { this.classList.toggle(name, value); },
     setAttr(name: string, value: string) { this.setAttribute(name, value); }, setText(value: string) { this.textContent = value; },
@@ -231,6 +232,7 @@ export async function runAgentEditorTests(win: Window & typeof globalThis): Prom
     win.document.body.classList.add("is-mobile");
     try {
       await f.open("mobile-colleague");
+      assert.equal(f.root.querySelector("[data-field=knowledgeInstructions]"), null);
       const trigger = f.root.querySelector<HTMLButtonElement>('[data-action="delete-agent"]')!;
       assert.equal(trigger.classList.contains("echoink-delete-button"), false);
       assert.equal(trigger.querySelector(".echoink-delete-button-icon"), null);
@@ -281,6 +283,7 @@ export async function runAgentEditorTests(win: Window & typeof globalThis): Prom
   }
   {
     const f = fixture(); await f.open("sol");
+    assert.equal(f.root.querySelector("[data-field=knowledgeInstructions]"), null);
     f.root.querySelector<HTMLButtonElement>('[data-persona-template="analysis"]')!.click(); await settle();
     const writePersona = (value: string) => { const field = f.root.querySelector<HTMLTextAreaElement>('[data-field="persona"]')!; field.value = value; field.dispatchEvent(new win.Event("input", { bubbles: true })); };
     writePersona("自己写的人格");
@@ -295,6 +298,32 @@ export async function runAgentEditorTests(win: Window & typeof globalThis): Prom
     f.root.querySelector<HTMLButtonElement>('[data-action="save-agent"]')!.click(); await settle();
     assert.equal(agentPersonaLength(f.saved[0].agent.persona!), 4000); assert.equal(f.saved[0].agent.styleId, "creative");
     f.dispose(); console.log("PASS Sol persona editing, retained fallback, inline template replacement and 4000 Unicode limit");
+  }
+  {
+    const f = fixture();
+    const field = () => f.root.querySelector<HTMLTextAreaElement>("[data-field=knowledgeInstructions]")!;
+    const write = (value: string) => { field().value = value; field().dispatchEvent(new win.Event("input")); };
+    const save = () => f.root.querySelector<HTMLButtonElement>("[data-action=save-agent]")!;
+    await f.open("generalist");
+    assert.equal(field().value, "");
+    assert.equal(field().placeholder, "输入工作方法、规范或标准");
+    write("😀".repeat(4001)); assert.equal(save().disabled, true);
+    write("😀".repeat(4000)); assert.equal(save().disabled, false);
+    write("  先核对原文。\n保留来源。  ");
+    f.failSave(true); save().click(); await settle();
+    assert.equal(field().value.trim(), "先核对原文。\n保留来源。");
+    f.failSave(false); save().click(); await settle();
+    assert.equal(f.saved.at(-1)?.agent.knowledgeInstructions, "先核对原文。\n保留来源。");
+    f.settings.settingsLanguage = "en"; f.root.classList.add("echoink-agent-settings-editor");
+    await f.reopen("generalist");
+    assert.equal(field().value, "先核对原文。\n保留来源。");
+    assert.equal(field().getAttribute("aria-label"), "Role knowledge");
+    assert.equal(field().placeholder, "Enter work methods, guidelines, or standards");
+    write(""); button(f.root, "Cancel").click(); await f.reopen("generalist");
+    assert.equal(field().value, "先核对原文。\n保留来源。");
+    write("   "); save().click(); await settle();
+    assert.equal(Object.hasOwn(f.saved.at(-1)!.agent, "knowledgeInstructions"), false);
+    f.dispose(); console.log("PASS role knowledge: Unicode limit, failed save, bilingual reopen, cancel and clear");
   }
   {
     const f = fixture(); await f.open();
@@ -316,6 +345,7 @@ export async function runAgentEditorTests(win: Window & typeof globalThis): Prom
       expert: { expertId: "socrates", hired: true, packageVersion: "1", summary: "公开简介", disclosureShown: false, events: [] }, capabilityIds: ["knowledge"] });
     f.host.dismissExpert = async () => { dismissals++; }; f.host.showExpertAbout = () => { about++; };
     await f.open("expert-socrates");
+    assert.equal(f.root.querySelector("[data-field=knowledgeInstructions]"), null);
     assert.ok(f.root.querySelector('[data-field="name"]'));
     assert.equal(f.root.querySelectorAll('[data-field="position"],[data-field="positionDescription"],[data-field="persona"],[data-persona-template]').length, 0);
     assert.equal(check(f.root, "knowledge").getAttribute("aria-checked"), "true");
@@ -342,7 +372,7 @@ export async function runAgentEditorTests(win: Window & typeof globalThis): Prom
     await f.open("english-ui");
     assert.equal(f.root.lang, "en"); assert.equal(f.root.querySelector("h2")?.textContent, "用户原名");
     assert.ok(f.root.querySelector('[aria-label="Back to Agent tasks"]')); assert.ok(button(f.root, "Save")); assert.ok(button(f.root, "Cancel")); assert.ok(button(f.root, "Delete Agent"));
-    assert.deepEqual([...f.root.querySelectorAll("h3")].map(node => node.textContent), ["Identity", "Model", "Persona", "Responsible for", "Capabilities"]);
+    assert.deepEqual([...f.root.querySelectorAll("h3")].map(node => node.textContent), ["Identity", "Model", "Persona", "Role knowledge", "Responsible for", "Capabilities"]);
     assert.match(check(f.root, vaultSkillCapabilityId(skill.id)).getAttribute("aria-description")!, /Resource disabled/);
     assert.match(f.root.textContent!, /用户自建 Skill 名字/); assert.match(f.root.textContent!, /用户服务名称/);
     const details = f.root.querySelector<HTMLDetailsElement>("details[data-resource-id]")!; assert.match(details.textContent!, /1 tool/); details.open = true; await settle();
@@ -386,7 +416,7 @@ export async function runAgentEditorTests(win: Window & typeof globalThis): Prom
     f.settings.agentRegistry.moduleOwners.finance = "owner";
     await f.open("picker");
     const order = [...f.root.querySelectorAll(".echoink-agent-editor-fields > section > h3")].map(node => node.textContent);
-    assert.deepEqual(order, ["身份", "模型", "人格", "负责的模块", "能用的能力"]);
+    assert.deepEqual(order, ["身份", "模型", "人格", "岗位知识", "负责的模块", "能用的能力"]);
     const select = f.root.querySelector<HTMLElement & { value: string }>('[data-field="model"]')!;
     assert.equal(select.value, "", "a new Agent follows the conversation");
     assert.match(select.textContent!, /跟随当前对话/);

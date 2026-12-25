@@ -20,6 +20,7 @@ export const local = [
   "scripts/agent-runs-tests.mjs",
   "scripts/agent-settings-persistence-tests.mjs",
   "scripts/agent-settings-tests.mjs",
+  "scripts/agent-settings-tools-tests.mjs",
   "scripts/agent-tasks-tests.mjs",
   "scripts/answer-markdown-tests.mjs",
   "scripts/answer-save-state-tests.mjs",

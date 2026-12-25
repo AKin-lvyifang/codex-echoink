@@ -101,6 +101,7 @@ import { knowledgePathRole } from "./knowledge-base/root-paths";
 import { HomeActivityService } from "./home/home-activity-service";
 import { EchoInkWorkbenchView } from "./home/workbench-view";
 import type { LifeDeviceMirror } from "./home/life/sync";
+import { AgentSettingsService } from "./plugin/agent-settings";
 import { LifestyleService } from "./lifestyle/service";
 import type { LifestyleKind } from "./lifestyle/settings";
 import type { CodexSettingTab } from "./settings/settings-tab";
@@ -395,6 +396,11 @@ export default class CodexForObsidianPlugin extends Plugin {
   /** One-person company: router dispatch, projects and reports. Desktop only; null until loaded. */
   companyService: CompanyService | null = null;
   private companyServiceFlight: Promise<CompanyService | null> | null = null;
+  private readonly companyProposalListeners = new Set<() => void>();
+  onCompanyProposalsChanged(listener: () => void): () => void {
+    this.companyProposalListeners.add(listener);
+    return () => { this.companyProposalListeners.delete(listener); };
+  }
   async ensureCompanyService(): Promise<CompanyService> {
     if (this.companyService) return this.companyService;
     const service = await (this.companyServiceFlight ??= startCompanyService(this));
@@ -488,14 +494,27 @@ export default class CodexForObsidianPlugin extends Plugin {
     if (Platform.isDesktopApp) {
       try { this.syncDeviceId = await resolveDesktopSyncDeviceId(this.app); }
       catch { console.warn("EchoInk Life device sync unavailable"); }
+      let disposed = false;
+      this.register(() => { disposed = true; this.companyProposalListeners.clear(); });
+      this.app.workspace.onLayoutReady(async () => {
+        if (disposed) return;
+        const service = await (this.companyServiceFlight ??= startCompanyService(this));
+        if (disposed) return;
+        this.companyService = service; this.notifyHomeSurfacesChanged();
+        if (!service) return;
+        // The restored conversation can be visible before the company store has loaded.
+        const notifyProposals = () => { for (const listener of this.companyProposalListeners) listener(); };
+        let pending: number | null = null;
+        this.register(service.subscribe(() => {
+          notifyProposals();
+          // Only debounce the project list. Proposal buttons need the current decision immediately.
+          if (pending !== null) return;
+          pending = window.setTimeout(() => { pending = null; this.getCodexView()?.refreshAgentTasks(); }, 300);
+        }));
+        this.register(() => { if (pending !== null) window.clearTimeout(pending); });
+        notifyProposals();
+      });
     }
-    if (Platform.isDesktopApp) this.app.workspace.onLayoutReady(() => { void (this.companyServiceFlight ??= startCompanyService(this)).then(service => {
-      this.companyService = service; this.notifyHomeSurfacesChanged();
-      // Project cards show live progress; a short debounce keeps a burst of reports to one redraw.
-      let pending: number | null = null;
-      if (service) this.register(service.subscribe(() => { if (pending !== null) return; pending = window.setTimeout(() => { pending = null; this.getCodexView()?.refreshAgentTasks(); }, 300); }));
-      this.register(() => { if (pending !== null) window.clearTimeout(pending); pending = null; });
-    }); });
     this.accountService = await createPluginAccountService(this);
     this.workbenchNotices = new WorkbenchNotices(this.accountService, this.manifest.version, { port: this.app, emptyData: settingsLoad.emptyData });
     this.register(() => this.workbenchNotices?.dispose());
@@ -1590,16 +1609,15 @@ export default class CodexForObsidianPlugin extends Plugin {
     const requiredCapabilities = inspected.maintenanceContext || last.knowledge?.workflow === "maintain" ? ["knowledge", "vault-notes"] : last.knowledge?.workflow === "ask" ? ["knowledge"] : [];
     await assertTaskResumeCapabilities(this, local.catalog, taskId, { permission: selection.permission, mode: selection.mode === "plan" ? "plan" : "agent", memoryMode: this.settings.memory.useLongTermMemory === false ? "no_memory" : "normal" }, last?.agentSnapshot, inspected.operations, requiredCapabilities);
     assertPiSubmissionActive(signal);
-    const routerResume = Platform.isDesktopApp && (entry.agentId ?? GENERAL_ASSISTANT_ID) === GENERAL_ASSISTANT_ID;
-    const safety = routerResume ? inspected : await prepareTaskResumeSafety({ ...snapshotInput, reconcileDiagram: async creation => {
+    const safety = await prepareTaskResumeSafety({ ...snapshotInput, reconcileDiagram: async creation => {
       if (!(await getExcalidrawService(this.app).reconcile(creation)).verified) return null;
       const file = this.app.vault.getAbstractFileByPath(creation.path);
       if (!(file instanceof TFile)) return null;
       return getDesktopCrypto().createHash("sha256").update(new Uint8Array(await this.app.vault.readBinary(file))).digest("hex");
     } });
     assertPiSubmissionActive(signal);
-    if (!routerResume && safety.fileConflicts.length) throw new Error(`文件已被修改，任务未继续执行，文件不会被覆盖：${safety.fileConflicts.map(conflict => conflict.relativePath).join("、")}`);
-    if (!routerResume && safety.maintenanceContext && !frozenItem && !message?.trim()) {
+    if (safety.fileConflicts.length) throw new Error(`文件已被修改，任务未继续执行，文件不会被覆盖：${safety.fileConflicts.map(conflict => conflict.relativePath).join("、")}`);
+    if (safety.maintenanceContext && !frozenItem && !message?.trim()) {
       item.text = "/maintain 继续原维护清单";
     }
     const interruption = {
@@ -1720,11 +1738,16 @@ export default class CodexForObsidianPlugin extends Plugin {
       catch (error) { this.settings.agentRegistry = previous; throw error; }
     });
   }
-  async saveAgentDefinition(agent: AgentDefinition, moduleIds: readonly AgentModuleId[], baseline?: { agent: AgentDefinition; moduleIds: readonly AgentModuleId[] }, onboarding = false): Promise<void> {
+  async readSavedStaffAgent(id: string): Promise<AgentDefinition | undefined> {
+    return (await this.getSettingsStore().readAgentSettingsSnapshot()).agentRegistry.agents.find(agent => agent.id === id);
+  }
+  async saveAgentDefinition(agent: AgentDefinition, moduleIds: readonly AgentModuleId[], baseline?: { agent: AgentDefinition; moduleIds: readonly AgentModuleId[] }, onboarding = false, staffGuard?: () => Promise<void>): Promise<void> {
     agent = structuredClone(agent); moduleIds = [...moduleIds];
     baseline = baseline ? structuredClone(baseline) : undefined;
     if (this.conversationRunService?.isAgentBlocked(agent.id)) throw new Error("agent_removal_in_progress");
     await this.writeAgentRegistry(async () => {
+      // Re-resolve resource grants, the module owner, names and editing rights inside the registry write queue.
+      if (staffGuard) await staffGuard();
       const previous = this.settings.agentRegistry;
       const previousSetup = { ...this.settings.setup }, previousRequested = this.onboardingRequested;
       if (onboarding) {
@@ -1743,7 +1766,8 @@ export default class CodexForObsidianPlugin extends Plugin {
       const edited = applyExpertIdentityOverrides(current, { ...agent, identityEdited: true });
       let candidate = normalizeAgentRegistry({ ...previous, agents: current ? previous.agents.map(entry => entry.id === agent.id ? edited : entry) : [...previous.agents, edited] });
       if (!candidate.agents.some(entry => entry.id === agent.id)) throw new Error("agent_definition_invalid");
-      for (const id of AGENT_MODULE_IDS) {
+      // Staff proposals cannot assign or replace module owners.
+      if (!staffGuard) for (const id of AGENT_MODULE_IDS) {
         // Unchanged assignments belong to the current registry, not an old editor.
         if (baseline && baseline.moduleIds.includes(id) === moduleIds.includes(id)) continue;
         candidate = setModuleOwner(candidate, id, moduleIds.includes(id) ? agent.id
@@ -1756,7 +1780,14 @@ export default class CodexForObsidianPlugin extends Plugin {
         this.onboardingRequested = false;
       }
       try { await this.saveSettings(true); }
-      catch (error) { this.settings.agentRegistry = previous; if (onboarding) { this.settings.setup = previousSetup; this.onboardingRequested = previousRequested; } throw error; }
+      catch (error) {
+        // A refresh can fail after a durable registry save. Keep a verified write
+        // visible, so the proposal can retry just the dispatch in this session.
+        const saved = staffGuard ? await this.readSavedStaffAgent(agent.id).catch(() => undefined) : undefined;
+        if (!saved || JSON.stringify(saved) !== JSON.stringify(candidate.agents.find(a => a.id === agent.id))) this.settings.agentRegistry = previous;
+        if (onboarding) { this.settings.setup = previousSetup; this.onboardingRequested = previousRequested; }
+        throw error;
+      }
     });
   }
   async saveOnboardingAgentDefinition(agent: AgentDefinition, moduleIds: readonly AgentModuleId[]): Promise<void> {
@@ -2561,6 +2592,19 @@ export default class CodexForObsidianPlugin extends Plugin {
       this.notifyHomeSurfacesChanged();
       if (this.settingsTabInstance?.containerEl.isConnected) this.settingsTabInstance.display();
     } catch (error) { console.error("EchoInk external settings change could not be applied", error); }
+  }
+  private agentSettingsService?: AgentSettingsService;
+  getAgentSettings(): AgentSettingsService { return this.agentSettingsService ??= new AgentSettingsService(this, this.getSettingsStore()); }
+  async refreshAgentSettingsSurfaces(keys: readonly string[]): Promise<void> {
+    if (keys.includes("selectionAsk")) this.selectionAskController?.refresh();
+    if (keys.includes("noteComments")) this.noteComments?.refresh();
+    if (keys.includes("autoArchiveDays")) this.autoArchive?.configure();
+    if (keys.some(key => key.startsWith("show:") || key === "experts")) this.refreshWorkbenchNavigation();
+    this.notifyHomeSurfacesChanged();
+    for (const tab of this.settingsNavigationTargets()) if (tab.containerEl.isConnected) {
+      if (keys.includes("settingsLanguage")) (tab as CodexSettingTab & { update?: () => void }).update?.();
+      tab.display();
+    }
   }
   async saveSettings(force = false, options: SettingsSaveOptions = {}): Promise<void> {
     await this.getSettingsStore().saveSettings(force, options);

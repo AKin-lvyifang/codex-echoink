@@ -79,6 +79,7 @@ export interface AgentDefinition {
   styleId: AgentStyleId;
   /** User-authored identity; absent legacy values retain the selected style. */
   persona?: string;
+  knowledgeInstructions?: string;
   /** Only the main Agent owns the company approval preference. */
   companyApprovalMode?: CompanyApprovalMode;
   /** Absent means the Agent follows the model chosen in the current conversation. */
@@ -114,6 +115,7 @@ export interface AgentRunSnapshot {
   readonly positionDescription?: string;
   readonly styleId: AgentStyleId;
   readonly persona?: string;
+  readonly knowledgeInstructions?: string;
   readonly expertId?: string;
   readonly expertPackageVersion?: string;
   readonly capabilityIds?: readonly string[];

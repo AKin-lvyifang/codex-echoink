@@ -268,6 +268,33 @@ export class EchoInkSettingsStore {
     }
   }
 
+  private effectiveSettings(data: unknown): CodexForObsidianSettings {
+    const settings = normalizeSettingsData(data).settings;
+    overlayDeviceSettings(settings as unknown as Record<string, unknown>, readDeviceSettings(this.plugin.app), DESKTOP_DEVICE_SETTING_KEYS);
+    return settings;
+  }
+
+  async readAgentSettingsSnapshot(): Promise<CodexForObsidianSettings> {
+    const data = await this.readPersistedSettingsDataStrict();
+    if (isEmptyEchoInkPluginData(data)) throw new Error("settings_readback_missing");
+    return this.effectiveSettings(data);
+  }
+
+  /** One staged, forced save on the same queue as the editor. No live setting changes before commit. */
+  async commitAgentSettings(validate: (settings: CodexForObsidianSettings) => void, apply: (settings: CodexForObsidianSettings) => void): Promise<void> {
+    await this.withSettingsPersistenceAuthorityGate(async () => {
+      if (this.settingsConflictBackupPending) throw new Error("settings_readback_required");
+      const { candidate, persistedBefore } = await this.prepareCanonicalSettingsCandidate();
+      if (!isEmptyEchoInkPluginData(persistedBefore)) validate(this.effectiveSettings(persistedBefore));
+      validate(this.plugin.settings);
+      apply(candidate);
+      await this.persistSettingsDataCandidate(candidate, persistedBefore);
+      // A manual edit made while saveData was pending wins and will be flushed by its own save.
+      apply(this.plugin.settings);
+      writeDeviceSettings(this.plugin.app, deviceSettingsSnapshot(this.plugin.settings as unknown as Record<string, unknown>, DESKTOP_DEVICE_SETTING_KEYS));
+    });
+  }
+
   async saveResourceMutation(
     previousResources: CodexForObsidianSettings["resources"]
   ): Promise<void> {

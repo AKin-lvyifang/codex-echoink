@@ -18,6 +18,9 @@ export interface PiAgentApprovalWaitInput extends PiAgentApprovalIdentity {
   readonly target: string;
   readonly preview: string;
   readonly deleteAction?: boolean;
+  readonly humanOnly?: boolean;
+  readonly settingsCard?: Readonly<import("./agent-settings").SettingsCard>;
+  readonly onApprove?: () => void;
   readonly signal?: AbortSignal;
 }
 
@@ -25,6 +28,8 @@ export interface PiAgentApprovalDecisionBinding {
   readonly target: string;
   readonly preview: string;
   readonly deleteAction?: boolean;
+  readonly humanOnly?: boolean;
+  readonly settingsCard?: Readonly<import("./agent-settings").SettingsCard>;
   decide(decision: PiAgentApprovalDecision): boolean;
 }
 
@@ -38,8 +43,11 @@ interface ApprovalWaiter extends PiAgentApprovalIdentity {
   readonly target: string;
   readonly preview: string;
   readonly deleteAction?: boolean;
+  readonly humanOnly?: boolean;
+  readonly settingsCard?: Readonly<import("./agent-settings").SettingsCard>;
   readonly resolve: (accepted: boolean) => void;
   readonly reject: (error: Error) => void;
+  readonly onApprove?: () => void;
   readonly signal?: AbortSignal;
   readonly onAbort?: () => void;
 }
@@ -89,9 +97,12 @@ export class PiAgentApprovalBroker {
         key,
         target: input.target.trim(),
         preview: input.preview.trim(),
+        ...(input.settingsCard ? { settingsCard: structuredClone(input.settingsCard) } : {}),
+        ...(input.humanOnly || input.settingsCard ? { humanOnly: true } : {}),
         ...(input.deleteAction === true ? { deleteAction: true } : {}),
         resolve,
         reject,
+        onApprove: input.onApprove,
         ...(input.signal ? { signal: input.signal } : {}),
         ...(onAbort ? { onAbort } : {})
       };
@@ -119,6 +130,8 @@ export class PiAgentApprovalBroker {
     return Object.freeze({
       target: waiter.target,
       preview: waiter.preview,
+      ...(waiter.settingsCard ? { settingsCard: structuredClone(waiter.settingsCard) } : {}),
+      ...(waiter.humanOnly ? { humanOnly: true } : {}),
       ...(waiter.deleteAction === true ? { deleteAction: true } : {}),
       decide: (decision: PiAgentApprovalDecision) =>
         this.decide(waiter, decision)
@@ -169,6 +182,7 @@ export class PiAgentApprovalBroker {
       || this.waitersByIdentity.get(waiter.key) !== waiter
     ) return false;
     this.removeWaiter(waiter);
+    if (decision === "approve") waiter.onApprove?.();
     waiter.resolve(decision === "approve");
     return true;
   }

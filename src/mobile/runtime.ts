@@ -1,5 +1,5 @@
 import { appendRequestContext } from "../harness/pi/prompt-cache";
-import { RESOURCE_LOOKUP, RESOURCE_LOOKUP_DESCRIPTION, RESOURCE_LOOKUP_SCHEMA, directResourceToolNames, lookupSkillOptions, lookupToolNames, resourceLookupLineCount, resourceLookupReadKind } from "../harness/resource-lookup";
+import { RESOURCE_LOOKUP, RESOURCE_LOOKUP_DESCRIPTION, RESOURCE_LOOKUP_SCHEMA, directResourceToolNames, isWebPageReader, routerDirectToolNames, toolReadHint, lookupSkillOptions, lookupToolNames, resourceLookupLineCount, resourceLookupReadKind } from "../harness/resource-lookup";
 import { redactEchoInkLocalSecretsV1 } from "../security/local-secrets";
 import { mobilePreparedMemory } from './memory-context';
 import { mobileMessageText } from './memory-quotes';
@@ -37,6 +37,7 @@ import { mobileXiaoechoLoginError } from "./xiaoecho-request";
 import { isMobileXiaoecho, mobileStreamingEnabled, selectedModel, validateMobileProvider, type MobileSettings } from "./settings";
 import { diagnoseToolCallText, toolCallTextFailureMessage, type ToolCallTextFailureCode } from "../harness/tool-call-text";
 import { mobileTools } from "./tools";
+import { mobileMcpToolName } from "./remote-tools";
 import { createScopedMobileBodySearch, MobileCapabilityPolicy } from "./capability-policy";
 import { prepareMobileTaskContext, interruptedMobileRequestMessages } from "./task-context";
 import { assertMobileResumeObservations, assertMobileWriteNotReplayed, assertMobileWriteRun, inspectMobileTaskResume, mobileResumeContext } from "./task-recovery";
@@ -58,6 +59,7 @@ export interface MobileCompanyRuntimePort {
   prompt(session: MobileSession, programmatic: boolean, approvalKey?: string): string;
   tools(session: MobileSession, approvalKey?: string): CompanyToolSpec[];
   isJudging?(key: string): boolean;
+  pendingRouterReport?(id: string): { text: string; accepted(): Promise<void> } | undefined;
   /** Folders a worker task may write beyond its own modules. */
   folderGrants?(id: string): readonly string[];
 }
@@ -82,6 +84,7 @@ function providerRunSignature(provider: ApiProviderConfig, model: ApiProviderMod
   const { models, defaultModelId, name, ...connection } = provider;
   return sha256Hex(JSON.stringify([connection, model]));
 }
+interface CompanyTurn { permission: MobilePermission; approvalKey?: string }
 interface TurnInput { turn: MobileQueuedTurn; provider: ApiProviderConfig; model: ApiProviderModelConfig; completion: Completion; modelAccount?: number | null; preparation?: PreparationUpdate[]; draftContext?: MobileSession["draftContext"]; companyRole?: "router" | "worker"; companyProgrammatic?: boolean; companyApprovalKey?: string }
 export interface MobileComposerSnapshot { text: string; taskId?: string; agentId?: string }
 /** Display-only request; never persisted or used to admit/replay a turn. */
@@ -247,16 +250,20 @@ export class MobileRuntime {
   private expertContext?: (sessionId: string, turn: MobileQueuedTurn) => Promise<MobileExpertRunContext | undefined>;
   private company?: () => MobileCompanyRuntimePort | undefined;
   private readonly settledListeners = new Set<(taskId: string, outcome: MobileTurnOutcome, turnStartedAt: number) => void>();
-  private readonly programmaticTurns = new Map<string, { permission: MobilePermission; approvalKey?: string }>();
   setCompany(port: () => MobileCompanyRuntimePort | undefined): void { this.company = port; }
   onTurnSettled(listener: (taskId: string, outcome: MobileTurnOutcome, turnStartedAt: number) => void): () => void {
     this.settledListeners.add(listener); return () => { this.settledListeners.delete(listener); };
   }
-  isRunning(id: string): boolean { return this.runs.has(id) || !!this.store.getSession(id)?.queue?.some(turn => this.inputs.has(turn.id)); }
+  isRunning(id: string): boolean { return this.runs.has(id) || this.resumes.has(id) || !!this.store.getSession(id)?.queue?.some(turn => this.inputs.has(turn.id)); }
   /** A company turn needs no draft: it runs with the dispatch's permission and the default model. */
   submitCompanyTurn(id: string, text: string, permission: MobilePermission, options: { approvalKey?: string; confirmationFingerprint?: string } = {}): Promise<MobileTaskSubmission> {
-    this.programmaticTurns.set(`${id}\0${text}`, { permission, approvalKey: options.approvalKey });
-    return (options.confirmationFingerprint ? this.resumeTask(id, text, options.confirmationFingerprint) : this.submit(text, id)).finally(() => this.programmaticTurns.delete(`${id}\0${text}`));
+    const company = { permission, approvalKey: options.approvalKey };
+    // Never let an unrelated in-flight user submission acknowledge a company message.
+    if (this.resumes.has(id)) return Promise.reject(new Error("任务正在恢复，请稍后重试。"));
+    if (options.confirmationFingerprint || this.runs.get(id)?.interruption || this.store.getSession(id)?.taskStatus === "interrupted") {
+      return this.resumeTask(id, text, options.confirmationFingerprint, undefined, company);
+    }
+    return this.accept(text, id, undefined, undefined, company);
   }
   isCompanyApprovalJudging(id: string): boolean {
     const interaction = this.store.getSession(id)?.interaction;
@@ -418,11 +425,11 @@ export class MobileRuntime {
       if (!this.disposed && this.lifecycleGeneration === generation) this.suspended = false;
     }
   }
-  resumeTask(id: string, text?: string, confirmationFingerprint?: string, submissionId?: string): Promise<MobileTaskSubmission> {
+  resumeTask(id: string, text?: string, confirmationFingerprint?: string, submissionId?: string, company?: CompanyTurn): Promise<MobileTaskSubmission> {
     const existing = this.resumes.get(id); if (existing) return existing.promise;
     const controller = new AbortController();
     // Occupy this task before the first read, including initialize/flush.
-    const pending = Promise.resolve().then(() => this.prepareResume(id, text, confirmationFingerprint, controller, submissionId));
+    const pending = Promise.resolve().then(() => this.prepareResume(id, text, confirmationFingerprint, controller, submissionId, company));
     const slot = { controller, promise: pending };
     this.resumes.set(id, slot); this.errors.delete(id);
     void pending.then(() => { if (this.resumes.get(id) === slot) this.resumes.delete(id); this.notify(id); }, error => {
@@ -432,19 +439,30 @@ export class MobileRuntime {
     });
     this.notify(id); return pending;
   }
-  private async prepareResume(id: string, text: string | undefined, confirmationFingerprint: string | undefined, controller: AbortController, submissionId?: string): Promise<MobileTaskSubmission> {
+  private async prepareResume(id: string, text: string | undefined, confirmationFingerprint: string | undefined, controller: AbortController, submissionId?: string, company?: CompanyTurn): Promise<MobileTaskSubmission> {
     await this.ready(controller.signal);
     const check = () => { if (controller.signal.aborted || this.suspended || this.disposed) throw new Error("继续准备已取消，原稿已保留。"); };
     check();
     const active = this.runs.get(id);
     if (active?.interruption) { await active.finished.promise; check(); }
+    else if (active && company) throw new Error("任务正在执行，请稍后重试。");
     else if (active) { await active.admission.promise; return { taskId: id, queued: false, turnId: active.turn.id, completion: active.completion.promise }; }
     const task = this.store.getSession(id), draft = task?.draftContext;
     if (!task) throw new Error("任务不存在。");
     if (task.taskStatus !== "interrupted") throw new Error("任务未处于中断状态，无需继续。");
     const selected = draft?.selectedProviderSettingsId && draft.selectedModel ? { providerSettingsId: draft.selectedProviderSettingsId, modelId: draft.selectedModel } : undefined;
     const target = toolCallRecoveryTarget(task?.interruption, this.settings().apiProviders, selected);
-    if (text?.trim() && !submissionId) {
+    // An outbox delivery that paused for review stays in the company store. Resume
+    // it explicitly, including after reopening the task, without consuming a user draft.
+    const pending = !company && !submissionId && task.companyRole === "router" ? this.company?.()?.pendingRouterReport?.(id) : undefined;
+    const relay = pending && (!text?.trim() || text === pending.text) ? pending : undefined;
+    if (relay) {
+      text = relay.text;
+      company = { permission: "read-only" };
+    } else if (!company && !text?.trim() && !task.draft.trim() && task.companyRole === "router" && task.runs?.at(-1)?.companyProgrammatic) {
+      company = { permission: "read-only" };
+    }
+    if (text?.trim() && !submissionId && !company) {
       await this.store.updateSession(id, task => { check(); if (task.taskStatus !== "interrupted") throw new Error("任务未处于中断状态，无需继续。"); task.draft = text; });
       check();
     }
@@ -457,7 +475,7 @@ export class MobileRuntime {
       check(); const task = latest.sessions.find(task => task.id === id); if (!task) throw new Error("任务不存在。");
       if (task.taskStatus !== "interrupted") throw new Error("任务未处于中断状态，无需继续。");
       const prompt = text?.trim() ? text : task.draft.trim() ? task.draft : task.interruption?.toolCallTextFailure ? TOOL_CALL_RESUME_PROMPT : "请基于已核实的当前事实继续这项任务，禁止重放旧写入。";
-      try { prepared = this.inputFor(task, prompt, target, submissionId ? this.composerSubmissions.records.get(submissionId)?.draft : undefined, submissionId); } catch (error) { failure = error; }
+      try { prepared = this.inputFor(task, prompt, target, submissionId ? this.composerSubmissions.records.get(submissionId)?.draft : undefined, submissionId, company); } catch (error) { failure = error; }
     });
     check(); if (!prepared) throw failure;
     const { input, policy } = prepared;
@@ -474,7 +492,7 @@ export class MobileRuntime {
     const run = this.runs.get(id); if (!run) throw new Error("继续准备已取消，原稿已保留。");
     const abort = () => this.interruptRun(run, "user_stopped");
     controller.signal.addEventListener("abort", abort, { once: true });
-    try { await run.admission.promise; return { taskId: id, queued: false, turnId: run.turn.id, completion: run.completion.promise }; }
+    try { await run.admission.promise; await relay?.accepted(); return { taskId: id, queued: false, turnId: run.turn.id, completion: run.completion.promise }; }
     finally { controller.signal.removeEventListener("abort", abort); }
   }
   async cancelResume(id: string): Promise<void> {
@@ -536,21 +554,23 @@ export class MobileRuntime {
     void submission.then(() => this.admissions.delete(key), () => this.admissions.delete(key));
     return submission;
   }
-  private async accept(text: string, id: string, frozenDraft?: TaskDraft, submissionId?: string): Promise<MobileTaskSubmission> {
+  private async accept(text: string, id: string, frozenDraft?: TaskDraft, submissionId?: string, company?: CompanyTurn): Promise<MobileTaskSubmission> {
     await this.ready();
-    if (this.store.getSession(id)?.taskStatus === "interrupted") return this.resumeTask(id, text, undefined, submissionId);
+    if (this.store.getSession(id)?.taskStatus === "interrupted") return this.resumeTask(id, text, undefined, submissionId, company);
     if (this.disposed || !text.trim()) throw new Error("无可发送的内容。请输入内容后发送。");
     const session = this.store.getSession(id);
     if (!session) throw new Error("会话不存在，未发送消息。");
-    const { input, policy } = this.inputFor(session, text, undefined, frozenDraft, submissionId);
+    const { input, policy } = this.inputFor(session, text, undefined, frozenDraft, submissionId, company);
     if (submissionId && this.composerSubmissions.records.get(submissionId)?.cancelled) throw new Error("发送已停止，输入已保留。");
     if (this.runs.has(id)) {
+      // A queued turn is not an accepted report. Keep it in the outbox until the user turn settles.
+      if (company && session.companyRole === "router") throw new Error("任务正在执行，请稍后重试。");
       await this.store.update(latest => {
         if (this.disposed || this.suspended || this.blockedAgents.has(session.agentId)) throw new Error("Agent 已停止接收新任务。");
         const task = latest.sessions.find(task => task.id === id); if (!task) throw new Error("会话不存在。");
         latest.taskRuntimeVersion = 2; (task.queue ??= []).push(input.turn);
         (task.runs ??= []).push(this.runSnapshot(input, "waiting"));
-        if (task.draft === text && JSON.stringify(task.draftContext) === JSON.stringify(input.draftContext)) task.draft = "";
+        if (!input.companyProgrammatic && task.draft === text && JSON.stringify(task.draftContext) === JSON.stringify(input.draftContext)) task.draft = "";
       });
       if (this.store.getSession(id)?.queuePaused || this.pausedTasks.has(id)) input.completion.reject(new Error("任务队列已暂停，未执行此输入。"));
       else this.inputs.set(input.turn.id, input);
@@ -564,7 +584,7 @@ export class MobileRuntime {
     await running.admission.promise;
     return { taskId: id, queued: false, turnId: input.turn.id, completion: input.completion.promise };
   }
-  private inputFor(session: MobileSession, text: string, target?: ToolCallRecoveryTarget, frozenDraft?: TaskDraft, submissionId?: string): { input: TurnInput; policy: MobileCapabilityPolicy } {
+  private inputFor(session: MobileSession, text: string, target?: ToolCallRecoveryTarget, frozenDraft?: TaskDraft, submissionId?: string, programmatic?: CompanyTurn): { input: TurnInput; policy: MobileCapabilityPolicy } {
     if (this.blockedAgents.has(session.agentId)) throw new Error("Agent 已停止接收新任务。");
     if (!this.settings().agentRegistry.agents.some(agent => agent.id === session.agentId && isAgentHired(agent))) throw new Error("Agent 无效或已解聘，未创建或受理任务。");
     const draft = frozenDraft ?? session.draftContext;
@@ -583,11 +603,11 @@ export class MobileRuntime {
       : pickErrorCopy(CAUSE.providerNotConfigured, this.language()));
     validateMobileProvider(provider);
     if (draft?.selectedMode === "plan" && !model.toolCalling) throw new Error(toolCallingDisabledMessage(Platform?.isTablet ? "ipad" : "iphone", provider.name, model.displayName));
-    const programmatic = this.programmaticTurns.get(`${session.id}\0${text}`);
     const requested: MobilePermission = programmatic?.permission ?? (draft?.selectedMode === "plan" ? "read-only" : draft?.selectedPermission === "danger-full-access" ? "full-access" : draft?.selectedPermission ?? this.store.permission);
     const company = this.company?.();
     const companyRole = session.companyRole ?? (company && !programmatic && company.adoptsRouter(session) ? "router" as const : undefined);
-    const permission: MobilePermission = requested === "read-only" || this.store.permission === "read-only" ? "read-only"
+    const reportTurn = companyRole === "router" && programmatic && !programmatic.approvalKey;
+    const permission: MobilePermission = reportTurn || requested === "read-only" || this.store.permission === "read-only" ? "read-only"
       : requested === "workspace-write" || this.store.permission === "workspace-write" ? "workspace-write" : "full-access";
     const policy = new MobileCapabilityPolicy({ app: this.app, store: this.store, settings: this.settings, agentId: session.agentId, permission, proAccess: this.proAccess, ...(companyRole ? { companyRole } : {}) });
     policy.assertTool("task_update");
@@ -711,6 +731,11 @@ export class MobileRuntime {
       const specialized = run.resume || run.companyProgrammatic || run.companyApprovalKey || run.companyRole === "worker"
         || companySession?.projectId || turn.notePath || turn.skillId
         || run.draftContext?.attachments?.length || /^\s*\/(ask|maintain)(?:\s|$)/iu.test(turn.text);
+      if (!specialized && run.companyRole === "router") {
+        const readers = Object.entries(this.settings().resources.mcpConnections).flatMap(([id, connection]) =>
+          connection.tools.filter(tool => tool.readOnly && !tool.destructive && isWebPageReader(tool.name)).map(tool => mobileMcpToolName(id, tool.name)));
+        for (const name of routerDirectToolNames(admittedNames, readers)) defaultTools.add(name);
+      }
       let tools = specialized ? admittedTools : admittedTools.filter(tool => defaultTools.has(tool.name));
       if (admittedTools.length && !run.companyApprovalKey) {
         const lookup: AgentTool<typeof RESOURCE_LOOKUP_SCHEMA> = {
@@ -725,9 +750,11 @@ export class MobileRuntime {
               try {
                 if (signal?.aborted) throw new Error("已停止");
                 if (item.action === "tools") {
-                  results.push(lookupToolNames(item, admittedTools, names => names.forEach(name => enable.add(name))));
+                  results.push(lookupToolNames(item, admittedTools, names => names.forEach(name => enable.add(name)), [...tools.map(tool => tool.name), ...enable]));
                   continue;
                 }
+                const hint = toolReadHint(item, admittedNames, [...tools.map(tool => tool.name), ...enable]);
+                if (hint) { results.push({ hint }); continue; }
                 if (item.kind === "skill") {
                   const capabilities = this.capabilities?.();
                   if (!capabilities) throw new Error("技能不可用");
@@ -826,7 +853,7 @@ ${context}${run.expertContext ? `\n${run.expertContext.prompt}` : ""}${run.resum
         else (task.runs ??= []).push(this.runSnapshot(run, "running"));
         const acceptedRun = task.runs?.find(item => item.id === turn.id);
         if (acceptedRun) { acceptedRun.dreamEligible = !shortReply && run.memoryEnabled && !run.companyProgrammatic; acceptedRun.userMessageIndex = task.messages.length - 1; acceptedRun.userMessageDigest = sha256Hex(JSON.stringify(user)); }
-        if (task.draft === turn.text && JSON.stringify(task.draftContext) === JSON.stringify(run.draftContext)) task.draft = "";
+        if (!run.companyProgrammatic && task.draft === turn.text && JSON.stringify(task.draftContext) === JSON.stringify(run.draftContext)) task.draft = "";
       });
       run.accepted = true;
       this.life?.accept({ conversationId: id, entryId: turn.id, at: turn.createdAt, text: turn.text,
@@ -931,7 +958,7 @@ ${context}${run.expertContext ? `\n${run.expertContext.prompt}` : ""}${run.resum
       try {
         if (!run.candidate || run.accepted) await this.store.updateSession(id, task => {
           if (run.accepted && run.agent) task.messages = structuredClone(run.frozenMessages ?? [...prefix, ...run.agent.state.messages]);
-          if (!run.accepted && failed && !task.draft && !run.resume && !this.composerSubmissions.records.has(turn.id)) task.draft = turn.text;
+          if (!run.accepted && failed && !run.companyProgrammatic && !task.draft && !run.resume && !this.composerSubmissions.records.has(turn.id)) task.draft = turn.text;
           const interrupted = controller.signal.aborted || failed;
           const saved = task.runs?.find(item => item.id === turn.id);
           if (saved) { saved.status = interrupted ? "interrupted" : "completed"; if (interrupted) { saved.interruptedAt = run.interruption!.at; saved.interruption = run.interruption; } else saved.completedAt = Date.now(); }
@@ -1030,8 +1057,11 @@ ${context}${run.expertContext ? `\n${run.expertContext.prompt}` : ""}${run.resum
     registered.push(...(this.capabilities?.().runtimeTools(run.policy, input => this.invokeRemoteTool(run, input, question)) ?? []));
     return registered.filter(tool => { if (run.companyApprovalKey && tool.name !== "approval_decide") return false; if (!run.memoryEnabled && tool.name.startsWith("memory_")) return false; try { run.policy.assertTool(tool.name); return true; } catch { return false; } }).map((tool): AgentTool => ({ ...tool,
       execute: async (...args) => { this.assertRun(run);
-        if (run.companyRole === "worker" && ["note_create", "note_update", "memory_write", "workspace_create", "workspace_update"].includes(tool.name) || run.companyRole === "worker" && isFinanceTool(tool.name) && financeToolEffect(tool.name, normalizeFinanceToolRequest(tool.name, args[1])) !== "read") {
+        if (run.companyRole && (["note_create", "note_update", "memory_write", "workspace_create", "workspace_update"].includes(tool.name)
+          || isFinanceTool(tool.name) && financeToolEffect(tool.name, normalizeFinanceToolRequest(tool.name, args[1])) !== "read")) {
+          // Mixed finance tools can be published for reads. Reject a write before asking for approval.
           const payload = args[1] as Record<string, unknown>;
+          run.policy.assertTool(tool.name, payload);
           await this.confirmCompanyWrite(run, question, args[0], tool.name, payload);
         }
         const result = await tool.execute(...args); this.assertRun(run); return result; }

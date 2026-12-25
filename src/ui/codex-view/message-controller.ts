@@ -47,6 +47,7 @@ export interface CodexMessageHost {
   renderTaskPlanDock(session: StoredSession): void;
   renderInteractionDock(session: StoredSession): void;
   renderExpertDecorations?(session: StoredSession, root: HTMLElement, rows: readonly MessageListRenderedRow[]): void;
+  renderProposalCards?(session: StoredSession, rows: readonly MessageListRenderedRow[]): void;
   renderComposerTransfers?(): void;
   renderMessages(options?: MessageRenderScheduleOptions): void;
   scheduleRenderMessages(options?: MessageRenderScheduleOptions): void;
@@ -165,7 +166,11 @@ export function renderMessages(host: CodexMessageHost, options: MessageRenderSch
     isTurnRunning: () => host.running,
     onProcessDisclosureToggle: () => host.messageScrollFollow.pauseFromUser(),
     onViewportRendered: () => host.interactionDock?.refreshApproval(session.id),
-    onAfterRenderRows: (root, rows) => { host.renderExpertDecorations?.(session, root, rows); host.renderComposerTransfers?.(); },
+    onAfterRenderRows: (root, rows) => {
+      host.renderExpertDecorations?.(session, root, rows);
+      host.renderProposalCards?.(session, rows);
+      host.renderComposerTransfers?.();
+    },
     options: renderOptions
   });
   host.messageScrollFollow.recordAutomaticScroll(previousScrollTop, host.messagesEl.scrollTop);

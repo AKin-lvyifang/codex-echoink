@@ -221,6 +221,15 @@ interface NativeSettingsNavigation {
 }
 
 const settingsContainerFocusIntents = new WeakMap<HTMLElement, string>();
+const centeredFocusKeys = new Set([
+  "account:login", "account:benefits", "general:appearance", "general:weather",
+  "account:cloud-sync", "agent:employee-approval", "general:quick-chat", "general:life", "models:services",
+  "todo:reminder", "module:knowledge", "module:journal", "module:inline-agent", "inline-agent:trigger", "general:memory:enabled"
+].map(key => `explicit:${key}`));
+
+function centerSettingsTarget(element: HTMLElement, key: string): void {
+  if (centeredFocusKeys.has(key) || /agent:owner:/u.test(key)) element.scrollIntoView({ block: "center" });
+}
 
 const SWITCH_FAILED: ErrorCopy = ["未能切换。", "Could not switch."];
 
@@ -395,7 +404,8 @@ export class CodexSettingTab extends PluginSettingTab {
     }
     else if (/^selection-ask/u.test(route.focus ?? "")) this.openSettingsDetail("selection-ask");
     else if (/review:(?:archives|auto-archive)/u.test(route.focus ?? "")) this.openSettingsDetail("review-archives");
-    else if (/general:personality-template/u.test(route.focus ?? "")) this.pendingDesktopAgentEditor = GENERAL_ASSISTANT_ID;
+    else if (/general:personality-template/u.test(route.focus ?? "") || route.focus === "agent:employee-approval") this.pendingDesktopAgentEditor = GENERAL_ASSISTANT_ID;
+    else if (route.focus === "general:quick-chat") this.quickChatExpanded = true;
     else if (route.focus === "agent:memory-page") void this.openMemoryPage();
     this.scheduleDisplay();
   }
@@ -930,7 +940,10 @@ export class CodexSettingTab extends PluginSettingTab {
 
   private restoreSettingsFocusIntent(): void {
     const sharedKey = settingsContainerFocusIntents.get(this.containerEl);
-    const key = sharedKey ?? this.settingsFocusIntent;
+    const requested = sharedKey ?? this.settingsFocusIntent;
+    // The account page mounts Cloud sync only for a signed-in user.
+    const key = requested === "explicit:account:cloud-sync" && !this.containerEl.querySelector(".echoink-cloud-sync-settings")
+      ? "explicit:account:login" : requested;
     if (!key) return;
     if (/^explicit:knowledge:collections:(answer|generation)$/u.test(key)) {
       const target = this.containerEl.querySelector<HTMLElement>(`[data-echoink-focus-key="${key.slice('explicit:'.length)}"]`);
@@ -954,7 +967,7 @@ export class CodexSettingTab extends PluginSettingTab {
           "button, input, select, textarea, a[href], [tabindex]"
         )).find((element) => this.settingsFocusKey(element) === sharedKey);
         if (!focusable?.isConnected) return;
-        if (sharedKey === "explicit:account:login" || sharedKey === "explicit:account:benefits" || sharedKey === "explicit:general:appearance" || sharedKey === "explicit:general:weather" || /agent:owner:/u.test(sharedKey)) focusable.scrollIntoView({ block: "center" });
+        centerSettingsTarget(focusable, sharedKey);
         focusable.focus({ preventScroll: true });
         if (this.containerEl.ownerDocument.activeElement !== focusable) return;
         settingsContainerFocusIntents.delete(this.containerEl);
@@ -968,7 +981,7 @@ export class CodexSettingTab extends PluginSettingTab {
     if (!focusable) return;
     const focusTarget = () => {
       if (!focusable.isConnected || focusable.closest("[hidden], [inert]")) return;
-      if (key === "explicit:account:login" || key === "explicit:account:benefits" || key === "explicit:general:appearance" || key === "explicit:general:weather" || /agent:owner:/u.test(key)) focusable.scrollIntoView({ block: "center" });
+      centerSettingsTarget(focusable, key);
       focusable.focus({ preventScroll: true });
     };
     focusTarget();
@@ -1323,6 +1336,7 @@ export class CodexSettingTab extends PluginSettingTab {
       quickDrawer.addEventListener("toggle", () => { this.quickChatExpanded = quickDrawer.open; });
     }
     const quickHeader = Platform.isDesktopApp ? quickDrawer.createEl("summary") : quickDrawer;
+    if (Platform.isDesktopApp) { quickHeader.dataset.echoinkFocusKey = "general:quick-chat"; quickHeader.tabIndex = 0; }
     const quickChatGroup = createSettingsGroup(quickHeader);
     const quickChatToggleLabel = Platform.isDesktopApp ? (zh ? "快捷 AI 小窗" : "Quick AI window") : zh ? "全局快捷键唤起 AI 小窗" : "Global quick AI window hotkey";
     applySettingsRow(new OriginSetting(quickChatGroup)
@@ -3547,6 +3561,7 @@ export class CodexSettingTab extends PluginSettingTab {
     if (!Platform.isDesktopApp && this.providerSubTab === "tools") { renderTavilySettings(wrapper, this.plugin, undefined, () => { this.providerSubTab = "models"; this.scheduleDisplay(); }); return; }
 
     const savedSection = wrapper.createDiv({ cls: "codex-provider-saved-section settings-card provider-list-card" });
+    if (Platform.isDesktopApp) { savedSection.dataset.echoinkFocusKey = "models:services"; savedSection.tabIndex = -1; }
     const addSection = savedSection.createDiv({
       cls: "codex-provider-add-section"
     });
