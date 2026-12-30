@@ -6,15 +6,16 @@ import { secureVaultToolResult, EchoInkVaultToolEgressPolicy } from "./vault-too
 import { normalizeJsonValue, canonicalJsonStringify, confirmAndConsumeApprovalTicket, type JsonValue, type ApprovalOperationContract, type FileApprovalTicketStore, type WriteToolAuthorizationContext } from "./tool-authorization";
 import type { FileDomainReceiptStore } from "./domain-receipt-store";
 import type { PiWorkspaceAccess } from "./pi-workspace-access";
-import { OBSIDIAN_CLI_COMMANDS, normalizeObsidianCliRequest, obsidianCliEffect, type ObsidianCliRequest, type ObsidianCliEffect } from "./obsidian-cli-policy";
+import { normalizeObsidianCliRequest, obsidianCliWrites, obsidianCliEffect, type ObsidianCliRequest, type ObsidianCliEffect } from "./obsidian-cli-policy";
 import { PI_FINANCE_TOOL_IDS, isFinanceTool, normalizeFinanceToolRequest, financeToolEffect, financeIntentWithJudgment, type PiFinanceToolId } from "./finance-tool-policy";
 import { getDecisionClient } from "../../membership/decision-client";
 import { createPiFinanceToolDefinitions } from "./pi-finance-tool-definitions";
 import { FinanceLocationConflict, financeValueVersion } from "../../lifestyle/finance-operation-types";
 import { PiObsidianReadDeadline } from "./pi-obsidian-read-deadline";
+import { VaultTargetResolutionError } from "./vault-target-resolver";
 
 const { isDeepStrictEqual } = getDesktopUtil();
-export { OBSIDIAN_CLI_COMMANDS, normalizeObsidianCliRequest, type ObsidianCliRequest } from "./obsidian-cli-policy";
+export { normalizeObsidianCliRequest, type ObsidianCliRequest } from "./obsidian-cli-policy";
 
 export const PI_OBSIDIAN_TOOL_IDS = ["obsidian_context", "obsidian_cli", "obsidian_plugin_search", ...PI_FINANCE_TOOL_IDS] as const;
 export type PiObsidianToolId = typeof PI_OBSIDIAN_TOOL_IDS[number];
@@ -22,8 +23,8 @@ export interface ObsidianCliResult {
   available: boolean;
   engine: "obsidian-official-cli" | "echoink-finance-service";
   command: string;
-  status: "completed" | "empty" | "unsupported" | "unavailable" | "failed" | "cancelled" | "truncated" | "uncertain";
-  output?: string; reason?: string; readbackVerified?: boolean; observedTargetVersion?: JsonValue;
+  status: "completed" | "executed" | "empty" | "unsupported" | "unavailable" | "failed" | "cancelled" | "truncated" | "uncertain";
+  output?: string; usage?: string; reason?: string; errorCode?: string; readbackVerified?: boolean; observedTargetVersion?: JsonValue;
   target?: JsonValue; backend?: string;
   data?: JsonValue; noEffectVerified?: boolean;
 }
@@ -48,6 +49,7 @@ export interface ObsidianApprovalInput extends RunIdentity {
   requestId: string; toolCallId: string; toolId: "obsidian_cli" | "finance_record" | "finance_budget" | "finance_bill"; target: JsonValue; preview: JsonValue; signal: AbortSignal | undefined;
   /** Live presentation only; never part of the authorization Ticket. */
   deleteAction?: boolean;
+  humanOnly?: boolean;
 }
 export interface PiObsidianSecurityOptions {
   assertToolAllowed?(toolName: string, args: Readonly<Record<string, unknown>>, resolvedTarget?: unknown): Promise<void>;
@@ -84,6 +86,17 @@ function argumentsFor(tool: string, input: unknown): Record<string, unknown> {
   }
   return { ...normalizeObsidianCliRequest(args) };
 }
+// The resolver's message may contain paths. Only these two codes describe ordinary lookup failures.
+function nativeFailureCode(tool: string, error: unknown, fallback: string): string {
+  if (tool === "obsidian_cli" && error instanceof VaultTargetResolutionError) {
+    return error.code === "target_not_found" || error.code === "target_kind_invalid" ? error.code : "tool_policy_blocked";
+  }
+  if (!(error instanceof Error)) return fallback;
+  const code = error.message;
+  return ["approval_denied", "approval_cancelled", "authorization_failed", "tool_policy_blocked"].includes(code)
+    || /^(?:obsidian|finance)_[a-z_]+$/u.test(code) || (tool !== "obsidian_cli" && /^finance_/u.test(code)) ? code : fallback;
+}
+
 /** Native operations share exact single-consume Tickets, confirmation UI and durable Receipts. */
 export class PiObsidianToolSecurity implements PiVaultAdditionalToolSecurityPort {
   readonly toolName = PI_OBSIDIAN_TOOL_IDS[0];
@@ -131,7 +144,7 @@ export class PiObsidianToolSecurity implements PiVaultAdditionalToolSecurityPort
           : await this.port.prepareFinance!(financeTool!, input, `${identityForSeed?.conversationId}:${entry?.entryId}:${event.toolCallId}`, signal);
         if (effect !== call.prepared.effect) throw new Error("authorization_failed");
         await this.options.assertToolAllowed?.(event.toolName, input, call.prepared.target);
-        if (!call.prepared.unavailable && (effect === "note_write" || effect === "plugin_write")) {
+        if (!call.prepared.unavailable && obsidianCliWrites(effect)) {
           const { approvals, receipts, confirmation, currentRunIdentity, userId, deviceId } = this.options;
           if (!approvals || !receipts || !confirmation || !currentRunIdentity || !userId || !deviceId) throw new Error("authorization_failed");
           const identity = currentRunIdentity();
@@ -166,7 +179,8 @@ export class PiObsidianToolSecurity implements PiVaultAdditionalToolSecurityPort
             confirm: async ticket => !renewed && !!(financeTool && entry?.entryId
               && financeIntentWithJudgment(financeTool, financeRequest!, entry.text, entry.financeWrite, getDecisionClient()?.thresholds()))
               || await confirmation.confirm({ ...identity, toolId: contract.toolId as ObsidianApprovalInput["toolId"], requestId: ticket.ticketId, toolCallId: event.toolCallId, target: ticket.resolvedTarget, preview: ticket.preview,
-                ...(request?.command === "plugin:uninstall" || financeTool === "finance_record" && financeRequest?.action === "delete" ? { deleteAction: true } : {}), signal })
+                ...(request && (effect === "other_write" || effect === "plugin_write" || request.overwrite || ["delete", "property:set", "property:remove", "history:restore", "sync:restore"].includes(request.command)) ? { humanOnly: true } : {}),
+                ...(request?.command === "delete" || request?.command === "plugin:uninstall" || financeTool === "finance_record" && financeRequest?.action === "delete" ? { deleteAction: true } : {}), signal })
           });
           await receipts.beginAuthorizedOperation(call.authorization);
         }
@@ -175,8 +189,7 @@ export class PiObsidianToolSecurity implements PiVaultAdditionalToolSecurityPort
       this.calls.set(event.toolCallId, call);
     } catch (error) {
       if (isFinanceTool(event.toolName) && error instanceof FinanceLocationConflict) return { block: true as const, reason: error.message };
-      const code = error instanceof Error ? error.message : "tool_policy_blocked";
-      return { block: true as const, reason: ["approval_denied", "approval_cancelled", "authorization_failed"].includes(code) || /^obsidian_[a-z_]+$/u.test(code) || /^finance_/u.test(code) ? code : "tool_policy_blocked" };
+      return { block: true as const, reason: nativeFailureCode(event.toolName, error, "tool_policy_blocked") };
     }
   }
   consume(id: string, tool: PiObsidianToolId, input: unknown): NativeCall {
@@ -205,7 +218,9 @@ export class PiObsidianToolSecurity implements PiVaultAdditionalToolSecurityPort
         started = true;
       });
     } catch (error) {
-      result = { status: started ? "uncertain" : signal?.aborted ? "cancelled" : "failed", reason: started ? "obsidian_cli_result_uncertain_do_not_retry" : error instanceof Error ? error.message : "obsidian_cli_failed" };
+      const reason = tool === "obsidian_cli" ? nativeFailureCode(tool, error, "obsidian_cli_failed")
+        : error instanceof Error ? error.message : "obsidian_cli_failed";
+      result = { status: started ? "uncertain" : signal?.aborted ? "cancelled" : "failed", reason: started ? "obsidian_cli_result_uncertain_do_not_retry" : reason };
     }
     if (call.authorization) {
       const value = result as Partial<ObsidianCliResult>;
@@ -216,34 +231,32 @@ export class PiObsidianToolSecurity implements PiVaultAdditionalToolSecurityPort
         await this.options.receipts!.persistReceipt({
           operationIdentity: call.authorization.operationIdentity, status,
           safeSummary: normalizeJsonValue({ source: "echoink-obsidian", command: value.command ?? (typeof call.input.command === "string" ? call.input.command : call.toolName), status, readbackVerified: verified }),
-          readback: { checkedAt: Date.now(), readbackVerified: verified, observedTargetVersion: value.observedTargetVersion ?? null, safeSummary: verified ? "Target readback verified" : "Result not verified; do not retry automatically" }
+          readback: { checkedAt: Date.now(), readbackVerified: verified, observedTargetVersion: value.observedTargetVersion ?? null, safeSummary: value.status === "executed" ? "obsidian_cli_executed" : verified ? "Target readback verified" : "Result not verified; do not retry automatically" }
         });
-        result = { ...value, status, ...(status === "uncertain" ? { reason: isFinanceTool(tool) ? "finance_result_uncertain_query_original_operation" : "obsidian_cli_result_uncertain_do_not_retry" } : {}) };
+        // A successful dispatch without independent readback keeps an uncertain receipt to prevent replay.
+        result = value.status === "executed" ? value : { ...value, status, ...(status === "uncertain" ? { reason: isFinanceTool(tool) ? "finance_result_uncertain_query_original_operation" : "obsidian_cli_result_uncertain_do_not_retry" } : {}) };
       } catch { result = { ...value, status: "uncertain", reason: isFinanceTool(tool) ? "finance_receipt_uncertain_query_original_operation" : "obsidian_cli_receipt_uncertain_do_not_retry" }; }
     }
     call.result = result;
     const status = (result as { status?: string })?.status;
-    call.isError = !!status && !["completed", "empty"].includes(status);
+    call.isError = !!status && !["completed", "empty", "executed"].includes(status);
     call.state = "result_ready";
   }
   async handleToolResult(event: ToolResultEvent) {
     const call = this.calls.get(event.toolCallId);
     this.calls.delete(event.toolCallId);
     const valid = call?.toolName === event.toolName && call?.state === "result_ready";
-    const result = await secureVaultToolResult({ toolId: event.toolName, effectType: call?.effect === "note_write" || call?.effect === "plugin_write" ? "user_write" : "read", egressPolicy: "echoink-configured-provider-v1", value: valid ? call.result : { error: "obsidian_authorization_failed" }, sizeLimitBytes: 32_000, egress: new EchoInkVaultToolEgressPolicy() });
+    const result = await secureVaultToolResult({ toolId: event.toolName, effectType: call && obsidianCliWrites(call.effect) ? "user_write" : "read", egressPolicy: "echoink-configured-provider-v1", value: valid ? call.result : { error: "obsidian_authorization_failed" }, sizeLimitBytes: 32_000, egress: new EchoInkVaultToolEgressPolicy() });
     return { content: [{ type: "text" as const, text: result.text }], details: { source: "echoink-obsidian", toolCallId: event.toolCallId, effect: call?.effect, status: (call?.result as { status?: string })?.status, readbackVerified: (call?.result as ObsidianCliResult)?.readbackVerified, truncated: result.truncated }, isError: !valid || call?.isError === true || result.truncated };
   }
 }
 export function createPiObsidianToolDefinitions(port: ObsidianNativePort, security: PiObsidianToolSecurity): ToolDefinition[] {
   security.bindPort(port);
   const text = () => ({ content: [{ type: "text" as const, text: "obsidian_result_pending_safety" }], details: {} });
-  const strings = Object.fromEntries(["path", "file", "folder", "query", "ext", "name", "title", "view", "content", "id", "ref", "info", "format", "sort", "filter", "status", "paneType"].map(key => [key, Type.Optional(Type.String({ minLength: 1, maxLength: key === "content" ? 24_000 : 1_000 }))]));
-  const flags = Object.fromEntries("total counts verbose active daily done todo case words characters resolve newtab open inline versions enable".split(" ").map(key => [key, Type.Optional(Type.Boolean())]));
-  const numbers = Object.fromEntries(["limit", "line", "version", "from", "to"].map(key => [key, Type.Optional(Type.Integer({ minimum: 1, maximum: key === "limit" ? 20 : 1_000_000 }))]));
   return [defineTool({ name: "obsidian_context", label: "读取原生日记设置", description: "用户明确要保存日记时读取原生目录、日期格式、模板和当天精确路径。只读。", parameters: Type.Object({}, { additionalProperties: false }), execute: async (id, args, signal) => { await security.execute(id, "obsidian_context", args, signal); return text(); } }),
-    defineTool({ name: "obsidian_cli", label: "Obsidian 官方命令", description: `调用官方公开 CLI，固定当前 Vault，支持 ${OBSIDIAN_CLI_COMMANDS.join("/")}。参数严格按对应命令校验，task 只查询。查询无需确认；笔记和插件副作用沿用确认与回执，Plan/只读禁止副作用。文件命令需精确 path 或唯一 file；base:views 需 path 且活动 Base 匹配；base:create 新增记录，财务账本须带 finance 对象并由现有财务服务写入。自身停用/卸载/重载拒绝。结果不确定时不要重试，先查询核对。CLI read 不提供 expectedVersion；原生 note_create/note_update/metadata_update 保留。CLI 不可用时说明原因。插件公开目录搜索另用 obsidian_plugin_search。`,
-      parameters: Type.Object({ command: Type.Union(OBSIDIAN_CLI_COMMANDS.map(name => Type.Literal(name))), ...strings, ...flags, ...numbers,
+    defineTool({ name: "obsidian_cli", label: "Obsidian 官方命令", description: '当前笔记库的 Obsidian 官方命令和插件命令。参数平铺，开关传 true。{"command":"help"} 查全表，{"command":"help","topic":"task"} 查单条用法。文件用精确 path 或唯一 file。参数错误按返回用法修正。修改须确认，已执行或结果未核对时不要重试。财务 base:create 用 finance 对象，普通更新仍可用 note_update。',
+      parameters: Type.Object({ command: Type.String({ minLength: 1 }), topic: Type.Optional(Type.String()),
         finance: Type.Optional(Type.Object({ date: Type.String(), merchant: Type.Optional(Type.String()), amountCents: Type.Integer({ minimum: 1 }), kind: Type.Union([Type.Literal("expense"), Type.Literal("income"), Type.Literal("refund"), Type.Literal("transfer")]), ...Object.fromEntries(["category", "account", "description", "currency", "note", "billPlanId"].map(key => [key, Type.Optional(Type.String())])) }, { additionalProperties: false }))
-      }, { additionalProperties: false }), execute: async (id, args, signal) => { await security.execute(id, "obsidian_cli", args, signal); return text(); } }),
+      }, { additionalProperties: true }), execute: async (id, args, signal) => { await security.execute(id, "obsidian_cli", args, signal); return text(); } }),
     defineTool({ name: "obsidian_plugin_search", label: "搜索 Obsidian 社区插件", description: "只读搜索 Obsidian 官方社区插件目录，返回已核实插件 ID、名称、作者、说明和仓库。已安装 plugins 清单不等于目录搜索；搜索不安装，后续安装用 obsidian_cli plugin:install 并确认。", parameters: Type.Object({ query: Type.String({ minLength: 1, maxLength: 200 }), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20 })) }, { additionalProperties: false }), execute: async (id, args, signal) => { await security.execute(id, "obsidian_plugin_search", args, signal); return text(); } }), ...createPiFinanceToolDefinitions(security)];
 }

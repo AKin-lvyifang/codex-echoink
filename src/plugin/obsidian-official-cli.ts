@@ -20,7 +20,7 @@ export interface ObsidianCliTransport {
   run(argv: readonly string[], signal?: AbortSignal): Promise<ObsidianCliProcessResult>;
 }
 export const OBSIDIAN_CLI_RAW_CONTENT_COMMANDS: readonly string[] = Object.freeze([
-  "read", "daily:read", "template:read", "history:read", "search:context", "diff", "property:read", "properties", "outline", "base:query", "aliases"
+  "read", "sync:read", "daily:read", "template:read", "history:read", "search:context", "diff", "property:read", "properties", "outline", "base:query", "aliases"
 ]);
 export function obsidianCliOutputIsNotEnabled(command: string, output: string): boolean {
   return !OBSIDIAN_CLI_RAW_CONTENT_COMMANDS.includes(command)
@@ -87,10 +87,10 @@ export function createOfficialObsidianCliTransport(vaultRootPath: string, option
             }
             // Public CLI selects the Vault containing cwd, which the caller verifies.
             child = (options.executeFile ?? execFile)(executable, [...argv], {
-              cwd: vaultRootPath, shell: false, windowsHide: true, maxBuffer: 32_000, encoding: "utf8"
+              cwd: vaultRootPath, shell: false, windowsHide: true, maxBuffer: argv[0] === "help" ? 256_000 : 32_000, encoding: "utf8"
             }, (error, stdout, stderr) => {
               if (settled) return;
-              const output = stdout.slice(0, 32_000);
+              const output = argv[0] === "help" ? stdout : stdout.slice(0, 32_000);
               if (error) {
                 finish({ status: error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "truncated" : "failed", started, output, reason: "obsidian_cli_process_failed" });
               } else if (obsidianCliOutputIsError(argv[0] ?? "", stdout, stderr)) {

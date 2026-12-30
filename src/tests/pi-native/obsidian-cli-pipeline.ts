@@ -18,10 +18,10 @@ import { createOfficialObsidianCliTransport, type ObsidianCliProcessResult } fro
 import { ObsidianVaultDomainAdapter } from "../../plugin/obsidian-vault-domain-adapter";
 import { nativeJournalFixture } from "../native-journal-fixture";
 
-type Scenario = "prepare" | "child" | "watchdog" | "help" | "queued";
+type Scenario = "prepare" | "child" | "watchdog" | "help" | "queued" | "targets";
 
 export async function runObsidianCliPipelineTests(root: string): Promise<void> {
-  const checks = (["prepare", "child", "watchdog", "help", "queued"] satisfies Scenario[]).map(scenario =>
+  const checks = (["prepare", "child", "watchdog", "help", "queued", "targets"] satisfies Scenario[]).map(scenario =>
     () => runScenario(path.join(root, scenario), scenario));
   const errors: unknown[] = [];
   for (const check of checks) {
@@ -34,6 +34,14 @@ async function runScenario(root: string, scenario: Scenario) {
   const fixture = await nativeJournalFixture(root);
   const folders = Array.from({ length: 11 }, (_, index) => `folder-${index + 1}`);
   for (const folder of folders) await fixture.write(`${folder}/sample.md`, "# Fixture");
+  const targets = [
+    { command: "files", folder: "工作区" },
+    { command: "files", folder: "folder-1/sample.md" },
+    { command: "read", path: "missing.md" },
+    { command: "files", folder: "私有记忆" },
+    { command: "files", folder: "../outside" },
+    { command: "files", folder: "/outside" }
+  ];
   const catalog = new FileConversationCatalog({ storageRootPath: path.join(root, ".pi"), vaultId: "cli-pipeline" });
   const productRuns = new FileProductRunStore({ storageRootPath: path.join(root, ".pi"), vaultId: catalog.vaultId, catalog });
   const provider = fauxProvider({ provider: "offline-cli", api: "openai-completions", models: [{ id: "cli", contextWindow: 32_000, maxTokens: 1024, reasoning: false }] });
@@ -46,6 +54,8 @@ async function runScenario(root: string, scenario: Scenario) {
     () => {
       providerCalls++;
       mark("assistant:batch");
+      if (scenario === "targets") return fauxAssistantMessage(targets.map((args, i) =>
+        fauxToolCall("obsidian_cli", args, { id: `cli-${i + 1}` })), { stopReason: "toolUse" });
       return fauxAssistantMessage(folders.map((folder, i) =>
         fauxToolCall("obsidian_cli", { command: "folder", path: folder, info: "files" }, { id: `cli-${i + 1}` })), { stopReason: "toolUse" });
     },
@@ -96,7 +106,7 @@ async function runScenario(root: string, scenario: Scenario) {
       try {
         if (command === "help" && scenario === "help") return { status: "failed", started: true, output: "", reason: "obsidian_cli_timeout" };
         if (command === "folder" && argv.includes("path=folder-3") && scenario === "child") return await official.run(argv, signal);
-        return ok(command === "vault" ? root : command === "help" ? "folder" : "sample.md");
+        return ok(command === "vault" ? root : command === "help" ? "  folder  Folder info\n    path=<path> - Target\n    info=files|folders|size - Detail" : "sample.md");
       } finally { mark(`${stage}:end`); }
     } }
   });
@@ -176,6 +186,14 @@ async function runScenario(root: string, scenario: Scenario) {
     if (outcome === "still_waiting") return;
     assert.equal(outcome.terminalState, "completed", outcome.error);
     assert.equal(providerCalls, 2);
+    if (scenario === "targets") {
+      assert.equal(preflights, 0);
+      assert.deepEqual(modelResults.map(result => result.status), [
+        "target_not_found", "target_kind_invalid", "target_not_found",
+        "obsidian_cli_private_note_source", "tool_policy_blocked", "tool_policy_blocked"
+      ]);
+      return;
+    }
     assert.equal(modelResults.length, 11);
     assert.equal(modelResults[2]?.status, "obsidian_cli_timeout");
     const expectedPeer = scenario === "help" || scenario === "queued" ? "obsidian_cli_timeout" : "completed";

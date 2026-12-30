@@ -2,7 +2,7 @@ import { watchImeComposition } from "../ime-composition";
 import { setIcon, type Component } from "obsidian";
 import type CodexForObsidianPlugin from "../../main";
 import type { StoredSession } from "../../settings/settings";
-import { shouldCloseComposerMenusForClick } from "../composer-menu";
+import { keepsContextPopoverOpen, shouldCloseComposerMenusForClick } from "../composer-menu";
 import { refreshComposerShellCopy, renderComposerShell } from "./composer";
 import { refreshCodexHeaderCopy, renderCodexHeader } from "./header";
 import { closeComposerNoteMentionMenu } from "./note-mentions";
@@ -73,7 +73,7 @@ export function renderViewShell(host: CodexViewShellHost): void {
   host.registerDomEvent(document, "click", (event) => {
     const target = event.target instanceof Node ? event.target : null;
     if (!target) return;
-    if (host.contextPanelEl?.contains(target)) return;
+    if (keepsContextPopoverOpen(host.contextPanelEl, target)) return;
     if (shouldCloseComposerMenusForClick(target, host.rootEl, [
       host.skillMenuEl,
       host.knowledgeCommandMenuEl,

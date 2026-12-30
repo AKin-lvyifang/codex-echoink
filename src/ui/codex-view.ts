@@ -1758,6 +1758,10 @@ export class CodexView extends ItemView {
 
   private disposePoints?: () => void;
 
+  onResize(): void {
+    this.contextPanelReposition?.();
+  }
+
   async onClose(): Promise<void> {
     this.taskPreviewController?.dispose(); this.taskPreviewController = undefined;
     this.taskInterruptionPresentation = undefined;

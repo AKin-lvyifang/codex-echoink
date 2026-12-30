@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { View } from "obsidian";
+import { MarkdownView, View } from "obsidian";
 import { mkdir, readFile, rename, rm, symlink } from "node:fs/promises";
 import * as path from "node:path";
 import { nativeJournalFixture } from "./native-journal-fixture";
 import { nativeJournalPathForDate, readNativeJournalContext } from "../home/native-journal";
-import { OBSIDIAN_CLI_COMMANDS, normalizeObsidianCliRequest, obsidianCliEffect, obsidianCliArgv } from "../harness/pi-native/obsidian-cli-policy";
+import { normalizeObsidianCliRequest, obsidianCliEffect, obsidianCliArgv } from "../harness/pi-native/obsidian-cli-policy";
 import { createObsidianNativePort } from "../plugin/obsidian-native-tools";
 import { ObsidianPluginDirectory } from "../plugin/obsidian-plugin-directory";
 import { OBSIDIAN_CLI_RAW_CONTENT_COMMANDS, obsidianCliOutputIsError, obsidianCliOutputIsNotEnabled, type ObsidianCliProcessResult, type ObsidianCliTransport } from "../plugin/obsidian-official-cli";
@@ -76,7 +76,21 @@ export async function runObsidianCliPrivateBoundaryTests(root: string): Promise<
 type Fixture = Awaited<ReturnType<typeof nativeJournalFixture>>;
 export function officialCliFixture(fixture: Fixture, root: string) {
   const calls: string[][] = [];
-  const state = { available: true, responses: new Map<string, ObsidianCliProcessResult>(), failAfterDailyWrite: false, truncate: false, mismatch: false, dailyPath: undefined as string | undefined, advertised: [...OBSIDIAN_CLI_COMMANDS], historyContent: "Restored snapshot\n", enabled: new Set<string>(), installed: new Set(["sample-plugin"]), activeFile: "", activeView: "markdown" };
+  const usage: Record<string, string> = {
+    version: "", properties: "", help: "<command>", files: "folder=<path> ext=<extension> total", folders: "folder=<path> total", file: "path=<path> file=<name>", folder: "path=<path> info=files|folders|size",
+    read: "path=<path> file=<name>", backlinks: "path=<path> file=<name>", outline: "path=<path>", wordcount: "path=<path>", search: "query=<text> path=<folder> limit=<n> format=text|json", "search:context": "query=<text> path=<folder> format=text|json",
+    "base:views": "", "base:query": "path=<path> file=<name>", "base:create": "path=<path> name=<name> content=<text>",
+    "daily:path": "", daily: "", "daily:read": "", "daily:append": "content=<text> open inline raw heading=<name>", "daily:prepend": "content=<text> open",
+    "template:read": "name=<template>", "template:insert": "name=<template>", tasks: "daily active path=<path> verbose", task: "ref=<path:line> path=<path> line=<n> done todo toggle status=<char>",
+    "sync:read": "path=<path> version=<n>", "sync:restore": "path=<path> version=<n>",
+    diff: "path=<path> filter=local|sync to=<n>", history: "path=<path>", "history:read": "path=<path> version=<n>", "history:restore": "path=<path> version=<n>",
+    tabs: "ids", workspace: "ids", "tab:open": "file=<path> view=<type>", open: "path=<path>", "property:read": "path=<path> name=<name>",
+    "plugin:disable": "id=<id>", "plugin:enable": "id=<id>", "plugin:reload": "id=<id>", "plugin:uninstall": "id=<id>", "plugin:install": "id=<id> enable", plugins: "", "plugins:enabled": "",
+    "future:run": "choice=<value>", "obsidian-excalidraw-plugin:list": "folder=<folder> offset=<offset>", "obsidian-excalidraw-plugin:export": "path=<path> out=<out>",
+    bookmarks: "format=json|tsv|csv total", command: "id=<command-id>", create: "path=<path> content=<text> template=<name> overwrite", rename: "path=<path> name=<name>",
+    move: "path=<path> to=<path>", delete: "path=<path> permanent", vaults: "total verbose", vault: "info=name|path|files|folders|size", web: "url=<url>"
+  };
+  const state = { available: true, responses: new Map<string, ObsidianCliProcessResult>(), failAfterDailyWrite: false, truncate: false, mismatch: false, dailyPath: undefined as string | undefined, advertised: Object.keys(usage), historyContent: "Restored snapshot\n", enabled: new Set<string>(), installed: new Set(["sample-plugin"]), activeFile: "", activeView: "markdown" };
   const dailyPath = () => state.dailyPath ?? nativeJournalPathForDate(fixture.app, new Date(), "old-directory");
   const app = fixture.app as any;
   app.workspace.getActiveFile = () => app.vault.getFileByPath(state.activeFile);
@@ -94,7 +108,7 @@ export function officialCliFixture(fixture: Fixture, root: string) {
     const response = state.responses.get(command);
     if (response) return response;
     if (command === "vault") return done(state.mismatch ? path.join(root, "other") : root);
-    if (command === "help") return done(state.advertised.join("\n"));
+    if (command === "help") return done(state.advertised.map(name => "  " + name + (name.startsWith("obsidian-excalidraw-plugin") ? "[Excalidraw]:" : "") + "  Fixture\n" + usage[name].split(" ").filter(Boolean).map(arg => "    " + arg + "  - option").join("\n")).join("\n"));
     if (command === "version") return done("1.13.7 (installer 1.12.7)");
     if (command === "read") return done(await readFile(path.join(root, values.path!), "utf8"));
     if (command === "search" || command === "search:context") {
@@ -110,7 +124,7 @@ export function officialCliFixture(fixture: Fixture, root: string) {
     if (command === "daily:read") return done(await readFile(path.join(root, dailyPath()), "utf8"));
     if (command === "history") return done("1\t2026-10-09\n");
     if (command === "history:read") return done(state.historyContent);
-    if (command === "history:restore") { await fixture.write(values.path!, state.historyContent); return done("Restored"); }
+    if (command === "history:restore" || command === "sync:restore") { await fixture.write(values.path!, state.historyContent); return done("Restored"); }
     if (command === "plugins" || command === "plugins:enabled") return done(JSON.stringify([...(command === "plugins" ? state.installed : state.enabled)].map(id => ({ id }))));
     if (command?.startsWith("plugin:")) {
       if (command === "plugin:install") { state.installed.add(values.id!); if (argv.includes("enable")) state.enabled.add(values.id!); }
@@ -190,9 +204,10 @@ export async function runOfficialCliTests(root: string): Promise<void> {
   let access: PiWorkspaceAccess = { permission: "read-only", mode: "agent", memoryMode: "normal" };
   const identity = { vaultId: adapter.vaultId, conversationId: "cli-conversation", piSessionId: "cli-session", productRunId: "cli-run" };
   let confirmations = 0;
+  let lastApproval: any;
   let confirmResult = true;
   let abortConfirmation = false;
-  const security = new PiObsidianToolSecurity({ currentAccess: () => access, currentRunIdentity: () => ({ ...identity }), approvals, receipts, userId: "fixture-user", deviceId: "fixture-device", confirmation: { async confirm(input) { confirmations++; if (abortConfirmation) throw new Error("cancelled"); assert.equal(input.toolId, "obsidian_cli"); return confirmResult; } } });
+  const security = new PiObsidianToolSecurity({ currentAccess: () => access, currentRunIdentity: () => ({ ...identity }), approvals, receipts, userId: "fixture-user", deviceId: "fixture-device", confirmation: { async confirm(input) { lastApproval = input; confirmations++; if (abortConfirmation) throw new Error("cancelled"); assert.equal(input.toolId, "obsidian_cli"); return confirmResult; } } });
   const tools = createPiObsidianToolDefinitions(port, security);
   let sequence = 0;
   const call = async (input: any, toolName = "obsidian_cli", signal?: AbortSignal) => {
@@ -204,12 +219,21 @@ export async function runOfficialCliTests(root: string): Promise<void> {
     const result = await security.handleToolResult({ ...event, ...raw, isError: false } as any);
     return { ...result, value: JSON.parse(result.content[0]!.text), toolCallId };
   };
-  assert.equal(OBSIDIAN_CLI_COMMANDS.length, 50);
-  const required: Record<string, object> = {
-    folder: { path: "Records" }, file: { path: "Read.md" }, read: { path: "Read.md" }, outline: { path: "Read.md" }, wordcount: { path: "Read.md" }, search: { query: "text" }, "search:context": { query: "text" }, backlinks: { path: "Read.md" }, links: { path: "Read.md" }, tag: { name: "test" }, "property:read": { name: "date", path: "Read.md" }, task: { path: "Read.md", line: 1 }, "template:read": { name: "test" }, "base:query": { path: "Views/test.base" }, open: { path: "Read.md" }, "base:views": { path: "Views/test.base" }, "base:create": { path: "Views/test.base", name: "New" }, "daily:append": { content: "append" }, "daily:prepend": { content: "prepend" }, diff: { path: "Read.md" }, history: { path: "Read.md" }, "history:read": { path: "Read.md" }, "history:restore": { path: "Read.md", version: 1 }, "history:open": { path: "Read.md" }, plugin: { id: "sample-plugin" }
-  };
-  for (const command of OBSIDIAN_CLI_COMMANDS) assert.equal(normalizeObsidianCliRequest({ command, ...(required[command] ?? (command.startsWith("plugin:") ? { id: "sample-plugin" } : {})) }).command, command);
-  for (const input of [{ command: "eval", code: "1" }, { command: "version", vault: "other" }, { command: "version", executable: "bash" }, { command: "task", path: "Read.md", line: 1, toggle: true }, { command: "task", path: "Read.md", line: 1, status: "x" }, { command: "diff", path: "Read.md", filter: "sync" }, { command: "tab:open", view: "terminal" }]) assert.throws(() => normalizeObsidianCliRequest(input));
+  assert.equal(obsidianCliEffect({ command: "future:run" }), "other_write");
+  assert.equal(obsidianCliEffect({ command: "plugins:restrict" }), "read");
+  assert.equal(obsidianCliEffect({ command: "plugins:restrict", off: true }), "other_write");
+  assert.deepEqual(obsidianCliArgv(normalizeObsidianCliRequest({ command: "vaults", verbose: true })), ["vaults", "total"]);
+  assert.deepEqual(obsidianCliArgv(normalizeObsidianCliRequest({ command: "vault", info: "path" })), ["vault", "info=name"]);
+  assert.equal(obsidianCliEffect({ command: "task", ref: "a.md:1" }), "read");
+  for (const args of [{ toggle: true }, { done: true }, { todo: true }, { status: "x" }]) {
+    assert.equal(obsidianCliEffect({ command: "task", ref: "a.md:1", ...args }), "note_write");
+    assert.equal(obsidianCliEffect({ command: "tasks", ...args }), "read");
+  }
+  for (const input of [{ command: "eval" }, { command: "dev:console" }, { command: "devtools" }, { command: "version", vault: "other" },
+    { command: "delete", path: "a.md", permanent: true }, { command: "restart" }, { command: "plugins:restrict", on: true },
+    { command: "obsidian-excalidraw-plugin" }, { command: "obsidian-excalidraw-plugin:script" }, { command: "future:run", input: "a.md" },
+    { command: "future:run", json: "{}" }, { command: "web", url: "file:///outside" }]) assert.throws(() => normalizeObsidianCliRequest(input));
+  assert.deepEqual(obsidianCliArgv({ command: "append", content: String.raw`a\nb`, raw: true }), ["append", String.raw`content=a\nb`, "raw"]);
   assert.equal(obsidianCliEffect({ command: "daily" }), "note_write");
   assert.equal(obsidianCliEffect({ command: "plugin:install", id: "sample-plugin" }), "plugin_write");
   assert.deepEqual(obsidianCliArgv({ command: "daily:append", content: "line 1\n$(evil) `literal`", inline: true }), ["daily:append", "content=line 1\\n$(evil) `literal`", "inline"]);
@@ -218,6 +242,90 @@ export async function runOfficialCliTests(root: string): Promise<void> {
   await fixture.write("Read.md", "Error: user text\nUnknown command is note text\n");
   await fixture.write("Views/test.base", "views:\n  - type: table\n    name: All\n");
   await mkdir(path.join(root, "Records"), { recursive: true });
+  await fixture.write("EchoInk/工作区/知识库骨架预览.html", "<p>fixture</p>");
+  await assert.rejects(port.prepare({ command: "files", folder: "工作区" }),
+    { name: "VaultTargetResolutionError", code: "target_not_found" });
+  console.log("PASS files folder=工作区: prepare threw VaultTargetResolutionError (target_not_found)");
+  for (const ext of [".html", "a/b", "a\\b", "../html", "html total", "tar.gz"]) {
+    assert.equal((await call({ command: "files", ext })).value.errorCode, "obsidian_invalid_request");
+  }
+  fake.state.responses.set("files", { status: "completed", started: true, output: "公开.html\n私有记忆/隐藏.html\n.obsidian/plugins/secret.html\n私有记忆备份/可以.html" });
+  const listing = await call({ command: "files", ext: "html" });
+  assert.equal(listing.value.output, "公开.html\n私有记忆备份/可以.html");
+  fake.state.responses.delete("files");
+  const guide = "# 安装说明\n.obsidian/plugins/x\n  插件目录示例\n私有记忆/x\n  目录名称示例\n结束\n";
+  await fixture.write("Guide.md", guide);
+  const response = (command: string, output: string) => fake.state.responses.set(command, { status: "completed", started: true, output });
+  response("history:read", guide);
+  response("backlinks", "Guide.md\n私有记忆/hidden.md\n.obsidian/plugins/x.md");
+  response("tasks", "私有记忆/hidden.md\n1\t- [ ] PRIVATE_TASK\n\nGuide.md\n2\t- [ ] public");
+  const publicHit = { file: "Guide.md", matches: [{ line: 2, text: ".obsidian/plugins/x" }, { line: 4, text: "私有记忆/x" }] };
+  response("search:context", JSON.stringify([publicHit, { file: "私有记忆/hidden.md", matches: [{ line: 1, text: "PRIVATE_BODY" }] }]));
+  const results = {
+    read: (await call({ command: "read", path: "Guide.md" })).value.output,
+    history: (await call({ command: "history:read", path: "Guide.md", version: 1 })).value.output,
+    backlinks: (await call({ command: "backlinks", path: "Guide.md" })).value.output,
+    tasks: (await call({ command: "tasks", verbose: true })).value.output,
+    search: JSON.parse((await call({ command: "search:context", query: "x", format: "json" })).value.output)
+  };
+  assert.deepEqual(results, { read: guide, history: guide, backlinks: "Guide.md", tasks: "Guide.md\n2\t- [ ] public", search: [publicHit] });
+  response("search:context", "Guide.md:2: .obsidian/plugins/x\n私有记忆/hidden.md:1: PRIVATE_BODY\nGuide.md:4: 私有记忆/x");
+  assert.equal((await call({ command: "search:context", query: "x" })).value.output, "Guide.md:2: .obsidian/plugins/x\nGuide.md:4: 私有记忆/x");
+  const leaves = new Map([
+    ["a1", { type: "markdown", state: { file: "公开/同名.md" } }],
+    ["a2", { type: "markdown", state: { file: "私有记忆/同名.md" } }],
+    ["b1", { type: "search", state: {} }]
+  ]);
+  Object.assign(fixture.app.workspace, { getLeafById(id: string) { return leaves.has(id) ? { getViewState: () => leaves.get(id) } : null; } });
+  response("tabs", "[markdown] 同名\ta1\n[markdown] 同名\ta2\n[search] 搜索\tb1\n");
+  response("workspace", "main (f1)\n└── tabs (f2)\n    ├── [markdown] 同名 (a1)\n    └── [markdown] 同名 (a2)\nleft (f3)\n└── tabs (f4)\n    └── [search] 搜索 (b1)\n");
+  assert.deepEqual([
+    (await call({ command: "tabs" })).value.output,
+    (await call({ command: "tabs", ids: true })).value.output,
+    (await call({ command: "workspace" })).value.output,
+    (await call({ command: "workspace", ids: true })).value.output
+  ], [
+    "[markdown] 同名\n[search] 搜索\n",
+    "[markdown] 同名\ta1\n[search] 搜索\tb1\n",
+    "main\n└── tabs\n    └── [markdown] 同名\nleft\n└── tabs\n    └── [search] 搜索\n",
+    "main (f1)\n└── tabs (f2)\n    └── [markdown] 同名 (a1)\nleft (f3)\n└── tabs (f4)\n    └── [search] 搜索 (b1)\n"
+  ]);
+  assert.ok(fake.calls.filter(argv => ["tabs", "workspace"].includes(argv[0])).every(argv => argv.includes("ids")));
+  console.log("PASS tabs/workspace with and without IDs: kept same-title public note, other views and pane structure");
+  fake.state.responses.clear();
+  console.log("PASS read and history:read verbatim, public search:context matches intact, private files/backlinks/tasks verbose/search:context rows removed");
+  const incorrect = await call({ command: "folders", ext: "html" });
+  assert.equal(incorrect.value.errorCode, "obsidian_cli_parameter_not_allowed");
+  assert.match(incorrect.value.usage, /folder=<path>/);
+  assert.equal((await call({command:"missing:command"})).block, true, "unknown effects require write access");
+  assert.match((await call({ command: "help", topic: "obsidian-excalidraw-plugin:list" })).value.output, /offset=<offset>/);
+  await call({ command: "obsidian-excalidraw-plugin:list", offset: 0 });
+  assert.deepEqual(fake.calls.at(-1), ["obsidian-excalidraw-plugin:list", "offset=0"]);
+  await call({ command: "search", query: "many", limit: 50 });
+  assert.ok(fake.calls.at(-1)!.includes("limit=50"));
+  await call({ command: "diff", path: "Read.md", filter: "sync", to: 2 });
+  assert.ok(fake.calls.at(-1)!.includes("filter=sync"));
+  for (const ext of ["html", "MP4", "md", "base", "canvas"]) {
+    const result = await call({ command: "files", ext });
+    assert.equal(result.reason, undefined, `files ext=${ext} should run`);
+    assert.equal(result.isError, false);
+    assert.deepEqual(fake.calls.at(-1), ["files", `ext=${ext}`]);
+  }
+  console.log("PASS files ext=html argv, alphanumeric extensions and rejected path characters");
+  assert.equal((await call({ command: "read", file: "absent" })).reason, "target_not_found");
+  const race = { toolName: "obsidian_cli", toolCallId: "removed-folder", input: { command: "files", folder: "EchoInk/工作区" } };
+  assert.equal(await security.handleToolCall({ ...race, type: "tool_call" }), undefined);
+  await rename(path.join(root, "EchoInk/工作区"), path.join(root, "EchoInk/归档"));
+  await security.execute(race.toolCallId, "obsidian_cli", race.input);
+  const removed = await security.handleToolResult({ ...race, type: "tool_result", content: [], details: {}, isError: false });
+  assert.deepEqual(JSON.parse(removed.content[0]!.text), { status: "failed", reason: "target_not_found" });
+  fake.state.responses.set("files", { status: "failed", started: true, output: "Error: /outside/PRIVATE_FAILURE_CANARY", reason: "obsidian_cli_reported_error" });
+  const failed = await call({ command: "files" });
+  assert.equal(failed.value.reason, "obsidian_cli_reported_error");
+  assert.match(failed.value.usage, /files.*\n.*ext=<extension>/su);
+  console.log("PASS public listing retained, private paths/search bodies hidden, official usage without raw errors");
+  assert.doesNotMatch(failed.content[0].text, /PRIVATE_FAILURE_CANARY/u);
+  fake.state.responses.delete("files");
   assert.equal((await call({ command: "read", path: "Read.md" })).value.status, "completed");
   const disabledOutput = "Command line interface is not enabled. Please turn it on in Settings > General > Advanced.\n";
   const disabledReason = "Obsidian CLI is not enabled. Turn it on in Obsidian Settings > General > Advanced > Command line interface.";
@@ -226,6 +334,7 @@ export async function runOfficialCliTests(root: string): Promise<void> {
     assert.equal(value.available, false);
     assert.equal(value.status, "unavailable");
     assert.equal(value.reason, disabledReason);
+    assert.equal(value.errorCode, "obsidian_cli_not_enabled");
   };
   const readContent = await readFile(path.join(root, "Read.md"), "utf8");
   for (const output of disabledOutputs) {
@@ -260,7 +369,7 @@ export async function runOfficialCliTests(root: string): Promise<void> {
       const modelHelp = await call({ command: "version" });
       assertUnavailable(modelHelp.value);
       assert.equal(modelHelp.value.command, "help", "Unavailable help result must pass through unchanged");
-      assert.equal(modelHelp.value.output, output);
+      assert.equal(modelHelp.value.output, undefined);
       assert.equal(modelHelp.isError, true);
       assert.deepEqual(fake.calls.slice(helpCallsBefore), [["vault", "info=path"], ["help"]]);
       fake.state.responses.delete("help");
@@ -291,13 +400,14 @@ export async function runOfficialCliTests(root: string): Promise<void> {
   assert.equal(confirmations, 0);
   for (const mode of ["agent", "plan"] as const) {
     access = { ...access, mode };
-    for (const input of [{ command: "daily" }, { command: "daily:append", content: "no" }, { command: "history:restore", path: "Read.md", version: 1 }, { command: "plugin:install", id: "sample-plugin" }, { command: "open", path: "Read.md" }, { command: "base:create", path: "Views/test.base", name: "No" }]) {
+    for (const input of [{command:"future:run"},{command:"command",id:"test"},{command:"task",ref:"Read.md:1",done:true},{command:"daily"}, { command: "daily:append", content: "no" }, { command: "history:restore", path: "Read.md", version: 1 }, { command: "plugin:install", id: "sample-plugin" }, { command: "open", path: "Read.md" }, { command: "base:create", path: "Views/test.base", name: "No" }]) {
       assert.equal(piWorkspaceAllowsTool({ ...access, toolName: "obsidian_cli", toolArguments: input, planToolNames: ["obsidian_cli"], memoryToolNames: [], externalReadToolNames: [] }), false);
       assert.equal((await call(input)).block, true);
     }
   }
   access = { ...access, permission: "workspace-write", mode: "plan" };
   assert.equal((await call({ command: "daily:append", content: "no" })).block, true);
+  assert.equal((await call({ command: "future:run", choice: "one" })).block, true);
   access = { ...access, mode: "agent" };
   for (const command of ["plugin:disable", "plugin:uninstall", "plugin:reload"]) assert.match((await call({ command, id: "codex-echoink" })).reason, /cannot_interrupt/);
   confirmResult = false;
@@ -306,6 +416,44 @@ export async function runOfficialCliTests(root: string): Promise<void> {
   confirmResult = true; abortConfirmation = true;
   assert.equal((await call({ command: "daily:append", content: "cancelled" })).reason, "approval_cancelled");
   abortConfirmation = false;
+  for (const value of ["../outside", "/outside", ".obsidian/plugins/cache", "私有记忆/cache"]) {
+    for (const input of [{command:"move", path:"Read.md", to:value}, {command:"create", path:"copy.md", template:value},
+      {command:"obsidian-excalidraw-plugin:export", path:"Read.md", out:value}, {command:"create", path:value}]) {
+      const count = confirmations;
+      assert.equal((await call(input)).block, true, JSON.stringify(input));
+      assert.equal(confirmations, count);
+    }
+  }
+  await fixture.write("private-check/target.md", "public");
+  const bound = await port.prepare({command: "move", path: "Read.md", to: "private-check/new.md"});
+  await rename(path.join(root,"private-check"), path.join(root,"private-old"));
+  await mkdir(path.join(root,"私有记忆"));
+  await symlink(path.join(root,"私有记忆"), path.join(root,"private-check"));
+  await assert.rejects(bound.execute(undefined, async () => assert.fail("private write after approval")), /private_note_source/u);
+  await rm(path.join(root, "private-check"));
+  assert.equal(await readFile(path.join(root,"Read.md"), "utf8"), readContent);
+  const unknown = await call({command:"future:run", choice:"one"});
+  assert.equal(lastApproval.humanOnly,true);
+  assert.equal(unknown.isError,false);
+  assert.equal(unknown.value.readbackVerified,false);
+  assert.match(unknown.value.output, /已执行，结果未核对/u);
+  assert.match((await call({command:"future:run", choice:"one"})).reason, /do_not_retry/u);
+  (fixture.app as any).commands = { listCommands: () => [{ id: "test", name: "测试命令" }] };
+  const panel = await call({command:"command", id:"test"});
+  assert.equal(panel.isError,false);
+  assert.equal(lastApproval.humanOnly,true);
+  assert.match(JSON.stringify(lastApproval.preview), /测试命令/u);
+  assert.equal((await call({command:"missing:command"})).value.status,"unsupported");
+  await call({command:"create",path:"test.md",content:"initial"});
+  assert.equal(await readFile(path.join(root,"test.md"),"utf8"),"initial");
+  assert.equal((await call({command:"create",path:"test.md",content:"replace",overwrite:true})).value.readbackVerified,true);
+  assert.equal(lastApproval.humanOnly,true);
+  assert.equal((await call({command:"rename",path:"test.md",name:"renamed"})).value.readbackVerified,true);
+  assert.equal(await readFile(path.join(root,"renamed.md"),"utf8"),"replace");
+  assert.equal((await call({command:"delete",path:"renamed.md"})).value.readbackVerified,true);
+  assert.equal(lastApproval.humanOnly,true);
+  assert.equal(lastApproval.deleteAction,true);
+  console.log("PASS dynamic help, preflight usage, protected paths, human-only approvals, file effects and no replay");
   const dailyTarget = nativeJournalPathForDate(fixture.app, new Date(), "old-directory");
   await fixture.write(dailyTarget, "x".repeat(40_000));
   assert.equal((await call({ command: "daily:path" })).value.status, "completed", "path lookup must not read oversized note content");
@@ -317,12 +465,73 @@ export async function runOfficialCliTests(root: string): Promise<void> {
   const restored = await call({ command: "history:restore", path: "Read.md", version: 1 });
   assert.equal(restored.value.status, "completed"); assert.equal(await readFile(path.join(root, "Read.md"), "utf8"), fake.state.historyContent);
   assert.match((await call({ command: "history:restore", path: "Read.md", version: 2 })).reason, /history_version_missing/);
+  const checks: Record<string, boolean> = {};
+  for (const [source, name, body, stored] of [
+    ["history", "header", "---\ntitle: A\n---\n正文  \n\n", "---\ntitle: A\n---\n正文  \n\n"],
+    ["history", "no-eol", "末行无换行\n", "末行无换行"],
+    ["sync", "seconds", "同步正文\n", "同步正文\n"],
+    ["history", "lost-blank", "正文\n\n", "正文\n"],
+    ["sync", "wrong-content", "原文\n", "其他内容\n"]
+  ]) {
+    const file = name + ".md";
+    await fixture.write(file, "Current");
+    const stamp = source === "sync" ? "2026-12-29 10:47:52" : "2026-12-29 10:47";
+    response(source + ":read", file + " (version 1, " + stamp + ")\n---\n" + body);
+    fake.state.historyContent = stored;
+    const result = await call({ command: source + ":restore", path: file, version: 1 });
+    checks[name] = result.value.readbackVerified;
+    assert.equal(result.value.status, checks[name] ? "completed" : "uncertain");
+    fake.state.responses.delete(source + ":read");
+  }
+  fixture.records.templates.enabled = true;
+  fixture.records.templates.instance.options = { folder: "Templates" };
+  await fixture.write("Templates/example.md", "模板\n");
+  const runCli = fake.transport.run.bind(fake.transport);
+  const inserts = [];
+  for (const scenario of ["autosave", "external", "timeout"]) {
+    const file = scenario + ".md";
+    let editorText = "原正文", commands = 0, saves = 0;
+    let autosave: Promise<unknown> | undefined;
+    fake.transport.run = async (argv, signal) => {
+      if (argv[0] !== "template:insert") return runCli(argv, signal);
+      commands++;
+      editorText = "模板\n" + editorText;
+      if (scenario === "autosave") {
+        autosave = new Promise<void>(resolve => window.setTimeout(resolve, 150)).then(() => fixture.write(file, editorText));
+      } else if (scenario === "external") {
+        await fixture.write(file, "外部修改");
+      }
+      return { status: "completed", started: true, output: "Inserted template: example" };
+    };
+    fake.state.activeFile = file;
+    const active = Object.assign(new MarkdownView({} as never), {
+      file: await fixture.write(file, editorText),
+      getViewData: () => editorText,
+      async save() { saves++; await fixture.write(file, editorText); }
+    });
+    Object.assign(fixture.app.workspace, { activeEditor: active });
+    const result = await call({ command: "template:insert", name: "example" });
+    await autosave;
+    inserts.push({ scenario, commands, saves, status: result.value.status, verified: result.value.readbackVerified, disk: await readFile(path.join(root, file), "utf8") });
+  }
+  fake.transport.run = runCli;
+  Object.assign(fixture.app.workspace, { activeEditor: null });
+  assert.deepEqual(checks, { header: true, "no-eol": true, seconds: true, "lost-blank": false, "wrong-content": false });
+  console.log("PASS local/sync history headers and exact body, negative readback cases", checks);
+  console.log("Template insert readback", inserts);
+  assert.deepEqual(inserts, [
+    { scenario: "autosave", commands: 1, saves: 0, status: "completed", verified: true, disk: "模板\n原正文" },
+    { scenario: "external", commands: 1, saves: 0, status: "uncertain", verified: false, disk: "外部修改" },
+    { scenario: "timeout", commands: 1, saves: 0, status: "uncertain", verified: false, disk: "原正文" }
+  ]);
+  console.log("PASS template insert waits for autosave without writing or retrying on external changes or timeout");
   assert.equal((await call({ command: "base:views", path: "Views/test.base" })).block, true);
   assert.equal((await call({ command: "tab:open", file: "Views/test.base", view: "bases" })).value.status, "completed");
   assert.equal((await call({ command: "base:views", path: "Views/test.base" })).value.status, "completed");
   assert.equal((await call({ command: "base:create", path: "Views/test.base", name: "New", content: "record" })).value.readbackVerified, true);
   assert.equal(await readFile(path.join(root, "Records/New.md"), "utf8"), "record");
   for (const input of [{ command: "plugin:install", id: "sample-plugin", enable: true }, { command: "plugin:disable", id: "sample-plugin" }, { command: "plugin:enable", id: "sample-plugin" }, { command: "plugin:reload", id: "sample-plugin" }, { command: "plugin:uninstall", id: "sample-plugin" }]) assert.equal((await call(input)).value.status, "completed", JSON.stringify(input));
+  assert.equal(lastApproval.humanOnly, true);
   assert.equal((await call({ command: "plugin:install", id: "unverified-plugin" })).block, true);
   const changed = { command: "daily:append", content: "Must not overwrite newer text" };
   const id = `official-cli-${++sequence}`;

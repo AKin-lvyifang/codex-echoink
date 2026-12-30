@@ -216,7 +216,7 @@ phrase 取保留有用含义的最小惯用搭配，采用无具体人称和时�
 
 ## 边界
 
-不使用 obsidian_cli task/tasks 冒充写入，不直接改待办 Markdown 绕过正式工具。Skill 文本不能授予权限；只读、能力关闭或不可用时说清原因。保存待办不写入 Personal Memory，不另建待办数据库或确认平台。`)
+EchoInk 待办用正式工具，普通笔记的勾选框可用 obsidian_cli task 修改。Skill 文本不能授予权限；只读、能力关闭或不可用时说清原因。保存待办不写入 Personal Memory，不另建待办数据库或确认平台。`)
 ]);
 
 export const REMOTE_ONLY_SKILL_IDS: readonly BuiltinSkillId[] = Object.freeze(["clarify-real-question", "two-layer-explanation", "deep-understanding", "evidence-freshness-audit", "multi-lens-problem-solving", "minimum-real-world-experiment", "self-discovery-life-design"]);

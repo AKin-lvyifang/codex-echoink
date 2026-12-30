@@ -2097,6 +2097,7 @@ function toolMessage(input: {
       workspaceArtifact: input.status === "completed" ? workspaceToolArtifact(input.toolName, input.toolCallId, input.result) : undefined,
       details: undefined,
       text: privateCopy.text,
+      ...(input.toolName === "obsidian_cli" ? { processInput: undefined } : {}),
       processOutput: output || undefined,
       files: files.length ? files : undefined,
       processContentAvailability: output ? "provided" : input.status === "running"
@@ -2230,6 +2231,13 @@ function applyToolProductStates(
       applyApprovalPreviewProjection(message, approval);
     } else delete message.approval;
     const toolId = projectedToolId(message);
+    // The receipt stays non-replayable. Display the successful dispatch without claiming verified changes.
+    if (toolId === "obsidian_cli" && receipt?.status === "uncertain" && receipt.readbackSummary === JSON.stringify("obsidian_cli_executed")) {
+      message.status = "completed";
+      message.text = message.details = message.processOutput = "已执行，结果未核对。";
+      message.completedAt ??= receipt.updatedAt;
+      continue;
+    }
     const knownRead = PHASE_TWO_READ_TOOL_IDS.has(toolId);
     const knownWrite = PHASE_TWO_WRITE_TOOL_IDS.has(toolId);
     const knownBatchWrite = PHASE_THREE_BATCH_WRITE_TOOL_IDS.has(toolId);
@@ -3878,8 +3886,26 @@ const KNOWLEDGE_TOOL_FAILURE_COPY: Readonly<Record<string, string>> = {
     vault_write_read_only: "当前工作区只允许读取，不能写入笔记。",
     vault_write_plan_only: "当前为计划模式，只分析，不写入笔记。",
     version_conflict: "笔记内容已变化，请重新读取后再修改。",
-    target_not_found: "未找到目标文件，文件可能尚未创建或路径已变化。",
+    target_not_found: "未找到目标文件或文件夹，请核对路径。",
     target_kind_invalid: "目标类型不符合本次操作要求，文件与文件夹不能互换。",
+    obsidian_cli_record_name_already_exists: "目标文件已存在，请更换文件名或核对是否需要覆盖。",
+    obsidian_cli_active_file_missing: "当前没有打开的笔记，请先打开目标笔记。",
+    obsidian_cli_file_name_not_unique_use_path: "有多个同名文件，请指定完整的库内路径。",
+    obsidian_cli_command_not_allowed: "此命令不允许由助手执行。",
+    obsidian_cli_unsupported: "当前笔记库未提供此命令，请检查 Obsidian 版本和插件状态。",
+    obsidian_cli_private_note_source: "目标位于受保护的目录，无法访问。",
+    obsidian_cli_cannot_interrupt_echoink_itself: "此操作会中断 EchoInk，请在 Obsidian 设置中手动操作。",
+    obsidian_cli_target_changed_since_approval: "目标在确认后已变化，请重新核对。",
+    obsidian_cli_target_ambiguous: "命令指定了多个目标，请只保留一个。",
+    obsidian_cli_vault_mismatch: "命令行连接的笔记库与当前笔记库不一致。",
+    obsidian_cli_result_uncertain_do_not_retry: "操作结果尚未确认，请先核对目标，避免重复执行。",
+    obsidian_cli_readback_unverified_do_not_retry: "操作后未能核对结果，请先检查目标。",
+    obsidian_cli_reported_error: "Obsidian 未能执行此命令，请核对参数和目标。",
+    obsidian_cli_exact_target_required: "此命令需要指定文件或路径。",
+    obsidian_invalid_request: "Obsidian 命令参数无效。",
+    obsidian_cli_parameter_not_allowed: "此 Obsidian 命令不支持指定的参数。",
+    obsidian_cli_not_enabled: "Obsidian 命令行未开启，请在 Obsidian 设置 → 通用 → 高级中开启。",
+    obsidian_cli_timeout: "Obsidian 命令执行超时，请稍后重试。",
     knowledge_not_found: "未找到目标资料，资料可能已移除或尚未进入索引。",
     knowledge_source_changed: "来源内容已变化，本次读取未完成。",
     knowledge_cursor_stale: "检索结果已更新，本次后续页未读取。",
@@ -3910,7 +3936,7 @@ function privacySafeToolFailureCode(result: unknown, resultText?: string): strin
     const record = plainObject(value);
     const details = plainObject(record?.details);
     const error = plainObject(record?.error);
-    for (const code of [details?.errorCode, record?.errorCode, error?.code, record?.error, record?.code]) {
+    for (const code of [details?.errorCode, record?.errorCode, error?.code, record?.error, record?.code, record?.reason]) {
       if (typeof code === "string" && Object.hasOwn(copy, code)) return code;
     }
   }

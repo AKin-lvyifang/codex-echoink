@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://echoink.cn">
-    <img width="1024" alt="EchoInk 2.10.6 总助能办小事，也会帮你招人" src="assets/releases/echoink-agent-2.10.6-release.png">
+    <img width="1024" alt="EchoInk 2.10.7 Agent 帮你操作 Obsidian" src="assets/releases/echoink-agent-2.10.7-release.png">
   </a>
 </p>
 
@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://obsidian.md/plugins?id=codex-echoink"><img src="https://img.shields.io/badge/dynamic/json?logo=obsidian&color=7C3AED&label=downloads&query=%24%5B%22codex-echoink%22%5D.downloads&url=https%3A%2F%2Fraw.githubusercontent.com%2Fobsidianmd%2Fobsidian-releases%2Fmaster%2Fcommunity-plugin-stats.json&style=flat-square" alt="Obsidian 社区插件下载量"></a>
-  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.6"><img src="https://img.shields.io/badge/version-2.10.6-0EA5E9?style=flat-square" alt="版本 2.10.6"></a>
+  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.7"><img src="https://img.shields.io/badge/version-2.10.7-0EA5E9?style=flat-square" alt="版本 2.10.7"></a>
   <img src="https://img.shields.io/badge/platform-Desktop%20%2B%20Mobile%20Beta-16A34A?style=flat-square" alt="桌面端与移动端 Beta">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20base%20%2B%20Commercial%20PRO-475569?style=flat-square" alt="MIT 基础版 + 商业许可 PRO，范围见 LICENSE"></a>
 </p>
@@ -117,6 +117,7 @@
 
 | 功能 | 说明 | 基础版 | PRO 版 |
 | --- | --- | --- | --- |
+| Obsidian 命令 | 在电脑端的 Obsidian 设置中开启「命令行界面」，让 Agent 查书签、移动笔记、改属性或勾选待办。可用命令取决于本机版本和已启用的插件 | ✅ | ✅ |
 | 一人公司 | 电脑、iPhone 与 iPad 的总助能直接办小事，也能派活。确认开工卡后推进项目。电脑端在工作台「待确认」处理问题与审批，移动端在「等你定」处理。移动端为 Beta | ✅ | ✅ |
 | 招聘与补充能力 | 电脑端总助可以提议招聘或为普通员工补充岗位知识、技能和工具，等你同意后再保存并派活 | ✅ | ✅ |
 | 让 Agent 改设置 | 电脑端可查看和调整自动归档等日常设置，确认后才保存。付费功能仍需对应权益 | ✅ | ✅ |
@@ -145,7 +146,7 @@
 - **AI 请求发给你选择的模型服务**，只带该请求所需的内容，可能包括相关设置值、岗位知识和可用工具清单。用自己的 API Key 时直连该服务，选择小echo 时经 echoink.cn 转发并扣除 AI 点数。
 - **会联网到 echoink.cn 的功能**：账号登录与 PRO 授权、云同步、小echo、智能判断、主动生成日记人格、资讯、PRO Skill 下载、专家浏览与下载、投稿与审核回执、聘请上报和收录状态检查、可选的天气、工作台签到与礼物领取、你登录后主动上报的问题报告，以及检查更新和版本说明。PRO 需要 EchoInk 账号，用自备模型的对话和知识库不需要。
 - **可选的第三方服务**：联网搜索（Tavily 或 DeepSeek，默认关闭）和 MinerU PDF 解析，账号与费用各自另计。点「修复」时，EchoInk 会从 GitHub 下载当前版本的样式文件。
-- **电脑端可以访问 Vault 外的文件**，范围取决于你选择的权限；也会运行你配置的本机 MCP 命令。外挂记忆可在你逐个确认后更新所选助手的全局说明文件。
+- **电脑端可以访问 Vault 外的文件**，范围取决于你选择的权限；也会运行你配置的本机 MCP 命令。启用 Obsidian 命令行后，Agent 可查询当前库，修改前需确认，删除和覆盖须由你本人批准。外挂记忆可在你逐个确认后更新所选助手的全局说明文件。
 - **统计与公开展示**：EchoInk 不做插件端遥测。桌面 GitHub Star 提示的选择仅保存在本机。聘请成功后由官网按账号为该专家计数，目录公开显示汇总人数。
 
 完整内容见[隐私与数据说明](PRIVACY_CN.md)。
@@ -174,7 +175,7 @@
 
 ## 最近更新
 
-**2.10.6**（2026-12-25）总助能直接办小事，电脑端还能提议招人、补充员工能力和修改设置。完整记录见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/AKin-lvyifang/codex-echoink/releases)。
+**2.10.7**（2026-12-29）电脑端 Agent 能帮你查书签、移动笔记、改属性和勾选待办。完整记录见 [CHANGELOG](CHANGELOG.md) 与 [Releases](https://github.com/AKin-lvyifang/codex-echoink/releases)。
 
 ## 许可
 

@@ -1679,6 +1679,16 @@ function maintenanceResult(
 function assertKnowledgeFailuresStayAccurateAndPrivate(): void {
   const cases = [
     { toolName: "note_read", text: "target_not_found", details: {}, expected: "未找到目标文件" },
+    { toolName: "obsidian_cli", text: "obsidian_cli_command_not_allowed", details: {}, expected: "不允许由助手执行" },
+    { toolName: "obsidian_cli", text: '{"errorCode":"obsidian_cli_unsupported"}', details: {}, expected: "当前笔记库未提供此命令" },
+    { toolName: "obsidian_cli", text: '{"reason":"obsidian_cli_reported_error","usage":"PRIVATE_FAILURE_CANARY"}', details: {}, expected: "请核对参数和目标" },
+    { toolName: "obsidian_cli", text: "obsidian_invalid_request", details: {}, expected: "命令参数无效" },
+    { toolName: "obsidian_cli", text: "obsidian_cli_parameter_not_allowed", details: {}, expected: "不支持指定的参数" },
+    { toolName: "obsidian_cli", text: "target_not_found", details: {}, expected: "未找到目标文件或文件夹" },
+    { toolName: "obsidian_cli", text: "target_kind_invalid", details: {}, expected: "目标类型不符合" },
+    { toolName: "obsidian_cli", text: '{"status":"unavailable","errorCode":"obsidian_cli_not_enabled","reason":"PRIVATE_FAILURE_CANARY"}', details: {}, expected: "命令行未开启" },
+    { toolName: "obsidian_cli", text: '{"status":"failed","reason":"obsidian_cli_timeout"}', details: {}, expected: "命令执行超时" },
+    { toolName: "obsidian_cli", text: '{"reason":"obsidian_cli_timeout: PRIVATE_FAILURE_CANARY"}', details: {}, expected: "记录未保留可展示的具体原因" },
     { toolName: "note_read", text: "tool_policy_blocked", details: {}, expected: "记录未保留具体原因" },
     { toolName: "knowledge_read", text: "PRIVATE_FAILURE_CANARY", details: { errorCode: "knowledge_source_changed" }, expected: "来源内容已变化" },
     { toolName: "knowledge_search", text: "PRIVATE_FAILURE_CANARY", details: { errorCode: "knowledge_cursor_stale" }, expected: "检索结果已更新" },
@@ -1691,13 +1701,15 @@ function assertKnowledgeFailuresStayAccurateAndPrivate(): void {
     const run = `private-failure-run-${index}`;
     const toolCallId = `private-failure-call-${index}`;
     const result = { content: [{ type: "text", text: entry.text }], details: entry.details };
+    const args = entry.toolName === "obsidian_cli"
+      ? { command: "files", folder: "/outside/PRIVATE_PATH_CANARY" }
+      : { relativePath: "PRIVATE_PATH_CANARY.md" };
     let live = projector.createEmpty({ piSessionId: session, activeLeafId: "leaf", now: 1 });
     live = project(projector, live, runtimeEvent("tool_execution_start", 2, {
-      toolCallId, toolName: entry.toolName, privacySafe: true,
-      args: { relativePath: "PRIVATE_PATH_CANARY.md" }
+      toolCallId, toolName: entry.toolName, privacySafe: entry.toolName !== "obsidian_cli", args
     }, session, run));
     live = project(projector, live, runtimeEvent("tool_execution_end", 3, {
-      toolCallId, toolName: entry.toolName, privacySafe: true, result, isError: true
+      toolCallId, toolName: entry.toolName, privacySafe: entry.toolName !== "obsidian_cli", result, isError: true
     }, session, run));
     const durable = projector.projectSessionBranch({
       piSessionId: session, activeLeafId: "answer", now: 5, runState: "completed", productRunId: run,
@@ -1705,14 +1717,14 @@ function assertKnowledgeFailuresStayAccurateAndPrivate(): void {
         messageEntry("user", null, 1, { role: "user", content: "/maintain fixture" }),
         messageEntry("call", "user", 2, { role: "assistant", content: [{
           type: "toolCall", id: toolCallId, name: entry.toolName,
-          arguments: { relativePath: "PRIVATE_PATH_CANARY.md" }
+          arguments: args
         }] }),
         messageEntry("result", "call", 3, { role: "toolResult", toolCallId,
           toolName: entry.toolName, ...result, isError: true }),
         messageEntry("answer", "result", 4, { role: "assistant", content: "已通过其他资料继续处理" })
       ],
       runIdentities: [{ productRunId: run, userEntryId: "user", assistantEntryId: "answer",
-        toolCallIds: [toolCallId], knowledgeWorkflow: "maintain" }]
+        toolCallIds: [toolCallId], knowledgeWorkflow: entry.toolName === "obsidian_cli" ? undefined : "maintain" }]
     });
     for (const view of [live, durable]) {
       const tool = toolByCall(view, toolCallId);

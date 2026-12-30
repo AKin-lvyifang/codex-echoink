@@ -103,6 +103,8 @@ The complete disclosures for the EchoInk Agent plugin. A short summary is in the
 
 ## Local permissions and external agents
 
+- **Obsidian CLI.** When you enable the command line interface on desktop, agents can use the local Obsidian app to look up bookmarks, notes and tasks in the current vault. Command results relevant to your request may go to your chosen model service. Changes require approval. Only you can approve deletions and overwrites. Review the command and its target before approving a third-party plugin action. The plugin itself determines what data it accesses.
+
 - **Desktop workspace:** Desktop conversations can use a local workspace outside the vault. File access follows the selected permission mode; Full access removes the workspace boundary. Outside-vault attachments are read when you explicitly select, drag, or paste them.
 
 - **EchoInk MCP server:** EchoInk’s desktop MCP server is PRO, off by default, and listens only on this computer’s loopback address while Obsidian is running. You separately authorize Knowledge and personal memory/profile access. External Agents can receive note excerpts, source paths and revisions, concept links, your profile and memories, and may send them to their model providers or retain them. EchoInk cannot control those records or recall content already sent. Turn off sharing or regenerate the token to stop future access.

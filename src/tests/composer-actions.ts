@@ -28,8 +28,11 @@ import {
   composerModelMenuState,
   composerProviderModelOptions,
   openNoteMentionPicker,
+  renderToolbar,
   selectComposerModel,
-  selectComposerReasoning
+  selectComposerReasoning,
+  updateContext,
+  type CodexComposerHost
 } from "../ui/codex-view/composer-controller";
 import {
   closeComposerParameterMenu,
@@ -68,6 +71,7 @@ export async function runComposerActionTests(): Promise<void> {
     const desktop = Platform.isDesktopApp;
     try {
       Platform.isDesktopApp = true;
+      testContextPopoverRefresh(testDocument);
       const toolbar = renderAction({ currentComposerModel: "deepseek-flash" });
       assert.equal(toolbar.modelName.textContent, "deepseek-flash", "desktop expansion preserves the model name shown in its tooltip");
       assert.ok(toolbar.mention, "desktop exposes the note picker shortcut");
@@ -1015,6 +1019,74 @@ async function assertExactComposerProviderModelSelection(): Promise<void> {
   console.log("PASS conversation-ui: Composer preserves exact Provider/model identity and transactional rollback");
 }
 
+function testContextPopoverRefresh(doc: ComposerTestDocument): void {
+  const session = { id: "context-test", cwd: "", contextLedger: { totalInputTokens: 10, budget: { effectiveInputBudget: 100 }, categories: [] } };
+  const toolbar = doc.body.createDiv();
+  const host = {
+    app: { workspace: { getActiveFile: () => null } },
+    plugin: {
+      settings: { ...DEFAULT_SETTINGS, activeSessionId: session.id },
+      getKnowledgeSurfaceService: () => null
+    },
+    toolbarEl: toolbar, workspaceEl: doc.createElement("div"), inputEl: doc.createElement("textarea"),
+    resourcePanelEl: doc.createElement("div"), resourcePanelResources: [], resourcePanelOpen: false,
+    contextPanelOpen: false, attachments: [], selectedPermission: "workspace-write", selectedMode: "agent",
+    turnQueue: { hasQueuedItems: () => false },
+    ensureSession: () => session, effectiveModel: () => "", currentEchoInkResourceCatalog: () => [],
+    generationEntryReason: () => null, renderAttachments() {}, renderQueue() {},
+    renderToolbar: () => renderToolbar(host),
+    updateContext: () => updateContext(host, undefined, false)
+  } as unknown as CodexComposerHost;
+  const toggle = () => toolbar.querySelector(".codex-context-meter")!.onclick!({ preventDefault() {}, stopPropagation() {} });
+  const panels = () => doc.body.querySelectorAll(".codex-context-panel");
+  host.renderToolbar();
+  toggle();
+  const panel = panels()[0];
+  assert.ok(panel);
+  const close = panel.querySelector(".codex-context-panel-close")!;
+  host.renderToolbar();
+  host.renderToolbar();
+  const open = panels().length;
+  assert.equal(panels()[0], panel);
+  assert.equal(panel.querySelector(".codex-context-panel-close"), close, "a refresh must not interrupt a close click");
+  close.click();
+  const closed = panels().length;
+  console.log("Context panels after two unchanged toolbar renders and after close:", { open, closed });
+  assert.deepEqual({ open, closed }, { open: 1, closed: 0 });
+  toggle();
+  assert.equal(panels().length, 1, "a cached toolbar can reopen the dialog");
+  const reopened = panels()[0];
+  assert.equal(reopened.querySelector(".codex-context-summary-percent")?.textContent, "10%");
+  session.contextLedger = { ...session.contextLedger, totalInputTokens: 25 };
+  host.renderToolbar();
+  assert.equal(panels().length, 1);
+  assert.equal(panels()[0], reopened);
+  assert.equal(reopened.querySelector(".codex-context-summary-percent")?.textContent, "25%");
+  assert.equal(host.contextEl.getAttribute("aria-controls"), reopened.id);
+  toggle();
+  assert.equal(panels().length, 0);
+
+  toggle();
+  const meter = host.contextEl;
+  const visible = meter.getBoundingClientRect;
+  meter.getBoundingClientRect = () => ({ ...visible.call(meter), width: 0, height: 0 });
+  host.contextPanelReposition?.();
+  assert.equal(panels().length, 0, "collapsing the sidebar hides a still-connected meter");
+  assert.equal(meter.getAttribute("aria-expanded"), "false");
+  assert.equal(host.contextPanelCleanup, null);
+
+  meter.getBoundingClientRect = visible;
+  toggle();
+  const other = new ComposerTestDocument();
+  Object.defineProperty(host.contextEl, "ownerDocument", { value: other });
+  host.renderToolbar();
+  assert.equal(panels().length, 0, "moving the conversation closes the old window's dialog");
+  assert.equal(other.body.querySelectorAll(".codex-context-panel").length, 0, "a redraw must not reopen it in the new window");
+  assert.equal(host.contextEl.getAttribute("aria-expanded"), "false");
+  assert.equal(host.contextPanelCleanup, null);
+  toolbar.remove();
+}
+
 function renderAction(overrides: Partial<ComposerToolbarState> = {}) {
   const calls = { send: 0, mention: 0, mic: 0, context: 0, enqueue: 0, stop: 0, resume: 0, cancelKnowledge: 0 };
   const callbacks: ComposerToolbarCallbacks = {
@@ -1194,6 +1266,7 @@ class ComposerTestElement {
   getAttribute(name: string): string | null { return name === "class" ? this.className : this.attributes.get(name) ?? null; }
   removeAttribute(name: string): void { this.attributes.delete(name); }
   get ownerDocument(): ComposerTestDocument { return globalThis.document as unknown as ComposerTestDocument; }
+  setCssProps(_props: Record<string, string>): void {}
   setCssStyles(_styles: Partial<CSSStyleDeclaration>): void {}
   getBoundingClientRect(): DOMRect {
     return {

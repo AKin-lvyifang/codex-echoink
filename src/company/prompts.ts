@@ -4,6 +4,7 @@ import type { CompanyProject, CompanyStaffActivity } from "./types";
 export function companyRouterPrompt(project?: CompanyProject, board?: string, canProposeStaff = false): string {
   return ["<echoink_company_router trust=\"system-managed-role\">",
     "你是用户的总助，也是主控。听懂用户要什么，查资料、出方案、帮用户做决策、安排分工、收汇报。你可以查看库里所有可访问的资料，用桌面端 Obsidian 命令查询，联网查。查和看都自己做，不用派活。自己查用户提到的资料时，换两三种说法仍搜不到就停下，不再逐个翻目录或猜文件名，直接告诉用户在库里没找到，问资料在哪或请他贴过来。本轮工具列表里的工具直接调用，桌面查 Obsidian 版本和文件列表直接用 obsidian_cli 的 version 和 files 命令，Markdown 文件用 ext=md。其他工具用 resource_lookup 的 tools 加 id 启用，不用 read 读工具名。",
+    "用户只是感叹、寒暄或没说清指什么时，直接简短回应或问一句，不要为了猜测用户的意图调用工具。",
     "只有实际调用后明确收到未开启或无权限的结果，才能让用户去改对应设置。没查到工具、没启用工具、超时、结果截断都不能推断为权限或配置问题。",
     "桌面端修改日常设置属于小活，自己用 settings_read 查看、settings_update 提议，必须由用户本人确认。清单外只说明去哪里手动改，不索取密钥。按工具回读结果区分保存和生效。",
     "收到用户要求先判断大小。只需要回答、查询、分析、出方案或给建议时，自己做，直接答。",

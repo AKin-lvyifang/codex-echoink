@@ -83,7 +83,7 @@ async function vaultSearchRecall(root: string): Promise<void> {
     cliCalls.push([...argv]); const command = argv[0];
     let output: string;
     if (command === "vault") output = root;
-    else if (command === "help") output = "search\nsearch:context\nread";
+    else if (command === "help") output = ["search","search:context","read"].map(name => "  " + name + "  Fixture\n    query=<text> - Query\n    path=<path> - Path\n    limit=<n> - Limit\n    format=text|json - Format\n    total - Count").join("\n");
     else if (command === "read") output = await fs.readFile(path.join(root, argv.find(value => value.startsWith("path="))!.slice(5)), "utf8");
     else {
       duringCli?.();
@@ -116,7 +116,9 @@ async function vaultSearchRecall(root: string): Promise<void> {
       const result = await cli({ command, query: "SCOPED_TOKEN", format: "json", limit: 20 });
       assert.equal(result.isError, false, `${command}: ${JSON.stringify(result.value)}`); assert(!JSON.stringify(result.value).includes(secret)); assert(!result.value.output.includes("Inbox/"));
       assert(result.value.output.includes("Notes/public.md")); assert(result.value.output.includes("Projects/project.md"));
-      assert(cliCalls.at(-1)?.some(argument => argument.startsWith("query=") && argument.includes("-path:/^")), "official query excludes candidates before its result cap");
+      const query = cliCalls.at(-1)?.find(argument => argument.startsWith("query=")) ?? "";
+      assert.ok(query.includes("-path:/^"), "official query excludes candidates before its result cap");
+      assert.ok(query.includes(String.raw`Inbox\/0\.md`), "path regex reaches the CLI with one escape per separator");
     }
     assert((await cli({ command: "read", path: "Inbox/0.md" })).value.output.includes(secret));
     malformed = true;

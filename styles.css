@@ -1983,10 +1983,6 @@ button.codex-context-meter[aria-expanded="true"] {
   color: var(--text-normal);
 }
 
-:is(.codex-container, .codex-context-panel, .echoink-mobile, .echoink-iphone, .echoink-ipad) button.codex-context-meter[aria-expanded="true"] {
-  background: var(--background-modifier-hover);
-}
-
 button.codex-context-meter:focus-visible,
 .codex-context-panel:focus-visible {
   outline: 2px solid var(--interactive-accent);
@@ -28425,8 +28421,9 @@ body .echoink-run-report-modal .echoink-run-report-actions .echoink-origin-contr
 .echoink-agent-tasks { container-type: inline-size; --interactive-accent: var(--echoink-theme-accent); --text-on-accent: var(--echoink-theme-on-accent); }
 .echoink-agent-tasks [hidden][hidden][hidden][hidden][hidden][hidden][hidden][hidden] { display: none; }
 .echoink-agent-tasks > .codex-header { display: none; }
-.echoink-agent-tasks :is(button, input, textarea, select):is(:focus, :focus-visible) { outline: none; box-shadow: none; }
-.echoink-agent-tasks button:focus-visible { background: var(--background-modifier-hover); }
+.echoink-agent-tasks :is(button, input, textarea, select):is(:focus, :focus-visible) { box-shadow: none; }
+.echoink-agent-tasks :is(button, input, textarea, select):is(:focus, :focus-visible):where(:not(.codex-context-meter)) { outline: none; }
+.echoink-agent-tasks button:focus-visible:where(:not(.codex-context-meter)) { background: var(--background-modifier-hover); }
 .echoink-agent-tasks :is(button.is-primary, button.is-approve, .codex-composer-send-button):focus-visible { color: var(--text-normal); }
 .echoink-agent-tasks .codex-input-wrap:focus-within { border-color: color-mix(in srgb, var(--background-modifier-border) 72%, transparent); }
 .echoink-agent-roster { display: flex; flex: 0 0 auto; align-items: center; padding: 8px 10px; gap: 2px; overflow-x: auto; border-bottom: 1px solid var(--background-modifier-border); }

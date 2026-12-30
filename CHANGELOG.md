@@ -1,5 +1,55 @@
 # Changelog
 
+## 2.10.7 - 2026-12-29
+<!-- release-type: feat -->
+### 2.10.7 · Agent 帮你操作 Obsidian
+
+![EchoInk 2.10.7 Agent 帮你操作 Obsidian](https://raw.githubusercontent.com/AKin-lvyifang/codex-echoink/2.10.7/assets/releases/echoink-agent-2.10.7-release.png)
+
+### 中文
+
+类型：新功能
+
+#### 更新内容
+
+- **查书签、改笔记、勾待办，直接跟 Agent 说。** 电脑端的 Agent 现在能用本机 Obsidian 支持的大部分命令。你可以让它给笔记改名、移动到指定文件夹，或把「阶段」改成「已完成」。装好并启用支持命令行的 Excalidraw 插件后，还能让它帮你画图。
+- **查询直接执行，修改前先确认。** 你可以在确认卡上核对要改什么。删除或覆盖文件，必须由你本人批准。
+- 恢复笔记历史版本、插入模板后，Agent 能正确告诉你是否成功。查看打开的标签页时，不再带出私有笔记的标题。
+- 修复了总助按文件类型查找时可能报错的问题。找不到文件或文件夹时，会提示你核对路径。只是打个招呼或感叹一句时，总助也不容易误用工具了。
+- 修复了收起侧栏或把对话移到新窗口后，上下文用量弹窗可能关不掉的问题。点开弹窗时，圆环下方的灰底也去掉了。
+
+#### 如何使用
+
+1. **仅限电脑端。** 使用 1.12.7 或更新版本的 Obsidian 安装程序，在 Obsidian「设置 → 通用 → 高级」中开启「命令行界面」。能用哪些命令，取决于本机 Obsidian 版本和已启用的插件。
+2. 在 EchoInk 对话里说“列出我的书签”，或“把《旅行清单》里的订酒店勾为完成”。要改笔记时，在可写的对话里核对目标和内容，再点「批准」。
+
+#### 下载与升级
+
+在 Obsidian 的第三方插件页检查更新。手动升级时，从本页下载 `main.js`、`manifest.json` 和 `styles.css`，替换插件目录里的同名文件，保留 `data.json`。EchoInk 需要 Obsidian 1.11.4 或更新版本。
+
+### English
+
+**2.10.7 · Your agent can run Obsidian commands for you**
+
+Type: New
+
+#### What's new
+
+- **Ask your agent to list bookmarks, edit notes or check off tasks.** On desktop, agents can now use most commands available in your copy of Obsidian. Try renaming a note, moving it to a folder or setting its Status property to Done. With a CLI-compatible version of the Excalidraw plugin installed and enabled, you can also ask your agent to create drawings.
+- **Queries run immediately. Changes require approval.** Review the proposed changes on the approval card. Only you can approve deleting or overwriting a file.
+- Agents now report the outcome correctly after restoring a note from local history or inserting a template. Lists of open tabs no longer reveal private note titles.
+- Fixed a problem that could cause the assistant to fail when looking up files by type. If a file or folder is missing, you’ll see a prompt to check the path. The assistant is also less likely to run a tool when you’re just saying hello or reacting to a reply.
+- Fixed a context usage popover that could get stuck after you collapsed the sidebar or moved a chat to another window. Opening the popover no longer adds a gray background to the ring.
+
+#### How to use
+
+1. **Desktop only.** Use Obsidian installer version 1.12.7 or later. In Obsidian, go to **Settings → General → Advanced** and enable **Command line interface**. Available commands depend on your Obsidian version and enabled plugins.
+2. In EchoInk, try “List my bookmarks” or “Check off Book a hotel in my Travel checklist note.” To make changes, use a chat with write access, review the target and the proposed change, then select **Approve**.
+
+#### Download and upgrade
+
+Check for updates in Obsidian’s Community plugins settings. To upgrade manually, download `main.js`, `manifest.json` and `styles.css` from this release and replace the matching files in your plugin folder. Keep `data.json`. EchoInk requires Obsidian 1.11.4 or later.
+
 ## 2.10.6 - 2026-12-25
 <!-- release-type: feat -->
 ### 2.10.6 · 总助能办小事，也会帮你招人

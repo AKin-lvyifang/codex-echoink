@@ -31,6 +31,7 @@ import {
 import type { PermissionMode, ReasoningEffort, UiMode } from "../../types/app-server";
 import { knowledgeCommandQueryForInput } from "../../knowledge-base/commands";
 import { contextUsageView } from "../../core/mapping";
+import { keepsContextPopoverOpen } from "../composer-menu";
 import { composerStateForRuntimeState, type ComposerPrimaryActionState } from "../composer-state";
 import { RuntimeTurnQueue } from "../turn-queue";
 import { setKnowledgeCommandMenuOpen } from "../knowledge-command-menu";
@@ -279,7 +280,6 @@ export function renderToolbar(host: CodexComposerHost): void {
   const input = JSON.stringify({ ...toolbarState, session: { id: session.id } });
   const cached = composerToolbarInputs.get(host.toolbarEl);
   const unchanged = cached?.input === input && cached.session === session;
-  if (!unchanged) disposeContextPopover(host);
   const previousModelAnchor = host.toolbarEl.querySelector<HTMLElement>(".codex-model-summary-button");
   const refs = unchanged ? cached.refs : renderComposerToolbar(
     host.toolbarEl,
@@ -334,7 +334,7 @@ export function renderToolbar(host: CodexComposerHost): void {
   host.resourcePanelAnchorEl = refs.addButtonEl!;
   host.resourcePanelAnchorEl.setAttribute("aria-expanded", String(host.resourcePanelOpen));
   host.contextRingEl = refs.contextRingEl!;
-  syncContextPopover(host, session.contextLedger);
+  if (host.contextPanelOpen) syncContextPopover(host, session.contextLedger);
   renderComposerResourcePanel(
     host.resourcePanelEl,
     {
@@ -1340,15 +1340,7 @@ export function updateContextForSession(host: CodexComposerHost, session: Stored
   attachNativeTooltip(host.contextEl, tooltip);
   host.contextEl.toggleClass("is-empty", view.percent === null);
   host.contextEl.toggleClass("is-warning", (view.percent ?? 0) >= 80);
-  if (host.contextPanelOpen && host.contextPanelEl) {
-    renderContextPanel(
-      host.contextPanelEl,
-      session.contextLedger,
-      () => closeContextPopover(host, true),
-      host.plugin.settings.settingsLanguage
-    );
-    host.contextPanelReposition?.();
-  }
+  if (host.contextPanelEl) syncContextPopover(host, session.contextLedger);
 }
 
 function formatContextValue(tokens: number): string {
@@ -1357,17 +1349,37 @@ function formatContextValue(tokens: number): string {
   return String(tokens);
 }
 
+const contextPanelInputs = new WeakMap<HTMLElement, { ledger: StoredSession["contextLedger"]; language: string }>();
+
 function syncContextPopover(
   host: CodexComposerHost,
   ledger: StoredSession["contextLedger"]
 ): void {
-  if (!host.contextPanelOpen) {
-    host.contextPanelOpen = false;
-    host.contextEl.setAttribute("aria-expanded", "false");
+  const doc = host.contextEl.ownerDocument;
+  if (host.contextPanelEl && host.contextPanelEl.ownerDocument !== doc) {
+    closeContextPopover(host, false);
     return;
   }
+  const panel = host.contextPanelEl ?? createContextPopover(host, doc);
+  const reanchor = host.contextEl.getAttribute("aria-controls") !== panel.id;
+  if (reanchor) {
+    host.contextEl.setAttribute("aria-expanded", "true");
+    host.contextEl.setAttribute("aria-controls", panel.id);
+  }
 
-  const doc = host.contextEl.ownerDocument;
+  // Keep the close button mounted if a toolbar refresh lands mid-click.
+  const language = host.plugin.settings.settingsLanguage;
+  const previous = contextPanelInputs.get(panel);
+  const changed = !previous || previous.ledger !== ledger || previous.language !== language;
+  if (changed) {
+    panel.setAttribute("aria-label", conversationUiText(language, "上下文用量明细", "Context usage details"));
+    renderContextPanel(panel, ledger, () => closeContextPopover(host, true), language);
+    contextPanelInputs.set(panel, { ledger, language });
+  }
+  if (reanchor || changed) host.contextPanelReposition?.();
+}
+
+function createContextPopover(host: CodexComposerHost, doc: Document): HTMLElement {
   const win = doc.defaultView ?? window;
   const panelId = `codex-context-popover-${++contextPopoverId}`;
   const panel = doc.body.createDiv({
@@ -1375,26 +1387,17 @@ function syncContextPopover(
     attr: {
       id: panelId,
       role: "dialog",
-      "aria-label": conversationUiText(host.plugin.settings.settingsLanguage, "上下文用量明细", "Context usage details"),
       tabindex: "-1"
     }
   });
   host.contextPanelEl = panel;
-  host.contextEl.setAttribute("aria-expanded", "true");
-  host.contextEl.setAttribute("aria-controls", panelId);
-  renderContextPanel(
-    panel,
-    ledger,
-    () => closeContextPopover(host, true),
-    host.plugin.settings.settingsLanguage
-  );
 
   const reposition = () => {
-    if (!host.contextEl.isConnected || !panel.isConnected) {
+    const anchorRect = host.contextEl.getBoundingClientRect();
+    if (host.contextEl.ownerDocument !== doc || !anchorRect.width || !anchorRect.height || !panel.isConnected) {
       closeContextPopover(host, false);
       return;
     }
-    const anchorRect = host.contextEl.getBoundingClientRect();
     const panelRect = panel.getBoundingClientRect();
     const placement = positionAnchoredMenu(
       anchorRect,
@@ -1416,8 +1419,8 @@ function syncContextPopover(
   const abortController = new AbortController();
   const eventOptions = { signal: abortController.signal };
   doc.addEventListener("pointerdown", (event) => {
-    const target = event.target instanceof Node ? event.target : null;
-    if (!target || panel.contains(target) || host.contextEl.contains(target)) return;
+    const target = event.target as Node | null;
+    if (!target || keepsContextPopoverOpen(panel, target) || host.contextEl.contains(target)) return;
     closeContextPopover(host, false);
   }, eventOptions);
   doc.addEventListener("keydown", (event) => {
@@ -1429,14 +1432,13 @@ function syncContextPopover(
   doc.addEventListener("scroll", reposition, { capture: true, signal: abortController.signal });
   win.addEventListener("resize", reposition, eventOptions);
   host.contextPanelCleanup = () => abortController.abort();
-  reposition();
+  return panel;
 }
 
 function closeContextPopover(host: CodexComposerHost, restoreFocus: boolean): void {
   if (!host.contextPanelOpen && !host.contextPanelEl) return;
   host.contextPanelOpen = false;
   disposeContextPopover(host);
-  host.contextEl?.setAttribute("aria-expanded", "false");
   if (restoreFocus) host.contextEl?.focus();
 }
 
@@ -1446,6 +1448,7 @@ export function disposeContextPopover(host: CodexComposerHost): void {
   host.contextPanelReposition = null;
   host.contextPanelEl?.remove();
   host.contextPanelEl = null;
+  host.contextEl?.setAttribute("aria-expanded", "false");
   host.contextEl?.removeAttribute("aria-controls");
 }
 
