@@ -11,6 +11,7 @@ import { FileConversationCatalog } from "../harness/pi-native/file-conversation-
 import { FileProductRunStore } from "../harness/pi-native/file-product-run-store";
 import { createDurablePiSession, persistPiActiveLeaf, assertPiSessionPreAssistantDurable, PiSessionDurabilityError } from "../harness/pi-native/pi-session-durability";
 import { collectDesktopRunReport } from "../run-reports/desktop-collector";
+import type { KnowledgeMaintenanceRecord } from "../knowledge-base/maintenance-record";
 import { collectMobileRunReport } from "../run-reports/mobile-collector";
 import { configuredReportSecrets, describeSnapshot, reportWithoutConversation, freezeReport, redactReportValue, RUN_REPORT_LIMIT, type RunReport } from "../run-reports/report";
 import { RunErrorRecorder } from "../run-reports/recent-errors";
@@ -136,6 +137,33 @@ export async function runReportTests(document: Document): Promise<void> {
       await appendFile(opened.sessionFile, '{"invalid":');
       const corrupted = await collectDesktopRunReport({ catalog, productRuns, conversationId: "session", environment, recentErrors: [] });
       assert.equal(corrupted.entries.length, collected.entries.length); assert.match(corrupted.missing.join(), /jsonl_corrupted_after_line_/u); assert.equal(corrupted.diagnostics.length, 8);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+  await test("interrupted upgrade reports only the matching stages, counts and safe codes", async () => {
+    const root = await realpath(await mkdtemp(path.join(tmpdir(), "echoink-upgrade-report-")));
+    try {
+      const catalog = new FileConversationCatalog({ storageRootPath: root, vaultId: "test-vault" }); await catalog.initialize();
+      const productRuns = new FileProductRunStore({ storageRootPath: root, vaultId: catalog.vaultId, catalog }); await productRuns.initialize();
+      const conversationId = "knowledge-upgrade-target", now = Date.now();
+      await catalog.upsert({ conversationId, piSessionId: "test-session", vaultId: catalog.vaultId, title: "优化记忆",
+        status: "active", defaultMemoryMode: "no_memory", createdAt: now, updatedAt: now, taskStatus: "interrupted" });
+      const record = { originConversationId: conversationId, progress: { stage: "finalize", currentPath: "Wiki/private.md",
+        failures: [{ key: "upgrade", message: "记忆标题甲，原文乙" }] },
+        upgrade: { phase: "write", skipped: { "Wiki/private.md": "笔记标题丙" },
+          plan: { purpose: "optimize-memory", wikiItems: [{ title: "笔记标题丙", content: "笔记正文丁" }] },
+          optimizationFailures: [{ stage: "wiki_generate", code: "invalid_output", count: 1 },
+            { stage: "memory_write", code: "EPERM", count: 2 }, { stage: "memory_write", code: "记忆标题甲", count: 1 }] }
+      } as unknown as KnowledgeMaintenanceRecord;
+      const input = { catalog, productRuns, conversationId, environment, recentErrors: [],
+        readMaintenanceRecords: async () => [{ ...record, originConversationId: "knowledge-upgrade-other",
+          upgrade: { ...record.upgrade!, optimizationFailures: [{ stage: "wiki_write" as const, code: "EBUSY" as const, count: 1 }] } }, record] };
+      const report = freezeReport(await collectDesktopRunReport(input));
+      assert.match(report.body, /wiki_generate.*invalid_output.*memory_write.*EPERM.*"count":2/u);
+      assert.doesNotMatch(report.body, /private\.md|记忆标题甲|原文乙|笔记标题丙|笔记正文丁|EBUSY|error_text_not_persisted/u);
+      delete record.upgrade!.optimizationFailures;
+      const legacy = await collectDesktopRunReport(input);
+      assert.ok(legacy.missing.includes("error_text_not_persisted"));
+      assert.doesNotMatch(freezeReport(legacy).body, /private\.md|记忆标题甲|原文乙|笔记标题丙|笔记正文丁/u);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
   await test("mobile collector includes runs, operations, interruption, tool results and restart evidence", () => {

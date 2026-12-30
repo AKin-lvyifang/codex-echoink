@@ -7,6 +7,8 @@ import { installMockObsidianDom } from "./obsidian-dom";
 import { runCustomToolCallingRuntimeTests } from "./pi-native/pi-native-conversation-runtime";
 import { runProviderModelDiscoveryRegression } from "./provider-model-discovery-behavior";
 import { runSettingsSaveResilienceTests } from "./settings-save-resilience";
+import { withPersonalMemoryFixture } from "./personal-memory-fixture";
+import { createPersonalMemoryOptimization } from "../plugin/personal-memory-optimization";
 import { emptyWorkspaceResourceSnapshot } from "../core/workspace-resources";
 import { emptyKnowledgeFolderBindings } from "../knowledge-base/folder-bindings";
 import { PiTurnInteractionBroker } from "../plugin/pi-turn-interaction-broker";
@@ -1028,6 +1030,31 @@ async function assertProviderTextGenerationCompletionContract(): Promise<void> {
   assert.equal(capturedRequest?.model.contextWindow, 96_000);
   assert.equal(capturedRequest?.model.maxTokens, 12_000);
   assert.equal(capturedRequest?.options.maxTokens, 4_000);
+
+  for (const [errorMessage, generationCode] of [
+    ["401 Unauthorized", "provider_auth_failed"], ['402 {"error":"POINTS_INSUFFICIENT"}', "POINTS_INSUFFICIENT"],
+    ["429 insufficient_quota", "provider_quota_exhausted"], ["429 Too many requests", "provider_rate_limited"],
+    ["fetch failed", "provider_network_error"], ["request timed out", "provider_request_timeout"]
+  ]) {
+    nextResult = async () => ({ ...providerTextMessage("error", ""), errorMessage });
+    await assert.rejects(service.generateText(input), error =>
+      (error as { generationCode?: string }).generationCode === generationCode);
+  }
+  console.log("PASS background generation distinguishes auth, points, balance, rate limit, network, timeout");
+  await withPersonalMemoryFixture(async f => {
+    for (const title of ["甲", "乙", "丙"]) await f.repository.write({ operation: "create", kind: "fact", title,
+      content: title + "的内容", basis: "explicit", recallWhen: title }, f.runtime({ userEntryId: title }));
+    const optimization = createPersonalMemoryOptimization({ repository: () => f.repository, canOptimize: () => true,
+      generate: (systemPrompt, userPrompt, signal) => service.generateText({ ...input, systemPrompt, userPrompt, signal }) });
+    for (const [errorMessage, reason] of [["401 Unauthorized", /API Key.*继续/u], ['402 {"error":"POINTS_INSUFFICIENT"}', /点数不足.*继续/u]] as const) {
+      let requests = 0;
+      nextResult = async () => { requests++; return { ...providerTextMessage("error", ""), errorMessage }; };
+      await assert.rejects(optimization.run("blocked", new AbortController().signal), reason);
+      assert.equal(requests, 1);
+      assert.equal(optimization.pending(), 3);
+    }
+    console.log("PASS 3 memories via provider dispatcher: 401 and insufficient points each stopped after 1 request");
+  }, { watchExternalChanges: false });
 
   nextResult = async () => ({ ...providerTextMessage("error", ""), errorMessage: "429 Too many requests" });
   await assert.rejects(service.generateText({ ...input, reportRateLimit: true }), error => (error as { code?: string }).code === "provider_rate_limited");

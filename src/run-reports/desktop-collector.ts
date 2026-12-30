@@ -2,11 +2,14 @@ import type { FileConversationCatalog } from "../harness/pi-native/file-conversa
 import type { FileProductRunStore } from "../harness/pi-native/file-product-run-store";
 import { inspectPiSessionJsonl, readPiActiveLeafCheckpoint } from "../harness/pi-native/pi-session-durability";
 import type { RunReport } from "./report";
+import type { KnowledgeMaintenanceRecord } from "../knowledge-base/maintenance-record";
+import { OPTIMIZATION_CODES, OPTIMIZATION_STAGES } from "../knowledge-base/maintenance-upgrade-contract";
 
 /** No AgentSession, activation, initialization, repair or recovery calls. */
 export async function collectDesktopRunReport(input: {
   catalog: FileConversationCatalog; productRuns: FileProductRunStore; conversationId: string;
   environment: RunReport["environment"]; recentErrors: unknown[];
+  readMaintenanceRecords?(): Promise<KnowledgeMaintenanceRecord[]>;
 }): Promise<RunReport> {
   const report: RunReport = { format: "echoink-run-report", formatVersion: 1, createdAt: new Date().toISOString(), description: "", contact: "",
     environment: input.environment, conversation: { id: input.conversationId, title: "", agent: "", provider: "", model: "", catalogStatus: "active", activeLeafId: null },
@@ -20,6 +23,27 @@ export async function collectDesktopRunReport(input: {
     if (!runs.length) report.missing.push("runs_not_persisted");
   } catch (error) { gap("runs_unavailable", error); }
   try { report.diagnostics = await input.catalog.diagnostics(input.conversationId); } catch (error) { gap("diagnostics_unavailable", error); }
+  let upgradeFailure = false;
+  if (input.conversationId.startsWith("knowledge-upgrade-") && input.readMaintenanceRecords) {
+    try {
+      const record = (await input.readMaintenanceRecords()).find(item => item.upgrade && item.originConversationId === input.conversationId);
+      if (record?.upgrade) {
+        const { upgrade, progress } = record;
+        // Neither the skipped keys (paths) nor the display errors (memory titles) are report data.
+        const failures = (upgrade.optimizationFailures ?? [])
+          .filter(item => OPTIMIZATION_STAGES.includes(item.stage) && OPTIMIZATION_CODES.includes(item.code)
+            && Number.isSafeInteger(item.count) && item.count > 0)
+          .map(({ stage, code, count }) => ({ stage, code, count }));
+        upgradeFailure = failures.length > 0;
+        report.diagnostics.push({
+          kind: "knowledge-upgrade",
+          purpose: upgrade.plan.purpose === "optimize-memory" || upgrade.plan.purpose === "checkup" ? upgrade.plan.purpose : "upgrade",
+          stage: progress && ["scan", "decompose", "plan", "write", "finalize"].includes(progress.stage) ? progress.stage : undefined,
+          skippedCount: Object.keys(upgrade.skipped).length, progressFailureCount: progress?.failures.length ?? 0, failures
+        });
+      }
+    } catch { report.missing.push("upgrade_diagnostics_unavailable"); }
+  }
   if (catalog.sessionFile) {
     try {
       const inspected = inspectPiSessionJsonl({ sessionRoot: input.catalog.sessionRootPath, sessionFile: catalog.sessionFile });
@@ -55,6 +79,6 @@ export async function collectDesktopRunReport(input: {
     const interruption = run.interruption as { detail?: string; reason?: string };
     return !!interruption.detail?.trim() || !!interruption.reason && !["process_unknown", "run_failed", "watchdog"].includes(interruption.reason);
   });
-  if (catalog.taskStatus === "interrupted" && !relevantErrors && !persistedDetails) report.missing.push("error_text_not_persisted");
+  if (catalog.taskStatus === "interrupted" && !relevantErrors && !persistedDetails && !upgradeFailure) report.missing.push("error_text_not_persisted");
   return report;
 }

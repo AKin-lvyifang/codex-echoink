@@ -120,7 +120,8 @@ export function projectMaintenanceActivity(record: Readonly<KnowledgeMaintenance
     const cancelled = record.cancelled === true;
     const completed = upgrade.phase === "completed" && !cancelled, stage = progress?.stage ?? "scan", index = MAINTENANCE_ACTIVITY_STAGES.indexOf(stage);
     const optimizing = upgrade.plan.purpose === "optimize-memory";
-    const classified = optimizing ? writes.length : Object.keys(upgrade.classifications).length;
+    const noWrite = optimizing ? upgrade.insufficientWiki?.length ?? 0 : 0;
+    const classified = optimizing ? writes.length + noWrite : Object.keys(upgrade.classifications).length;
     const writeTotal = upgrade.plan.sourceItems.length + counts.wikiTotal + (upgrade.plan.counts.memoryCount ?? 0);
     return { kind: "maintenance", taskKind: "upgrade", ...(optimizing ? { optimizing: true as const } : {}), ...(upgrade.plan.purpose === "checkup" ? { checkup: true as const, followupCount: upgrade.plan.followups?.length ?? 0 } : {}), id: record.recordId, originConversationId: record.originConversationId,
       ...(cancelled ? { cancelled: true as const } : {}),
@@ -128,7 +129,7 @@ export function projectMaintenanceActivity(record: Readonly<KnowledgeMaintenance
       batch: { index: 1, total: 1 }, stage, status: cancelled ? "partial" : completed ? "completed" : progress?.status ?? "interrupted",
       steps: MAINTENANCE_ACTIVITY_STAGES.map((step, i) => {
         const total = step === "decompose" ? counts.wikiTotal : step === "write" ? writeTotal : 1;
-        const count = step === "decompose" ? classified : step === "write" ? done.length + (upgrade.memoryCompleted ?? 0) : completed || i < index ? 1 : 0;
+        const count = step === "decompose" ? classified : step === "write" ? done.length + noWrite + (upgrade.memoryCompleted ?? 0) : completed || i < index ? 1 : 0;
         const settled = completed || i < index && (!cancelled || count >= total);
         return { stage: step, completed: count, total, state: settled ? "completed" : i === index && !cancelled ? "running" : "pending" };
       }),

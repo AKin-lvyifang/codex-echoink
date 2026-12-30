@@ -136,8 +136,28 @@ export interface MaintenanceUpgradeWrite {
   done?: boolean;
   readbackRevision?: string;
 }
+/** Only these machine-readable values may leave the local maintenance record. */
+export const OPTIMIZATION_STAGES = ["wiki_read", "wiki_generate", "wiki_write", "memory_generate", "memory_write"] as const;
+export const OPTIMIZATION_CODES = [
+  "provider_not_configured", "provider_api_key_missing", "provider_auth_failed", "provider_oauth_missing",
+  "provider_oauth_relogin_required", "provider_account_login_required", "provider_network_error",
+  "provider_quota_exhausted", "POINTS_INSUFFICIENT", "provider_rate_limited", "provider_request_timeout",
+  "provider_output_limit_reached", "provider_text_generation_failed", "invalid_output", "permission_changed",
+  "revision_conflict", "version_conflict", "read_failed", "write_failed", "io_error", "not_found",
+  "EPERM", "EBUSY", "ENOENT", "EACCES", "ENOSPC"
+] as const;
+export type OptimizationCode = typeof OPTIMIZATION_CODES[number];
+export interface OptimizationFailure {
+  stage: typeof OPTIMIZATION_STAGES[number];
+  code: OptimizationCode;
+  count: number;
+}
+
 /** Stored only within the existing KnowledgeMaintenanceRecord. */
 export interface MaintenanceUpgradeState {
+  /** Pages with no supported addition. Unlike preserved, excludes user edits. */
+  insufficientWiki?: string[];
+  optimizationFailures?: OptimizationFailure[];
   memoryCompleted?: number;
   repairOperations?: Record<string, { done: boolean }>;
   version: 1;

@@ -1,6 +1,7 @@
 export const PDF_READING_NAME = "PDF 精读 · 提取";
 export interface PdfReadingSettings { enabled: boolean; mineruToken: string; engine: "local" | "mineru"; translationLanguage: string; originalDirectory?: string }
-export interface PdfPage { number: number; markdown: string }
+/** Only local extraction knows whether text existed before adding the page image and placeholder. */
+export interface PdfPage { number: number; markdown: string; hasText?: boolean }
 export interface PdfImage { path: string; bytes: Uint8Array }
 export interface PdfExtraction { pages: PdfPage[]; images: PdfImage[]; warnings: string[]; engine: "local" | "mineru" }
 export interface PdfOptions { engine: "local" | "mineru"; reading: boolean; translation: boolean; translationLanguage?: string; wiki: boolean; summary?: boolean }

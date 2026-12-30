@@ -17,6 +17,7 @@ import type { GenerationSourceAssessment } from "../../generation/sources";
 import type { GenerationRuntimePort, GenerationStage, GenerationExecutionIdentity } from "../../generation/runtime";
 import { freezePdfTaskRequest, pdfTaskRequestFromEntries } from "../../pdf-reading/task-context";
 import type { PdfTaskRequest } from "../../pdf-reading/types";
+import { PdfEnhancedExtractionError } from "../../pdf-reading/delivery";
 import { normalizeEnglishDiarySourcePath, englishDiaryTaskContextFromEntries, type EnglishDiaryTaskContext } from "../../english-diary/task-context";
 import type { TaskInterruptionReason, TaskInterruptionRecord, TaskResumeContext } from "../../agents/task-resume";
 import { assertPiSubmissionActive } from "./pi-submission-lifecycle";
@@ -289,6 +290,7 @@ export interface PiNativeAgentSessionFactoryInput {
   currentSelectionAnnotationTurnContext?(): readonly SelectionAnnotation[];
   currentNoteMentionTurnContext?(): Readonly<PiNativeNoteMentionTurnContext> | null;
   currentDocumentTurnContext?(): Readonly<PiNativeDocumentTurnContext> | null;
+  clearPdfMaintenanceSources?(): void;
   bindPdfMaintenanceSources?(paths: readonly string[]): void;
   consumePdfDocument?(attachmentId: string, sha256: string): Readonly<{ conversationId: string; userEntryId: string }> | null;
   currentTaskPlanTurnContext(): Readonly<PiNativeTaskPlanTurnContext> | null;
@@ -819,6 +821,7 @@ interface ActiveProductRun {
   generation?: { request: GenerationRequest; assessment?: GenerationSourceAssessment; attempt?: GenerationAttempt; inputBudget?: number; stage?: GenerationStage; previousAutoCompaction?: boolean; durable?: boolean; pendingEntries: { customType: string; data: unknown }[] };
   pdfTaskRequest?: Readonly<PdfTaskRequest>;
   pdfDeliveryJobs?: Set<string>;
+  pdfSourcesUnavailable?: boolean;
   englishDiarySourcePath?: string;
   workbenchSource?: Readonly<WorkbenchTaskSource>;
   resumeContext?: TaskResumeContext;
@@ -3346,7 +3349,7 @@ export class PiNativeConversationRuntime {
       },
       currentMaintenanceCommand: async ({ activateMaintenance = false } = {}) => {
         const active = holder.active, run = active?.currentRun;
-        if (!active || !run) throw new Error(MAINTENANCE_SCOPE_REQUIRED_MESSAGE);
+        if (!active || !run || run.pdfSourcesUnavailable) throw new Error(MAINTENANCE_SCOPE_REQUIRED_MESSAGE);
         await this.options.assertAgentActionAllowed?.({ catalog: holder.active?.catalog ?? catalog, action: "knowledge-write", access: { permission: run.permission, mode: run.mode, memoryMode: run.memoryMode } });
         if (run.knowledgeWorkflow?.kind === "maintain") return run.knowledgeWorkflow.command;
         if (!run.maintenanceCommand) {
@@ -3464,9 +3467,21 @@ export class PiNativeConversationRuntime {
           ? Object.freeze({ noteMentions })
           : null;
       },
+      clearPdfMaintenanceSources: () => {
+        const run = holder.active?.currentRun;
+        if (!run) return;
+        // No fallback to an earlier PDF, a cached command, or an inferred maintenance scope.
+        run.pdfSourcesUnavailable = true;
+        delete run.maintenanceScope;
+        delete run.maintenanceCommand;
+      },
       bindPdfMaintenanceSources: (paths) => {
         const run = holder.active?.currentRun;
         if (!run || !paths.length || paths.length > 20) throw new Error("PDF maintenance scope unavailable");
+        const active = run.knowledgeWorkflow?.kind === "maintain" ? run.knowledgeWorkflow.command : undefined;
+        run.pdfSourcesUnavailable = !!active && !sameMaintenancePaths(maintenanceScopePaths(active.scope), paths);
+        if (run.pdfSourcesUnavailable) return;
+        if (run.maintenanceCommand && !sameMaintenancePaths(maintenanceScopePaths(run.maintenanceCommand.scope), paths)) delete run.maintenanceCommand;
         run.maintenanceScope = { mode: "batch", sourcePaths: [...new Set(paths)] };
       },
       consumePdfDocument: (attachmentId, sha256) => {
@@ -4412,8 +4427,15 @@ export class PiNativeConversationRuntime {
           return envelope?.status === "noop" && Array.isArray(details?.processedSourcePaths) ? details.processedSourcePaths.filter((value): value is string => typeof value === "string") : [];
         });
         try {
-          if (execution.pdfTaskRequest) await this.options.verifyPdfTaskDelivery(execution.pdfTaskRequest, noNewSourcePaths);
-          for (const jobId of execution.pdfDeliveryJobs ?? []) if (jobId !== execution.pdfTaskRequest?.jobId) await this.options.verifyPdfTaskDelivery(jobId, noNewSourcePaths);
+          const failures: unknown[] = [];
+          const targets: (Readonly<PdfTaskRequest> | string)[] = execution.pdfTaskRequest ? [execution.pdfTaskRequest] : [];
+          for (const jobId of execution.pdfDeliveryJobs ?? []) if (jobId !== execution.pdfTaskRequest?.jobId) targets.push(jobId);
+          for (const target of targets) {
+            try { await this.options.verifyPdfTaskDelivery(target, noNewSourcePaths); }
+            catch (error) { failures.push(error); }
+          }
+          // A missing earlier Wiki must not hide the subsequent enhanced extraction failure.
+          if (failures.length) throw failures.find(error => error instanceof PdfEnhancedExtractionError) ?? failures[0];
         } catch (error) {
           // Missing selected outputs are an ordinary failed task, not a broken settlement.
           // Persist a terminal run so explicit recovery can continue it normally.

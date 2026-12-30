@@ -1,14 +1,22 @@
 import { withPersonalMemoryFixture } from "./personal-memory-fixture";
 import { createPersonalMemoryOptimization } from "../plugin/personal-memory-optimization";
 import assert from "node:assert/strict";
+import { mock } from "node:test";
+import { Platform } from "obsidian";
+import { getDesktopFsPromises } from "../platform/desktop-filesystem";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { KnowledgeUpgradeService, createProductionKnowledgeUpgradeService, type KnowledgeUpgradeHost } from "../plugin/knowledge-upgrade-service";
 import { emptyKnowledgeFolderBindings, registerKnowledgeFolderBindings, registerKnowledgePrivateRoot, knowledgePathRole } from "../knowledge-base/root-paths";
 import { projectMaintenanceActivity, maintenanceCompletionText, maintenanceTaskStateLabel, maintenanceTaskStatus } from "../knowledge-base/maintenance-activity";
+import { appendGeneratedWikiUsage } from "../knowledge-base/maintenance-memory-optimization";
 import { FileApprovalTicketStore } from "../harness/pi-native/tool-authorization";
 import { FileDomainReceiptStore } from "../harness/pi-native/domain-receipt-store";
+import { FileConversationCatalog } from "../harness/pi-native/file-conversation-catalog";
+import { FileProductRunStore } from "../harness/pi-native/file-product-run-store";
+import { collectDesktopRunReport } from "../run-reports/desktop-collector";
+import { freezeReport } from "../run-reports/report";
 import { readPrivateMaintenanceRecords } from "../plugin/pi-knowledge-maintenance-production";
 import type { KnowledgeMaintenanceRecord } from "../knowledge-base/maintenance-record";
 import { nativeJournalFixture } from "./native-journal-fixture";
@@ -178,11 +186,168 @@ export async function runKnowledgeUpgradeServiceTests(root: string): Promise<voi
   }
   await productionDurability(path.join(root, "production"), report);
   await wikiOptimization(path.join(root, "optimization"), report);
-  for (const scenario of ["memory", "both", "resume"] as const) await combinedOptimization(scenario, report);
+  singleMissingWikiUsage();
+  await insufficientWikiUsage(path.join(root, "insufficient"));
+  for (const restart of [false, true]) {
+    for (const edit of ["keep", "remove", "none"] as const) await manifestRollback(edit, restart);
+  }
+  for (const scenario of ["memory", "both", "resume", "reported"] as const) await combinedOptimization(scenario, report);
   await optimizationConflicts(path.join(root, "conflicts"), report);
   await retryChangedUpgrade(path.join(root, "changed-upgrade"));
   report.push("changed-snapshot-model-retry-and-abandon-after-partial-write");
   await fs.writeFile(path.join(root, "service-result.json"), JSON.stringify({ passed: true, scenarios: report }, null, 2));
+}
+
+function singleMissingWikiUsage() {
+  for (const missing of ["何时需要", "何时不需要"] as const) {
+    const existing = missing === "何时需要" ? "何时不需要" : "何时需要";
+    const content = `---\n${existing}: "原值" # 手填注释\n---\n# 会议\n手写正文  \r\n`;
+    const item = { path: "Wiki/会议.md", title: "会议", revision: sha(content), content, missingUsage: [missing] };
+    const expected = content.replace("\n---\n#", `\n${missing}: "本次补写"\n---\n#`);
+    assert.equal(appendGeneratedWikiUsage(item, { [missing]: "本次补写", [existing]: "模型建议" }), expected);
+    assert.equal(appendGeneratedWikiUsage(item, { [missing]: null, [existing]: "模型建议" }), content);
+    assert.throws(() => appendGeneratedWikiUsage(item, { [existing]: "未回答缺项" }));
+    assert.throws(() => appendGeneratedWikiUsage(item, { [missing]: "本次补写", 未知属性: "拒绝" }));
+  }
+  console.log("PASS Wiki single missing key in either direction: both known keys, null, missing and unknown");
+}
+
+async function insufficientWikiUsage(vault: string) {
+  const bindings = emptyKnowledgeFolderBindings();
+  Object.assign(bindings.roles.wiki, { enabled: true, writePath: "Wiki", readPaths: ["Wiki"] });
+  const original = "\uFEFF# 手写内容\r\n保留空格  \n";
+  for (const name of ["blank", "partial", "none", "ok"]) await put(vault, "Wiki/" + name + ".md", original);
+  const records: KnowledgeMaintenanceRecord[] = [], generated: string[] = [], writes: string[] = [];
+  let legacy = false;
+  const host: KnowledgeUpgradeHost = {
+    vaultRoot: vault, bindings: () => bindings, records: async () => structuredClone(records),
+    save: async record => { records[0] = structuredClone(record); },
+    createTask: async () => "knowledge-upgrade-null", taskStatus: async () => {}, changed() {}, notice() {},
+    registerRoots: async () => 0, classify: async () => assert.fail(),
+    generateUsage: async item => {
+      generated.push(item.path);
+      if (item.path === "Wiki/blank.md") return legacy ? { wrong: 1 } : null;
+      if (item.path === "Wiki/none.md") return { 何时需要: null, 何时不需要: null };
+      return { 何时需要: "查资料时", 何时不需要: item.path === "Wiki/partial.md" ? null : "查询时间时" };
+    },
+    write: async write => { writes.push(write.path); await put(vault, write.path, write.content); return { done: true }; },
+  };
+  const open = async () => { const service = new KnowledgeUpgradeService(host); await service.ready; return service; };
+  let service = await open();
+  await service.optimizeMemory();
+  const result = await settle(service);
+  assert.equal(result.status, "completed");
+  assert.equal(result.completed?.wiki, 2);
+  for (const step of projectMaintenanceActivity(records[0])!.steps) assert.equal(step.completed, step.total, step.stage);
+  for (const name of ["blank", "none"]) assert.deepEqual(await fs.readFile(path.join(vault, "Wiki", name + ".md")), Buffer.from(original));
+  const partial = await fs.readFile(path.join(vault, "Wiki/partial.md"), "utf8");
+  assert.match(partial, /何时需要: "查资料时"/u);
+  assert.doesNotMatch(partial, /何时不需要/u);
+  service = await open();
+  assert.equal(service.memoryOptimizationTodo, null);
+  assert.equal((await service.optimizeMemory()).counts.wikiCount, 0);
+  assert.equal(generated.length, 4);
+  assert.equal(writes.length, 2);
+  await put(vault, "Wiki/blank.md", original + "补充内容");
+  service = await open();
+  assert.equal(service.memoryOptimizationTodo?.wiki, 1);
+  console.log("PASS Wiki null and partial null: 2/4 writes, byte preservation, cold rescan +0, edit re-enters");
+
+  // Rebuild a v1 interrupted record with an already committed page and a failed generation.
+  records.length = 0;
+  await put(vault, "Wiki/partial.md", await fs.readFile(path.join(vault, "Wiki/ok.md"), "utf8"));
+  await put(vault, "Wiki/ok.md", original);
+  legacy = true;
+  service = await open();
+  await service.optimizeMemory();
+  assert.equal((await settle(service)).status, "interrupted");
+  assert.ok(records[0].upgrade!.writes["Wiki/ok.md"].done);
+  assert.equal(records[0].upgrade!.optimizationFailures?.[0].stage, "wiki_generate");
+  const upgrade = records[0].upgrade!;
+  delete upgrade.optimizationFailures;
+  delete upgrade.insufficientWiki;
+  upgrade.preserved = [];
+  upgrade.skipped["Wiki/none.md"] = "未能生成有效的使用场景";
+  releaseMaintenancePages(records[0].recordId);
+  generated.length = writes.length = 0;
+  legacy = false;
+  service = await open();
+  await service.resumeUpgrade();
+  assert.equal((await settle(service)).status, "completed");
+  assert.deepEqual(generated.sort(), ["Wiki/blank.md", "Wiki/none.md"]);
+  assert.equal(writes.length, 0);
+  assert.ok(!records[0].upgrade!.optimizationFailures?.length);
+  console.log("PASS legacy v1 interrupted null resumed, completed page not regenerated or rewritten");
+}
+
+async function manifestRollback(edit: "keep" | "remove" | "none", restart: boolean) {
+  await withPersonalMemoryFixture(async f => {
+    let repo = f.repository;
+    const row = (await repo.write({ operation: "create", kind: "fact", title: "用车", basis: "explicit",
+      content: "原始内容", recallWhen: "出差" }, f.runtime())).record!;
+    const file = path.join(repo.layout.root, row.file);
+    const original = await fs.readFile(file, "utf8");
+    const records: KnowledgeMaintenanceRecord[] = [], inputs: string[] = [];
+    const personal = createPersonalMemoryOptimization({ repository: () => repo, canOptimize: () => true,
+      generate: async (_, user) => {
+        inputs.push(JSON.parse(user).content);
+        return JSON.stringify({ recallUnless: inputs.length === 1 ? "代订时" : "自驾时" });
+      } });
+    const host: KnowledgeUpgradeHost = {
+      vaultRoot: f.vaultPath, bindings: emptyKnowledgeFolderBindings, personalMemoryOptimization: personal,
+      records: async () => structuredClone(records), save: async record => { records[0] = structuredClone(record); },
+      createTask: async () => "knowledge-upgrade-locked", taskStatus: async () => {}, changed() {}, notice() {},
+      registerRoots: async () => 0, classify: async () => assert.fail(), write: async () => assert.fail(),
+    };
+    let service = new KnowledgeUpgradeService(host);
+    await service.ready;
+    const disk = getDesktopFsPromises(), rename = disk.rename;
+    const platform = mock.getter(Platform, "isWin", () => true);
+    let attempts = 0, manual = original;
+    const fault = mock.method(disk, "rename", async (from, to) => {
+      if (String(to) !== repo.layout.manifest) return rename(from, to);
+      if (++attempts === 1 && edit !== "none") {
+        const published = await fs.readFile(file, "utf8");
+        assert.match(published, /recall_unless: "代订时"/u);
+        manual = published.replace("原始内容", "用户修改  \r\n第二行  ");
+        if (edit === "remove") manual = manual.replace(/^recall_unless: .*\n/mu, "");
+        await fs.writeFile(file, manual);
+      }
+      throw Object.assign(new Error("manifest locked"), { code: "EBUSY" });
+    });
+    try {
+      await service.optimizeMemory();
+      assert.equal((await settle(service)).status, "interrupted");
+      assert.equal(attempts, 4);
+    } finally {
+      fault.mock.restore();
+      platform.mock.restore();
+    }
+    assert.equal(await fs.readFile(file, "utf8"), manual, "rollback must preserve the latest edit");
+    const recordId = records[0].recordId;
+    const expected = edit === "none" ? row.content : "用户修改  \n第二行";
+    if (restart) {
+      releaseMaintenancePages(recordId);
+      repo = await f.reopen();
+      service = new KnowledgeUpgradeService(host);
+      await service.ready;
+      assert.equal((await repo.read(row.id, f.runtime())).record.content, expected);
+      assert.equal((await repo.missingRecallUnless()).length, edit === "keep" ? 0 : 1);
+    }
+    await service.resumeUpgrade();
+    const result = await settle(service);
+    assert.equal(result.recordId, recordId);
+    assert.equal(result.status, "completed", result.message);
+    assert.equal(personal.pending(), 0);
+    assert.deepEqual(await repo.missingRecallUnless(), []);
+    assert.deepEqual(inputs, edit === "remove" ? [row.content, expected] : [row.content]);
+    const saved = (await repo.read(row.id, f.runtime())).record;
+    assert.equal(saved.content, expected);
+    assert.equal(saved.recallUnless, edit === "remove" ? "自驾时" : "代订时");
+    const persisted = await (await f.reopen()).read(row.id, f.runtime());
+    assert.deepEqual(persisted.record, saved);
+    console.log("PASS Windows manifest rollback", edit, restart ? "cold" : "warm", "resume completed, generations", inputs.length);
+  }, { watchExternalChanges: false });
 }
 
 async function retryChangedUpgrade(vault: string) {
@@ -343,7 +508,7 @@ async function productionDurability(root: string, report: string[]) {
   }
 }
 
-async function combinedOptimization(scenario: "memory" | "both" | "resume", report: string[]) {
+async function combinedOptimization(scenario: "memory" | "both" | "resume" | "reported", report: string[]) {
   await withPersonalMemoryFixture(async f => {
     const vault = f.vaultPath, journal = await nativeJournalFixture(vault);
     const storage = path.join(vault, ".obsidian/plugins/codex-echoink/pi-agent-product-v1");
@@ -365,7 +530,11 @@ async function combinedOptimization(scenario: "memory" | "both" | "resume", repo
     const personal = createPersonalMemoryOptimization({
       repository: () => { assert.ok(localReady, "wait for the manifest before pending()"); return f.repository; },
       canOptimize: () => true,
-      generate: async () => { calls++; return '{"recallUnless":"代办时"}'; },
+      generate: async () => {
+        calls++;
+        if (scenario === "reported" && calls === 1) return '{"recallUnless":null}';
+        return '{"recallUnless":"代办时"}';
+      },
       onCommitted: () => { if (++commits === 1 && scenario === "resume") void service.stopUpgrade(); }
     });
     journal.plugin.settings.agentRegistry.moduleOwners["knowledge-base"] = "generalist";
@@ -392,10 +561,25 @@ async function combinedOptimization(scenario: "memory" | "both" | "resume", repo
       assert.equal(service.memoryOptimizationTodo?.wiki, wiki);
       await service.optimizeMemory();
       let result = await settle(service);
-      if (scenario === "resume") {
+      if (scenario === "resume" || scenario === "reported") {
         assert.equal(result.status, "interrupted");
         assert.equal(result.completed?.memory, 1);
         assert.equal(personal.pending(), 1);
+        if (scenario === "reported") {
+          assert.match(result.message!, /行程.*1 条.*已保存/u);
+          const catalog = new FileConversationCatalog({ storageRootPath: storage, vaultId: f.vaultId });
+          const productRuns = new FileProductRunStore({ storageRootPath: storage, vaultId: f.vaultId, catalog });
+          await catalog.initialize(); await productRuns.initialize();
+          const conversationId = result.taskId!, now = Date.now();
+          await catalog.upsert({ conversationId, piSessionId: "test-session", vaultId: f.vaultId, title: "优化记忆",
+            status: "active", defaultMemoryMode: "no_memory", createdAt: now, updatedAt: now, taskStatus: "interrupted" });
+          const snapshot = freezeReport(await collectDesktopRunReport({ catalog, productRuns, conversationId, recentErrors: [],
+            environment: { pluginVersion: "test", obsidianVersion: "test", platform: "windows", surface: "desktop", language: "zh", membership: "free" },
+            readMaintenanceRecords: () => readPrivateMaintenanceRecords(privateRoot, { vaultId: f.vaultId }) }));
+          assert.match(snapshot.body, /memory_generate.*invalid_output/u);
+          assert.doesNotMatch(snapshot.body, /example\.md|申请|先填表|行程|会议|提前确认|mem_fixture|error_text_not_persisted/u);
+          console.log("PASS disk checkpoint to frozen report: memory_generate invalid_output, zero private paths/titles/content");
+        }
         releaseMaintenancePages(result.recordId!);
         localReady = false;
         service = createProductionKnowledgeUpgradeService(plugin);
@@ -413,7 +597,7 @@ async function combinedOptimization(scenario: "memory" | "both" | "resume", repo
       assert.equal(maintenanceCompletionText(projectMaintenanceActivity(records[0])!), text);
       assert.equal(service.memoryOptimizationTodo, null);
       await service.optimizeMemory();
-      assert.deepEqual({ tasks, calls, commits, wikiCalls }, { tasks: 1, calls: 2, commits: 2, wikiCalls: wiki });
+      assert.deepEqual({ tasks, calls, commits, wikiCalls }, { tasks: 1, calls: scenario === "reported" ? 3 : 2, commits: 2, wikiCalls: wiki });
       console.log("PASS optimization", scenario, text, "1 task, rerun +0/+0");
       report.push("optimize-" + scenario);
     } finally { release(); }

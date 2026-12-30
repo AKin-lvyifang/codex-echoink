@@ -15,7 +15,9 @@ import {
   type PiProviderConnectionFailureKind
 } from "../harness/pi/pi-provider-protocol-adapter";
 import {
+  isProviderQuotaExhausted,
   openCodeGoPlanFailureCode,
+  providerFailureHttpStatus,
   sanitizeProviderFailureDetail,
   type AssistantProviderFailure,
   type ProviderFailureDetail,
@@ -54,7 +56,25 @@ import {
 const PROVIDER_REQUEST_TIMEOUT_MS = 10_000;
 const CODEX_CONNECTION_TIMEOUT_MS = 60_000;
 import { parseProviderModelResponse, type DiscoveredProviderModel } from "../settings/provider-model-discovery";
-import { listXiaoechoModels } from "../membership/xiaoecho-catalog";
+import { listXiaoechoModels, xiaoechoFailureCode } from "../membership/xiaoecho-catalog";
+
+// Keep the public error and its opt-in rate-limit code unchanged for other callers.
+function generationFailureCode(provider: string, status: number | null, message: string, detail?: ProviderFailureDetail): string | undefined {
+  const http = status ?? providerFailureHttpStatus(message);
+  const own = [detail?.code, detail?.message, xiaoechoFailureCode(message)];
+  if (own.includes("POINTS_INSUFFICIENT") || (provider === "xiaoecho" && http === 402)) return "POINTS_INSUFFICIENT";
+  if (own.includes("AUTH_REQUIRED")) return "provider_account_login_required";
+  if (own.includes("XIAOECHO_TIMEOUT")) return "provider_request_timeout";
+  if (http === 402 || isProviderQuotaExhausted(message)) return "provider_quota_exhausted";
+  if (xiaoechoBusyCode(provider, http, message)) return "provider_rate_limited";
+  switch (classifyPiProviderConnectionFailure(http, providerFailureCodeFromError(detail) ?? message)) {
+    case "auth": return "provider_auth_failed";
+    case "network": case "proxy": case "certificate": return "provider_network_error";
+    case "rate_limit": return "provider_rate_limited";
+    case "timeout": return "provider_request_timeout";
+    default: return undefined;
+  }
+}
 
 export interface PiProviderConfigurationDraft {
   readonly providerSettingsId: string;
@@ -232,6 +252,7 @@ export class PiProviderConfigurationService {
     const abortFromExternal = () => abort("external");
     input.signal?.addEventListener("abort", abortFromExternal, { once: true });
     const timer = window.setTimeout(() => abort("timeout"), timeoutMs);
+    let responseStatus: number | null = null;
     try {
       const dispatcher = this.options.textGenerationDispatcher
         ?? (this.options.adapters
@@ -261,6 +282,7 @@ export class PiProviderConfigurationService {
           ...(input.turn ? { onPayload: (payload: unknown) => withXiaoechoTurn(payload, model.provider, input.turn) } : {}),
           cacheRetention: "none",
           maxRetries: 0,
+          onResponse: response => { responseStatus = response.status; },
           timeoutMs
         }
       });
@@ -292,6 +314,9 @@ export class PiProviderConfigurationService {
           : "provider_text_generation_failed");
         const detail = (message as AssistantProviderFailure).echoInkProviderFailure;
         const failureMessage = [message.errorMessage, detail?.code, detail?.message].filter(Boolean).join(" ");
+        const generationCode = message.stopReason === "length" ? "provider_output_limit_reached"
+          : generationFailureCode(model.provider, detail?.status ?? responseStatus, failureMessage, detail);
+        if (generationCode) Object.assign(failure, { generationCode });
         if (!abortKind && input.reportRateLimit && (classifyPiProviderConnectionFailure(detail?.status ?? null, failureMessage) === "rate_limit"
           || xiaoechoBusyCode(model.provider, detail?.status ?? null, failureMessage))) Object.assign(failure, { code: "provider_rate_limited" });
         throw failure;
@@ -303,6 +328,10 @@ export class PiProviderConfigurationService {
       }
       if (abortKind === "timeout") {
         throw new Error("provider_text_generation_timeout");
+      }
+      if (error instanceof Error && error.message !== "provider_text_generation_failed") {
+        const code = generationFailureCode(normalized.providerId, responseStatus, providerFailureCodeFromError(error) ?? error.message);
+        if (code && Object.isExtensible(error)) Object.assign(error, { generationCode: code });
       }
       throw error;
     } finally {

@@ -2782,7 +2782,9 @@ async function createProductionAgentSession(input: {
     const host = input.plugin.pdfReading;
     if (!host) throw new Error("PDF 插件不可用。");
     return host.plugin.createPdfReadingGenerator(pdfGenerationDraft);
-  }, bindSources: paths => input.input.bindPdfMaintenanceSources?.(paths), wikiPaths: async rawPath => {
+  },
+    clearSources: () => input.input.clearPdfMaintenanceSources?.(),
+    bindSources: paths => input.input.bindPdfMaintenanceSources?.(paths), wikiPaths: async rawPath => {
     input.knowledgeAgentIndex.invalidate();
     const result = await input.knowledgeAgentIndex.readReliableKnowledgeForRaw(rawPath);
     return result?.entries.map(entry => entry.vaultRelativePath) ?? [];

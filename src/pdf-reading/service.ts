@@ -5,6 +5,11 @@ import type { CapabilityAccess } from "../membership/types";
 import { resolveKnowledgePathFromRoots } from "../knowledge-base/root-paths-core";
 import { pdfAbort, pdfStem, type PdfFiles, type PdfJob, type PdfOptions, type PdfExtraction, type PdfArtifact, type PdfStartIntent, type PdfStartContext, type PdfHistory } from "./types";
 import { pdfNoteLink } from "./results";
+import { pdfEnhancedFailure } from "./delivery";
+
+export function pdfNeedsTextRecognition(job: PdfJob): boolean {
+  return job.options.engine === "local" && job.pages.length > 0 && job.pages.every(page => page.hasText === false);
+}
 
 /** Original-PDF states. Callers test these with the helpers below, never by matching words. */
 export const PDF_ORIGINAL_MISSING = "原 PDF 已不存在，已有成果已保留。请恢复原文件后继续。";
@@ -54,6 +59,8 @@ export class PdfReadingService {
       if (!/\.pdf$/iu.test(job.original.plannedPath) || !Number.isSafeInteger(job.original.byteLength) || job.original.byteLength < 5
         || !/^[a-f0-9]{64}$/u.test(job.sourceFingerprint ?? "") || job.original.savedPath !== undefined && job.original.savedPath !== job.original.plannedPath) throw new Error("PDF 原件关联记录格式无效。");
     }
+    // Old records may contain transport exceptions. Never re-expose them on query or delivery.
+    if (job.error !== PDF_ORIGINAL_MISSING && job.error !== PDF_ORIGINAL_CHANGED) job.error = pdfEnhancedFailure(job)?.message ?? job.error;
     return job;
   }
   async history(): Promise<PdfJob[]> {
@@ -268,7 +275,9 @@ export class PdfReadingService {
           : text.replaceAll(from, encodeURI(to)), page.markdown) })); job.warnings = extraction.warnings;
         await this.persist(job);
       }
-      job.sourceLanguage ??= pdfSourceLanguage(job.pages.map(page => page.markdown).join("\n"));
+      const analysis = job.options.reading || job.options.summary === true;
+      const pages = analysis && job.options.engine === "local" ? job.pages.filter(page => page.hasText !== false) : job.pages;
+      job.sourceLanguage ??= pdfSourceLanguage(pages.map(page => page.markdown).join("\n"));
       if (job.options.translation && job.sourceLanguage === pdfLanguage(job.options.translationLanguage ?? "中文")) {
         job.options.translation = false;
         job.warnings.push(`原文已识别为${job.sourceLanguage}，不重复创建同语言译文。`);
@@ -288,12 +297,12 @@ export class PdfReadingService {
         if (await this.files.read(rawPath) !== raw) throw new Error("提取原文保存后未能确认，已保留文件，请核对后继续。");
         job.artifacts.push({ kind: "raw", path: rawPath }); await this.persist(job);
       }
-      const analysis = job.options.reading || job.options.summary === true;
+      if (analysis && pdfNeedsTextRecognition(job)) throw new Error("本地提取没有找到正文，已保留原文和页面图像。请先做文字识别，再用带文字的 PDF 进行精读或摘要。");
       if (analysis || job.options.translation) {
         let generator: ReturnType<PdfDependencies["generator"]> | undefined;
         const getGenerator = () => generator ??= (generation ?? this.deps.generator)();
         if (!job.chunks.length) {
-          job.chunks = job.pages.flatMap(page => splitPdfSections(page.markdown, getGenerator().maxSourceCharacters).map((source, index) => ({ page: page.number, part: index + 1, source })));
+          job.chunks = pages.flatMap(page => splitPdfSections(page.markdown, getGenerator().maxSourceCharacters).map((source, index) => ({ page: page.number, part: index + 1, source })));
           await this.persist(job);
         }
         for (const kind of ["reading", "translation"] as const) {
@@ -325,6 +334,7 @@ export class PdfReadingService {
     } catch (error) {
       job.state = signal.aborted ? "cancelled" : job.artifacts.length ? "partial" : "failed";
       job.error = error instanceof Error ? error.message : "处理失败。";
+      if (!isPdfOriginalMissing(error) && !isPdfOriginalChanged(error)) job.error = pdfEnhancedFailure(job)?.message ?? job.error;
       job.stage = signal.aborted ? "已取消" : "部分完成或失败";
     } finally {
       // The user's source is never removed; only the task-owned memory buffer is released.
@@ -339,7 +349,16 @@ export class PdfReadingService {
     const done = job.chunks.filter(chunk => chunk[kind]); if (!done.length) return;
     const raw = job.artifacts.find((item) => item.kind === "raw")?.path ?? `${job.rawDirectory}/${job.artifactPrefix ? `${job.artifactPrefix}-` : ""}原文.md`;
     const title = `译文（${pdfLanguage(job.options.translationLanguage ?? "中文")}）`;
-    const content = `---\nechoink_pdf_job: ${job.id}\nsource_type: ai_translation\ntranslation_language: ${JSON.stringify(pdfLanguage(job.options.translationLanguage ?? "中文"))}\n---\n\n# ${title} · ${pdfStem(job.name)}\n\n性质：AI 生成成果，请对照${pdfNoteLink(raw, "提取正文")}核对。\n\n覆盖：已完成 ${done.length} / ${job.chunks.length} 个片段${done.length === job.chunks.length ? "" : "（部分结果）"}。${job.options.engine === "local" ? "本地模式仅基于文字层，不读取页面图像。" : "基于增强解析后的正文。"}\n\n${done.map(chunk => `## 第 ${chunk.page} 页 · 片段 ${chunk.part}\n\n${pdfNoteLink(raw + `#第 ${chunk.page} 页`, "来源")}\n\n${chunk[kind]!.replace(/\]\((images\/[^)]+)\)/gu, (_match, image: string) => `](<${(`${job.rawDirectory}/${image}`).split("/").map(encodeURIComponent).join("/")}>)`)}`).join("\n\n")}\n`;
+    // Image-only pages belong in the note, never in model progress or saved chunks.
+    const sections = done.map(chunk => ({ page: chunk.page, label: `片段 ${chunk.part}`, text: chunk.translation! }));
+    const images = job.options.engine === "local" && (job.options.reading || job.options.summary)
+      ? job.pages.filter(page => page.hasText === false) : [];
+    if (images.length) {
+      for (const page of images) sections.push({ page: page.number, label: "纯图页，无文字可译", text: page.markdown });
+      sections.sort((a, b) => a.page - b.page); // Stable order preserves multiple parts on the same page.
+    }
+    const body = sections.map(({ page, label, text }) => `## 第 ${page} 页 · ${label}\n\n${pdfNoteLink(raw + `#第 ${page} 页`, "来源")}\n\n${text.replace(/\]\((images\/[^)]+)\)/gu, (_match, image: string) => `](<${(`${job.rawDirectory}/${image}`).split("/").map(encodeURIComponent).join("/")}>)`)}`).join("\n\n");
+    const content = `---\nechoink_pdf_job: ${job.id}\nsource_type: ai_translation\ntranslation_language: ${JSON.stringify(pdfLanguage(job.options.translationLanguage ?? "中文"))}\n---\n\n# ${title} · ${pdfStem(job.name)}\n\n性质：AI 生成成果，请对照${pdfNoteLink(raw, "提取正文")}核对。\n\n覆盖：已完成 ${done.length} / ${job.chunks.length} 个${images.length ? "正文" : ""}片段${done.length === job.chunks.length ? "" : "（部分结果）"}。${images.length ? `另保留 ${images.length} 页纯图。` : ""}${job.options.engine === "local" ? "本地模式仅基于文字层，不读取页面图像。" : "基于增强解析后的正文。"}\n\n${body}\n`;
     const artifact = job.artifacts.find(item => item.kind === kind);
     if (artifact && job.published[kind] === content && await this.files.exists(artifact.path)) return;
     if (artifact && await this.files.exists(artifact.path) && await this.files.read(artifact.path) === job.published[kind]) {

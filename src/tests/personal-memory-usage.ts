@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { mock } from "node:test";
+import { writeFileSync } from "node:fs";
+import { Platform } from "obsidian";
+import { getDesktopFsPromises } from "../platform/desktop-filesystem";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { DreamStateStore } from "../harness/memory/dream-state";
@@ -14,6 +18,10 @@ async function create(f: PersonalMemoryFixture, title: string, pinned = false, r
 }
 
 export async function runMemoryUsageScenarios() {
+  await optimizationFailures();
+  await staleDraftAfterEdit();
+  await windowsPinConflict();
+  for (const mode of ["busy", "locked", "edit", "revoke"] as const) await windowsMemoryWrite(mode);
   let pause = new AbortController(), transactions = 0, calls = 0;
   await withPersonalMemoryFixture(async f => {
     const a = await create(f, "青湖直飞"), b = await create(f, "固定行程", true);
@@ -163,5 +171,144 @@ export async function runMemoryUsageScenarios() {
     await assert.rejects(service.run("revoked", new AbortController().signal), /权限/u);
     assert.equal(await readFile(file, "utf8"), original);
     console.log("PASS disabled memory does not block Wiki-only work, mid-generation revocation leaves memory intact");
+  }, { watchExternalChanges: false });
+}
+
+async function optimizationFailures() {
+  await withPersonalMemoryFixture(async f => {
+    const rows = [await create(f, "甲"), await create(f, "乙"), await create(f, "丙")];
+    const calls: string[] = [];
+    let invalid = true;
+    const service = createPersonalMemoryOptimization({ repository: () => f.repository, canOptimize: () => true,
+      generate: async (_system, user) => {
+        const title = JSON.parse(user).title;
+        calls.push(title);
+        if (invalid && title === "乙") throw new Error("provider_text_generation_failed");
+        return '{"recallUnless":""}';
+      } });
+    const signal = new AbortController().signal;
+    await assert.rejects(service.run("batch", signal), error => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /乙.*1 条.*已保存/u);
+      assert.ok(!error.message.includes(rows[1].id));
+      return true;
+    });
+    assert.deepEqual(calls, ["甲", "乙", "丙"]);
+    for (const row of rows) assert.equal((await f.repository.read(row.id, f.runtime())).record.recallUnless, row.title === "乙" ? undefined : "");
+    invalid = false;
+    await service.run("batch", signal);
+    assert.deepEqual(calls, ["甲", "乙", "丙", "乙"]);
+    console.log("PASS one bad generation: 甲 and 丙 saved, only 乙 retried");
+  }, { watchExternalChanges: false });
+  await withPersonalMemoryFixture(async f => {
+    for (const title of ["一号", "二号", "三号", "四号"]) await create(f, title);
+    for (const code of ["provider_auth_failed", "POINTS_INSUFFICIENT", "provider_api_key_missing", "provider_not_configured",
+      "provider_network_error", "provider_quota_exhausted", "provider_rate_limited", "provider_request_timeout"]) {
+      let requests = 0;
+      const service = createPersonalMemoryOptimization({ repository: () => f.repository, canOptimize: () => true,
+        generate: async () => { requests++; throw Object.assign(new Error("provider_text_generation_failed"), { generationCode: code }); } });
+      await assert.rejects(service.run("blocked", new AbortController().signal), /继续/u);
+      assert.equal(requests, 1, code);
+    }
+    const invalid = createPersonalMemoryOptimization({ repository: () => f.repository, canOptimize: () => true,
+      generate: async () => '{"recallUnless":null}' });
+    await assert.rejects(invalid.run("invalid", new AbortController().signal), error => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /一号.*二号.*三号.*等 4 条/u);
+      assert.doesNotMatch(error.message, /四号|mem_fixture/u);
+      return true;
+    });
+    console.log("PASS 8 provider-wide failures stop at request 1, invalid personal null remains pending, 3 titles max");
+  }, { watchExternalChanges: false });
+}
+
+/** A pause leaves a saved answer. Editing the memory afterwards must not block Continue forever. */
+async function staleDraftAfterEdit() {
+  await withPersonalMemoryFixture(async f => {
+    const row = await create(f, "值机");
+    const file = path.join(f.repository.layout.root, row.file);
+    const inputs: string[] = [], pause = new AbortController();
+    let repository = f.repository;
+    const service = createPersonalMemoryOptimization({ repository: () => repository, canOptimize: () => true,
+      generate: async (_system, user) => {
+        inputs.push(user);
+        if (inputs.length === 1) pause.abort();
+        return inputs.length === 1 ? '{"recallUnless":"旧答案"}' : '{"recallUnless":"新答案"}';
+      } });
+    await assert.rejects(service.run("same-task", pause.signal), { name: "AbortError" });
+    await writeFile(file, (await readFile(file, "utf8")).replace("要提前确认", "改成当天确认"));
+    repository = await f.reopen();
+    await service.run("same-task", new AbortController().signal);
+    assert.equal(inputs.length, 2);
+    assert.match(inputs[1], /改成当天确认/u);
+    const { record } = await repository.read(row.id, f.runtime());
+    assert.match(record.content, /改成当天确认/u);
+    assert.equal(record.recallUnless, "新答案");
+    console.log("PASS edit after a saved answer regenerates from the new text and completes");
+  }, { watchExternalChanges: false });
+}
+
+async function windowsPinConflict() {
+  await withPersonalMemoryFixture(async f => {
+    const row = await create(f, "置顶");
+    const file = path.join(f.repository.layout.root, row.file);
+    const original = await readFile(file);
+    const fs = getDesktopFsPromises(), rename = fs.rename;
+    const platform = mock.getter(Platform, "isWin", () => true);
+    let attempts = 0;
+    const fault = mock.method(fs, "rename", async (from, to) => {
+      if (String(to) === file && ++attempts === 1) {
+        throw Object.assign(new Error("file held"), { code: "EBUSY" });
+      }
+      await rename(from, to);
+    });
+    try {
+      await assert.rejects(f.repository.setPinnedFromUserControl(row.id, true, row.revision), { code: "EBUSY" });
+      assert.equal(attempts, 1);
+      assert.deepEqual(await readFile(file), original);
+      assert.equal((await f.repository.read(row.id, f.runtime())).record.pinned, false);
+      console.log("PASS Windows pin: 1 attempt, no commit");
+    } finally {
+      fault.mock.restore();
+      platform.mock.restore();
+    }
+  }, { watchExternalChanges: false });
+}
+
+async function windowsMemoryWrite(mode: "busy" | "locked" | "edit" | "revoke") {
+  await withPersonalMemoryFixture(async f => {
+    const row = await create(f, "换乘");
+    const file = path.join(f.repository.layout.root, row.file);
+    const original = await readFile(file, "utf8"), manual = original.replace("要提前确认", "手动改了内容");
+    let attempts = 0, allowed = true, generated = 0;
+    const service = createPersonalMemoryOptimization({ repository: () => f.repository, canOptimize: () => allowed,
+      generate: async () => { generated++; return '{"recallUnless":"不换乘时"}'; } });
+    const fs = getDesktopFsPromises(), rename = fs.rename;
+    const platform = mock.getter(Platform, "isWin", () => true);
+    const fault = mock.method(fs, "rename", async (from, to) => {
+      if (String(to) === file && (++attempts === 1 || mode === "locked")) {
+        if (mode === "edit") setTimeout(() => writeFileSync(file, manual), 5);
+        if (mode === "revoke") setTimeout(() => { allowed = false; }, 5);
+        throw Object.assign(new Error("file held"), { code: mode === "busy" ? "EBUSY" : "EPERM" });
+      }
+      await rename(from, to);
+    });
+    try {
+      const run = service.run("windows", new AbortController().signal);
+      if (mode === "busy") {
+        await run;
+        assert.equal(service.pending(), 0);
+      } else {
+        await assert.rejects(run, mode === "edit" ? /已有修改/u : mode === "revoke" ? /权限/u : /未完成/u);
+        assert.equal(await readFile(file, "utf8"), mode === "edit" ? manual : original);
+        assert.equal(f.repository.pendingRecallUnless(), 1);
+      }
+      assert.equal(attempts, mode === "busy" ? 2 : mode === "locked" ? 4 : 1);
+      assert.equal(generated, 1);
+      console.log("PASS simulated Windows", mode, "rename attempts", attempts);
+    } finally {
+      fault.mock.restore();
+      platform.mock.restore();
+    }
   }, { watchExternalChanges: false });
 }

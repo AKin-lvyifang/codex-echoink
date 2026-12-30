@@ -1,4 +1,5 @@
 import { parseModelJson } from "../core/model-json";
+import { checkOptimizationProvider, optimizationErrorCode, type ReportOptimizationFailure } from "./personal-memory-optimization";
 import { appendGeneratedWikiUsage, buildWikiOptimizationPlan, canOptimizeWiki, WIKI_OPTIMIZATION_PROMPT } from "../knowledge-base/maintenance-memory-optimization";
 import { requireModuleOwner } from "../agents/registry";
 import { getDesktopCrypto } from "../platform/desktop-crypto";
@@ -34,6 +35,7 @@ import type {
   MaintenanceUpgradeRootAddition,
   MaintenanceUpgradeSnapshot,
   MaintenanceUpgradeWrite,
+  OptimizationFailure,
   KnowledgeRepairExtras,
 } from "../knowledge-base/maintenance-upgrade-contract";
 import { FilePhase3MaintenanceStateStore, readPrivateMaintenanceRecords } from "./pi-knowledge-maintenance-production";
@@ -73,10 +75,10 @@ export interface KnowledgeUpgradeHost {
   canOptimizePersonalMemory?(): boolean;
   personalMemoryOptimization?: {
     pending(): number;
-    run(recordId: string, signal: AbortSignal): Promise<void>;
+    run(recordId: string, signal: AbortSignal, report?: ReportOptimizationFailure): Promise<void>;
   };
   classify(item: MaintenanceUpgradePlan["wikiItems"][number], record: KnowledgeMaintenanceRecord, signal: AbortSignal): Promise<MaintenanceUpgradeClassification>;
-  write(write: MaintenanceUpgradeWrite, record: KnowledgeMaintenanceRecord, signal: AbortSignal, retry: boolean): Promise<{ done: boolean; revision?: string; reason?: string }>;
+  write(write: MaintenanceUpgradeWrite, record: KnowledgeMaintenanceRecord, signal: AbortSignal, retry: boolean): Promise<{ done: boolean; revision?: string; reason?: string; code?: string }>;
   /** A crash can leave a completed file without its domain receipt. This hook must only read back. */
   recoverApplied?(write: MaintenanceUpgradeWrite, record: KnowledgeMaintenanceRecord, signal: AbortSignal): Promise<void>;
   changed(record: KnowledgeMaintenanceRecord): void;
@@ -138,7 +140,7 @@ export class KnowledgeUpgradeService {
     if (this.host.canOptimize?.() === false) throw new Error("当前工作区只读，未优化记忆。");
     const bindings = this.host.bindings() ?? emptyKnowledgeFolderBindings();
     const { files } = await this.discover(true);
-    const plan = buildWikiOptimizationPlan(files, bindings, `optimize-memory-${randomUUID()}`);
+    const plan = buildWikiOptimizationPlan(files, bindings, `optimize-memory-${randomUUID()}`, await this.host.records());
     this.rememberPendingWiki(plan);
     const memory = this.personalOptimization?.pending() ?? 0;
     if (memory) plan.counts.memoryCount = memory;
@@ -394,7 +396,7 @@ export class KnowledgeUpgradeService {
         }
         const { files, additions } = await this.discover();
         const bindings = this.host.bindings() ?? emptyKnowledgeFolderBindings();
-        const optimization = buildWikiOptimizationPlan(files, bindings, "scan");
+        const optimization = buildWikiOptimizationPlan(files, bindings, "scan", records);
         this.rememberPendingWiki(optimization);
         const registry = await readRawDigestRegistry(this.host.vaultRoot, true), latest = latestMaintenanceSourceStates(records);
         const evidence = Object.fromEntries(files.filter(file => file.role !== "wiki").map(file => [file.path, { registry: registry.entries[file.path], maintenance: latest.get(file.path), fingerprint: () => file.fingerprint ?? "" }]));
@@ -504,6 +506,13 @@ export class KnowledgeUpgradeService {
   private async run(signal: AbortSignal, retry: boolean): Promise<void> {
     const record = this.record!, state = record.upgrade!, progress = record.progress!;
     const optimizing = state.plan.purpose === "optimize-memory";
+    if (retry) delete state.optimizationFailures;
+    const report: ReportOptimizationFailure = (stage, code) => {
+      const failures = state.optimizationFailures ??= [];
+      const group = failures.find(entry => entry.stage === stage && entry.code === code);
+      if (group) group.count++;
+      else failures.push({ stage, code, count: 1 });
+    };
     let tick = Date.now();
     const stage = async (value: typeof progress.stage, currentPath?: string) => {
       const now = Date.now(); progress.elapsedMs[progress.stage] = (progress.elapsedMs[progress.stage] ?? 0) + now - tick; tick = now;
@@ -542,25 +551,41 @@ export class KnowledgeUpgradeService {
         if (retry && state.plan.purpose !== "checkup" && state.writes[item.path]) continue;
         await stage("decompose", item.path);
         if (optimizing) {
+          let step: OptimizationFailure["stage"] = "wiki_read";
+          const denied = () => {
+            report(step, "permission_changed");
+            fail(item.path, "该页面的整理权限已变化，未发送或写入。");
+          };
           try {
-            if (!this.host.generateUsage) fail(item.path, "当前无法生成使用场景。");
-            else if (!this.canOptimizePage(item.path)) fail(item.path, "该页面的整理权限已变化，未发送或写入。");
+            if (!this.host.generateUsage) {
+              report("wiki_generate", "provider_not_configured");
+              fail(item.path, "当前无法生成使用场景。");
+            } else if (!this.canOptimizePage(item.path)) denied();
             else {
               const current = await this.read(item.path);
               // Permission may have changed during the read. Check again before sending.
               if (version(current) !== item.revision) changed(item.path);
-              else if (!this.canOptimizePage(item.path)) fail(item.path, "该页面的整理权限已变化，未发送或写入。");
+              else if (!this.canOptimizePage(item.path)) denied();
               else {
                 signal.throwIfAborted();
+                step = "wiki_generate";
                 const answer = await this.host.generateUsage(item, signal);
                 const content = appendGeneratedWikiUsage(item, answer);
-                // This immutable draft is also the generation checkpoint, before any write.
-                state.writes[item.path] = { operationId: `${record.recordId}:${version(item.path).slice(0, 16)}`,
-                  path: item.path, role: "wiki", expectedVersion: item.revision, content };
+                if (content === item.content) {
+                  preserve(item.path);
+                  (state.insufficientWiki ??= []).push(item.path);
+                } else {
+                  // This immutable draft is also the generation checkpoint, before any write.
+                  state.writes[item.path] = { operationId: `${record.recordId}:${version(item.path).slice(0, 16)}`,
+                    path: item.path, role: "wiki", expectedVersion: item.revision, content };
+                }
               }
             }
-          } catch {
+          } catch (error) {
             if (signal.aborted) throw new Error("stopped");
+            const code = optimizationErrorCode(error, step === "wiki_read" ? "read_failed" : "invalid_output");
+            report(step, code);
+            checkOptimizationProvider(code);
             fail(item.path, "未能生成有效的使用场景，原文件已保留。请点击“继续”重试。");
           }
           await this.persist();
@@ -626,23 +651,26 @@ export class KnowledgeUpgradeService {
           const outcome = await serializeMaintenancePage(this.host.vaultRoot, item.path, async () => {
             if (!optimizing) return this.host.write(write, record, signal, retry);
             signal.throwIfAborted();
-            if (!this.canOptimizePage(item.path)) return { done: false, reason: "整理权限已变化，未写入。" };
+            if (!this.canOptimizePage(item.path)) return { done: false, code: "permission_changed", reason: "整理权限已变化，未写入。" };
             const current = await this.read(item.path);
             if (current === write.content) {
               await this.host.recoverApplied?.(write, record, signal);
               return { done: true, revision: version(current) };
             }
             if (version(current) !== item.revision) return null;
-            if (!this.canOptimizePage(item.path)) return { done: false, reason: "整理权限已变化，未写入。" };
+            if (!this.canOptimizePage(item.path)) return { done: false, code: "permission_changed", reason: "整理权限已变化，未写入。" };
             const result = await this.host.write(write, record, signal, retry);
-            if (!this.canOptimizePage(item.path)) return { done: false, reason: "整理权限已变化，待核对写入结果。" };
+            if (!this.canOptimizePage(item.path)) return { done: false, code: "permission_changed", reason: "整理权限已变化，待核对写入结果。" };
             const actual = await this.read(item.path);
             if (actual === write.content) return { done: true, revision: version(actual) };
-            return version(actual) !== item.revision ? null : { done: false, reason: result.reason };
+            return version(actual) !== item.revision ? null : { done: false, reason: result.reason, code: result.code };
           });
           if (!outcome) { changed(item.path); await this.persist(); continue; }
           if (outcome.done) { write.done = true; write.readbackRevision = outcome.revision; delete state.skipped[item.path]; }
-          else if (optimizing) fail(item.path, outcome.reason || "使用场景尚未写入，请点击“继续”重试。");
+          else if (optimizing) {
+            report("wiki_write", optimizationErrorCode(outcome, "write_failed"));
+            fail(item.path, outcome.reason || "使用场景尚未写入，请点击“继续”重试。");
+          }
           else {
             // A new user property may settle the action, but it never authorizes
             // replaying an old draft over a changed file.
@@ -662,8 +690,9 @@ export class KnowledgeUpgradeService {
             if (missing === current && current !== write.content) preserve(item.path);
             else fail(item.path, outcome.reason || "该页面尚未核对，已保留现状。请点击“继续”重试。");
           }
-        } catch {
+        } catch (error) {
           if (signal.aborted) throw new Error("stopped");
+          if (optimizing) report("wiki_write", optimizationErrorCode(error, "write_failed"));
           fail(item.path, "该页面的属性尚未补全，原文件已保留。请点击“继续”重试。");
         }
         await this.persist();
@@ -709,7 +738,7 @@ export class KnowledgeUpgradeService {
         const personal = this.personalOptimization;
         if (!personal) throw new Error("个人记忆权限已变化，请检查后继续。");
         try {
-          await personal.run(record.recordId, signal);
+          await personal.run(record.recordId, signal, report);
           signal.throwIfAborted();
           if (!this.personalOptimization) throw new Error("个人记忆权限已变化，请检查后继续。");
         } finally {
@@ -803,7 +832,8 @@ export function createProductionKnowledgeUpgradeService(plugin: CodexForObsidian
     if (result.sideEffectStarted) await data.receipts.markEffectCompleted(identity);
     await data.receipts.persistReceipt({ operationIdentity: identity, status: result.status, safeSummary: "旧知识属性补写", readback: { checkedAt: Date.now(), readbackVerified: result.readbackVerified,
       observedTargetVersion: result.readback.source.snapshot?.version ?? null, safeSummary: result.status === "completed" ? "已写入并核对" : "未完成，保留现状" } });
-    return { done: result.status === "completed" && result.readbackVerified, revision: version(write.content), reason: "这页在写入前有了新修改，保留现状。" };
+    return { done: result.status === "completed" && result.readbackVerified, revision: version(write.content),
+      code: result.error?.code ?? result.readback.source.error?.code, reason: "这页在写入前有了新修改，保留现状。" };
   }
   const service = new KnowledgeUpgradeService({
     vaultRoot: root, bindings: () => plugin.settings.knowledgeBase.folderBindings,

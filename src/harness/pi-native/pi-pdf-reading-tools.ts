@@ -1,4 +1,4 @@
-import { PDF_ORIGINAL_CHANGED, PDF_ORIGINAL_MISSING, isPdfOriginalChanged, isPdfOriginalMissing, type PdfDependencies } from "../../pdf-reading/service";
+import { pdfNeedsTextRecognition, PDF_ORIGINAL_CHANGED, PDF_ORIGINAL_MISSING, isPdfOriginalChanged, isPdfOriginalMissing, type PdfDependencies } from "../../pdf-reading/service";
 import { pdfReadingPage } from "../../pdf-reading/reading-page";
 import { getDesktopCrypto } from "../../platform/desktop-crypto";
 import { getDesktopUtil } from "../../platform/desktop-runtime";
@@ -38,6 +38,7 @@ export interface PiPdfReadingSecurityOptions {
   confirmation?: { confirm(input: PdfApprovalInput): Promise<boolean> }; userId?: string; deviceId?: string;
   resumeIntentId?(): string | undefined; resumeOperations?(): readonly PiPdfResumeOperation[]; generator?: PdfDependencies["generator"];
   bindDeliveryJob?(jobId: string): void;
+  clearSources?(): void;
   bindSources(paths: readonly string[]): void; wikiPaths(rawPath: string): Promise<readonly string[]>;
   documents(): readonly Readonly<PiChatPreparedDocument>[];
   consume(attachmentId: string, sha256: string): Readonly<{ conversationId: string; userEntryId: string }> | null;
@@ -309,7 +310,8 @@ export class PiPdfReadingSecurity implements PiVaultAdditionalToolSecurityPort {
         jobs = [job];
       }
       call.status ??= "completed";
-      if (name === "pdf_reading_query" && args.readingOffset !== undefined) {
+      if (name === "pdf_reading_query" && args.readingOffset !== undefined
+        && !pdfNeedsTextRecognition(jobs[0]) && !failedEnhancedExtraction(jobs[0])) {
         const reading = jobs[0].chunks.filter(c => c.reading).map(c => `第 ${c.page} 页 · 片段 ${c.part}\n${c.reading}`).join("\n\n");
         const page = pdfReadingPage(reading, args.readingOffset);
         call.result = `内部精读辅助材料（原文需另行实际读取），位置 ${args.readingOffset}/${page.total}。\nnextOffset=${page.nextOffset ?? "null（已到结尾）"}\n\n${page.text}`;
@@ -324,12 +326,25 @@ export class PiPdfReadingSecurity implements PiVaultAdditionalToolSecurityPort {
           && (!artifacts.some(a => a.kind === "raw") || job.artifacts.some(expected => !artifacts.some(actual => actual.path === expected.path)))) {
           throw new Error("已声明成果未全部通过回读；附件仍保留，请先查询任务与缺失文件。");
         }
-        if (job.options.reading || job.options.summary) {
+        const selected = name === "pdf_reading_process" || !!args.jobId;
+        const analysis = job.options.reading || job.options.summary;
+        const sources = artifacts.filter(a => a.kind === "raw" || a.kind === "translation").map(a => a.path);
+        const unavailable = !sources.length || pdfNeedsTextRecognition(job);
+        if (selected && unavailable && (analysis || failedEnhancedExtraction(job))) {
+          this.options.clearSources?.();
+          call.readbackVerified = original.verified;
+          call.status = job.state;
+        }
+        if (analysis) {
+          if (unavailable) {
+            results.push(`任务 ${job.id} · ${job.name} · ${job.state}\n${original.text}\n${pdfResultsTable(artifacts)}\n${job.error ?? "尚无可供精读或摘要的正文。"}\n精读或摘要尚未通过交付核对，不能使用其他任务的来源。`);
+            continue;
+          }
           const raw = artifacts.find(a => a.kind === "raw");
           if (raw) for (const path of await this.options.wikiPaths(raw.path)) {
             if (await host.api.files.exists(path) && (await host.api.files.read(path)).trim()) artifacts.push({ kind: "wiki", path });
           }
-          if (name === "pdf_reading_process" || args.jobId) this.options.bindSources(artifacts.filter(a => a.kind === "raw" || a.kind === "translation").map(a => a.path));
+          if (selected) this.options.bindSources(sources);
         }
         const paths = artifacts.map(a => a.path), missing: string[] = [];
         for (const artifact of artifacts) {
@@ -348,7 +363,7 @@ export class PiPdfReadingSecurity implements PiVaultAdditionalToolSecurityPort {
         }
         if (missing.length) results.push("使用 note_read 获取 Raw 最新 snapshot.version，再 metadata_update(relativePath, expectedVersion, patch.set) 在属性中加入实际笔记链接（如 pdf_related），保留其他属性和正文；Wiki 关系沿 knowledge_maintain 修订。完成后再次 query 本任务核对表格与关系，不猜路径、不另建会话。");
       }
-      call.readbackVerified = true;
+      call.readbackVerified ??= true;
       const consumedAttachmentId = call.prepared?.attachmentId;
       if (name === "pdf_reading_process" && call.status === "completed" && consumedAttachmentId) {
         const document = this.attachment(consumedAttachmentId);
@@ -398,6 +413,9 @@ export class PiPdfReadingSecurity implements PiVaultAdditionalToolSecurityPort {
     const safe = await secureVaultToolResult({ toolId: call.name, effectType: call.name === "pdf_reading_query" ? "read" : "user_write", egressPolicy: "echoink-configured-provider-v1", sizeLimitBytes: 16000, value: call.result, egress: new EchoInkVaultToolEgressPolicy() });
     return { content: [{ type: "text" as const, text: safe.text }], details: { source: "echoink-pdf-reading", status: call.status ?? "failed", readbackVerified: call.readbackVerified === true, truncated: safe.truncated, ...(call.operationIdentity ? { operationIdentity: call.operationIdentity } : {}), ...(call.receipt ? { consumedAttachment: call.receipt } : {}) }, isError: !!call.error };
   }
+}
+function failedEnhancedExtraction(job: PdfJob): boolean {
+  return job.options.engine === "mineru" && job.state === "failed" && !job.pages.length;
 }
 function hash(value: string | Uint8Array): string { return createHash("sha256").update(value).digest("hex"); }
 function normalize(input: unknown, name: string): PdfArgs {

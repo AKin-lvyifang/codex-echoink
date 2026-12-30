@@ -161,6 +161,26 @@ export async function atomicWriteJsonFile<T>(
   return normalized;
 }
 
+/** Reuse the closed temp file. Guard failures are never sharing violations. */
+export async function renameWithWindowsRetry(
+  temporaryPath: string, filePath: string, guard?: () => boolean | void | Promise<void>
+): Promise<boolean> {
+  const retryDelays = [25, 75, 150] as const;
+  for (let attempt = 0; ; attempt++) {
+    const current = guard?.();
+    if (current === false) return false;
+    if (current instanceof Promise) await current;
+    try {
+      await fs.rename(temporaryPath, filePath);
+      return true;
+    } catch (error) {
+      if (!Platform.isWin || attempt >= retryDelays.length
+        || (!isNodeErrorWithCode(error, "EPERM") && !isNodeErrorWithCode(error, "EBUSY"))) throw error;
+      await new Promise<void>(resolve => window.setTimeout(resolve, retryDelays[attempt]));
+    }
+  }
+}
+
 /** A background update may become obsolete during fsync or a Windows
  * sharing violation. Test it immediately before the actual publication. */
 export async function publishJsonDocument(
@@ -183,23 +203,7 @@ export async function publishJsonDocument(
     } finally {
       await handle.close();
     }
-    // Windows scanners/sync clients can briefly hold the destination open.
-    // Retry publication only: the durable, closed temporary file is reused.
-    const retryDelays = [25, 75, 150] as const;
-    for (let attempt = 0; ; attempt++) {
-      if (current && !current()) return null;
-      try {
-        await fs.rename(temporaryPath, filePath);
-        break;
-      } catch (error) {
-        if (
-          !Platform.isWin
-          || (!isNodeErrorWithCode(error, "EPERM") && !isNodeErrorWithCode(error, "EBUSY"))
-          || attempt >= retryDelays.length
-        ) throw error;
-        await new Promise<void>((resolve) => window.setTimeout(resolve, retryDelays[attempt]));
-      }
-    }
+    if (!await renameWithWindowsRetry(temporaryPath, filePath, current)) return null;
     temporaryExists = false;
     await syncDirectory(parentPath);
     return bytes;

@@ -1,5 +1,49 @@
 # Changelog
 
+## 2.10.8 - 2026-12-29
+<!-- release-type: fix -->
+### 2.10.8 · 修复记忆优化中断和 PDF 译文缺页
+
+### 中文
+
+类型：修复
+
+#### 更新内容
+
+- 「优化记忆」遇到内容不足的 Wiki 页面时，会跳过并保留原文。单条记忆生成失败时，其他条目可以继续处理。中断后改过记忆再点「继续」，会按修改后的内容重新处理。
+- 本地精读或摘要遇到全是图片、没有可提取文字的 PDF 时，会保留页面图像，提示先识别文字，不再生成空分析。同时选择精读和翻译时，译文按原顺序保留纯图页。
+- 增强解析失败时，会显示可确认的原因或提示你核对原任务。本次解析没有可用正文时，不再沿用上一份 PDF 的来源。
+
+#### 如何使用
+
+1. 在工作台提醒中点「优化记忆」。如果网络、账号或额度问题让任务暂停，处理后点「继续」。
+2. 使用 PDF 精读时，扫描件先做文字识别，再选择带文字的 PDF。图文混排的文件可以同时勾选精读和翻译。
+
+#### 下载与升级
+
+在 Obsidian 的第三方插件页检查更新。手动升级时，从本页下载 `main.js`、`manifest.json` 和 `styles.css`，替换插件目录里的同名文件，保留 `data.json`。EchoInk 需要 Obsidian 1.11.4 或更新版本。
+
+### English
+
+**2.10.8 · Fixes for interrupted memory optimization and missing pages in PDF translations**
+
+Type: Fixes
+
+#### What's new
+
+- Optimize memory now skips wiki pages that lack enough information and leaves the original text intact. If one memory fails to generate, the others can still be processed. If you edit a memory after an interruption, resuming the task uses your latest changes.
+- When local extraction finds no text in a PDF, reading and summary tasks keep the page images and prompt you to run text recognition first. When you select both reading and translation, image-only pages stay in their original order in the translation.
+- If enhanced extraction fails, EchoInk shows the reason when available or asks you to check the original task. A PDF with no usable text no longer inherits sources from a previous PDF.
+
+#### How to use
+
+1. Select **Optimize memory** in workbench reminders. If a network, account or quota issue pauses the task, resolve it and select **Continue**.
+2. For scanned PDFs, run text recognition first and select the PDF with a text layer. For PDFs with a mix of text and images, you can select both reading and translation.
+
+#### Download and upgrade
+
+Check for updates in Obsidian’s Community plugins settings. To upgrade manually, download `main.js`, `manifest.json` and `styles.css` from this release and replace the matching files in your plugin folder. Keep `data.json`. EchoInk requires Obsidian 1.11.4 or later.
+
 ## 2.10.7 - 2026-12-29
 <!-- release-type: feat -->
 ### 2.10.7 · Agent 帮你操作 Obsidian

@@ -41,7 +41,7 @@ export async function extractLocalPdf(bytes: Uint8Array, signal: AbortSignal,
         }).join("").replace(/[ \t]+\n/gu, "\n").replace(/\n{3,}/gu, "\n\n").trim();
         const imagePath = `images/page-${number}.png`;
         result.images.push({ path: imagePath, bytes: await renderPage(page, signal) });
-        result.pages.push({ number, markdown: `${text || "（此页没有可提取文字，需增强解析识别。）"}\n\n![第 ${number} 页页面图像](${imagePath})` });
+        result.pages.push({ number, hasText: !!text, markdown: `${text || "（此页没有可提取文字，需增强解析识别。）"}\n\n![第 ${number} 页页面图像](${imagePath})` });
         if (!text) result.warnings.push(`第 ${number} 页无文字层；精读与翻译不包含此页图像中的内容。`);
       } finally { page.cleanup(); }
     }

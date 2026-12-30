@@ -15,6 +15,7 @@ import { patchMemoryHeader, validRecallUnless, recallUnlessFields, normalizeRela
 import { renderPersonalMemoryOverview as renderOverview } from "./mobile-profile-protocol";
 import { getDesktopCrypto } from "../../platform/desktop-crypto";
 import { getDesktopFs, getDesktopFsPromises } from "../../platform/desktop-filesystem";
+import { renameWithWindowsRetry } from "../pi-native/file-store-utils";
 import { getDesktopPath } from "../../platform/desktop-paths";
 
 import {
@@ -62,7 +63,8 @@ import {
 const { createHash, randomUUID } = getDesktopCrypto();
 
 const { watch } = getDesktopFs();
-const { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, rm, unlink, writeFile } = getDesktopFsPromises();
+const fs = getDesktopFsPromises();
+const { copyFile, lstat, mkdir, readFile, readdir, realpath, rm, unlink, writeFile } = fs;
 const path = getDesktopPath();
 
 const MEMORY_IO_BATCH = 12;
@@ -612,12 +614,12 @@ export class PersonalMemoryRepository {
     return this.manifestCache?.records.filter(record => record.status === "current" && record.recallUnless === undefined).length ?? 0;
   }
 
-  async missingRecallUnlessIds(): Promise<string[]> {
+  async missingRecallUnless(): Promise<{ id: string; title: string }[]> {
     await this.initialize();
     return this.withMutation(async () => {
       await this.refreshPrimaryCachesBeforeWrite();
       return (await this.readManifest()).records
-        .filter(record => record.status === "current" && record.recallUnless === undefined).map(record => record.id);
+        .filter(record => record.status === "current" && record.recallUnless === undefined).map(({ id, title }) => ({ id, title }));
     });
   }
 
@@ -642,7 +644,7 @@ export class PersonalMemoryRepository {
       if (stableJson(recordMetadata(record)) !== stableJson(row)) throw conflict();
       const hash = contentHash(raw);
       const draft = await readJsonOrNull<{ id: string; taskId: string; hash: string; recallUnless: string }>(draftFile);
-      if (draft && draft.taskId === taskId && draft.hash !== hash) throw conflict();
+      // An answer for older text is ignored, so Continue regenerates it after a manual edit.
       const saved = draft?.id === id && draft.hash === hash && validRecallUnless(draft.recallUnless) ? draft.recallUnless : undefined;
       return { file, record, raw, hash, saved };
     });
@@ -3410,16 +3412,20 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
       }
     }
     await atomicWrite(path.join(transactionRoot, "state"), "applying\n");
+    const optimizing = operation === "memory-usage";
     let simulatedCrash = false;
+    let appliedChanges = 0;
     try {
-      let appliedChanges = 0;
       for (const change of changes) {
         const target = this.absoluteFromRelative(change.relativePath);
         await this.assertManagedPathsSafe([target]);
         if (change.content === undefined) {
           if (await pathExists(target)) await unlink(target);
         } else {
-          await atomicWrite(target, change.content);
+          // Memory usage publishes the original record first. Its hash is no
+          // longer the expected hash once that first rename has succeeded.
+          const guard = optimizing && !appliedChanges ? beforeApply : undefined;
+          await atomicWrite(target, change.content, guard, optimizing);
         }
         appliedChanges += 1;
         if (await this.failTransactionAfterChange?.(operation, appliedChanges)) {
@@ -3431,7 +3437,9 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
       await rm(transactionRoot, { recursive: true, force: true });
       this.applyCommittedChangesToCaches(changes);
     } catch (error) {
-      if (!simulatedCrash) await this.rollbackTransaction(transactionRoot, plan);
+      if (!simulatedCrash) {
+        await this.rollbackTransaction(transactionRoot, plan, optimizing ? changes.slice(0, appliedChanges) : undefined);
+      }
       throw error;
     }
   }
@@ -3527,9 +3535,27 @@ const plan = await planDreamCorrections({ records: await this.readAllRecords(man
     return entries.some(entry => entry.isDirectory());
   }
 
-  private async rollbackTransaction(transactionRoot: string, plan: TransactionPlan): Promise<void> {
-    for (const entry of [...plan.entries].reverse()) {
+  private async rollbackTransaction(transactionRoot: string, plan: TransactionPlan, appliedUsage?: readonly TransactionChange[]): Promise<void> {
+    // A live optimization knows exactly which changes landed. Check the record
+    // first so an edit also invalidates its deleted draft. Recovery and other
+    // transactions still restore the entire plan in reverse.
+    const entries = appliedUsage ? plan.entries.slice(0, appliedUsage.length) : [...plan.entries].reverse();
+    let recordChanged = false;
+    for (const [index, entry] of entries.entries()) {
       const target = this.absoluteFromRelative(entry.relativePath);
+      if (appliedUsage) {
+        const written = appliedUsage[index].content;
+        if (written === undefined) {
+          // The draft is the only deletion in a memory-usage transaction.
+          if (recordChanged || await pathExists(target)) continue;
+        } else if (!await pathExists(target) || !(await readFile(target)).equals(Buffer.from(written))) {
+          if (isPrimaryRecordRelativePath(entry.relativePath)) {
+            recordChanged = true;
+            this.sourceDirectoryRefreshPending = true;
+          }
+          continue;
+        }
+      }
       if (entry.existed && entry.backupFile) {
         await mkdir(path.dirname(target), { recursive: true });
         await copyFile(path.join(transactionRoot, entry.backupFile), target);
@@ -4310,14 +4336,18 @@ function isFileSystemErrorCode(error: unknown, code: string): boolean {
   return (error as NodeJS.ErrnoException | null)?.code === code;
 }
 
-async function atomicWrite(target: string, content: string, guard?: () => void): Promise<void> {
+async function atomicWrite(target: string, content: string, guard?: () => void | Promise<void>, retryOnBusy = false): Promise<void> {
   await mkdir(path.dirname(target), { recursive: true });
   const temporary = path.join(path.dirname(target), `.${path.basename(target)}.${randomUUID()}.tmp`);
-  guard?.();
+  if (guard) await guard();
   await writeFile(temporary, content, { encoding: "utf8", mode: 0o600 });
   try {
-    guard?.();
-    await rename(temporary, target);
+    if (retryOnBusy) await renameWithWindowsRetry(temporary, target, guard);
+    else {
+      const checked = guard?.();
+      if (checked) await checked;
+      await fs.rename(temporary, target);
+    }
   } catch (error) {
     await rm(temporary, { force: true });
     throw error;

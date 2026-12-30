@@ -84,6 +84,7 @@ import { getModuleOwner, normalizeAgentRegistry, removeAgentDefinition, setModul
 import { patchConversationTaskMetadata, type ConversationTaskMetadataPatch } from "./agents/task-metadata";
 import { assertPiSubmissionActive, waitForPiSubmission } from "./harness/pi-native/pi-submission-lifecycle";
 import { registerKnowledgePrivateRoot } from "./knowledge-base/root-paths";
+import { readPrivateMaintenanceRecords } from "./plugin/pi-knowledge-maintenance-production";
 import { applyConversationTaskMetadata, normalizeConversationTaskMetadata } from "./agents/task-metadata";
 import { knowledgeFolderOrganizationPrompt, projectedKnowledgeFolderRoles } from "./knowledge-base/folder-bindings";
 import { PdfReadingController } from "./pdf-reading/controller";
@@ -1437,6 +1438,7 @@ export default class CodexForObsidianPlugin extends Plugin {
     const catalog = this.piLocalData?.catalog ?? new ReportCatalog({ storageRootPath, vaultId: identity.vaultId });
     const productRuns = this.piLocalData?.productRuns ?? new ReportRuns({ storageRootPath, vaultId: identity.vaultId, catalog });
     const report = await collectDesktopRunReport({ catalog, productRuns, conversationId, recentErrors: runErrors.snapshot(),
+      readMaintenanceRecords: () => readPrivateMaintenanceRecords(path.join(storageRootPath, "knowledge"), { vaultId: identity.vaultId }),
       environment });
     const diagnostic = await this.knowledgeSystemService?.diagnostic(conversationId);
     if (diagnostic) {
@@ -3043,7 +3045,8 @@ export default class CodexForObsidianPlugin extends Plugin {
   }
 
   async generateLifestyleText(systemPrompt: string, userPrompt: string, maxTokens = 1400, signal?: AbortSignal): Promise<string> {
-    if (!getActiveApiProviderModel(this.settings)) throw new Error(pickErrorCopy(CAUSE.providerNotConfigured, this.settings.settingsLanguage));
+    if (!getActiveApiProviderModel(this.settings)) throw Object.assign(
+      new Error(pickErrorCopy(CAUSE.providerNotConfigured, this.settings.settingsLanguage)), { generationCode: "provider_not_configured" });
     return await this.withProductActivity(async () => await this.getPiProviderConfigurationService().generateText({
       draft: this.activePiProviderConfigurationDraft(),
       systemPrompt,
