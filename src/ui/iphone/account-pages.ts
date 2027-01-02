@@ -1,7 +1,7 @@
 import { CAUSE } from "../../core/error-copy";
 import { mountSmartJudgmentAccount } from "../smart-judgment-surfaces";
 import { formatMobileDate, formatMobileDateTime } from "../../mobile/date-display";
-import { membershipPlanAction, registrationGiftLabel, createUnavailableAccountAdapter, type AccountIdentity, type AccountMembershipAdapter, type AccountMembershipViewModel, type MembershipState } from "../../settings/account-membership-model";
+import { lifetimePlanName, saleOfferCopy, membershipPlanAction, registrationGiftLabel, createUnavailableAccountAdapter, type AccountIdentity, type AccountMembershipAdapter, type AccountMembershipViewModel, type MembershipState } from "../../settings/account-membership-model";
 import { formatEarlyOfferEndDate, getMembershipPlanPricing, type MembershipPlanId } from "../../settings/account-membership-pricing";
 import { createPluginEditionBadge } from "../../settings/plugin-edition-badge";
 import type { MobileShellPage } from "../mobile/shell-types";
@@ -10,7 +10,7 @@ import type { IPhonePageContext } from "./workbench-contract";
 import { settingsMessage, settingsText } from "./settings-language";
 import { pushSettingsPage, settingsBody, settingsButton, settingsError, settingsField, settingsGroup, settingsRow, settingsSwitch } from "./settings-elements";
 
-const PLAN_NAMES: Record<MembershipPlanId, string> = { early: "早鸟终生买断", month: "PRO 月卡", quarter: "PRO 季卡", year: "PRO 年卡", "max-month": "Max 月卡", "max-quarter": "Max 季卡", "max-year": "Max 年卡" };
+const PLAN_NAMES: Record<MembershipPlanId, string> = { early: "终生买断", month: "PRO 月卡", quarter: "PRO 季卡", year: "PRO 年卡", "max-month": "Max 月卡", "max-quarter": "Max 季卡", "max-year": "Max 年卡" };
 const STATE_NAMES: Record<MembershipState, string> = {
   unavailable: "账号服务暂不可用", anonymous: "未登录", free: "免费版", active: "有效", lifetime: "终生买断权益",
   "offline-valid": "离线可用", "verification-required": "需要联网验证", expired: "已到期", revoked: "已撤销", scheduled: "尚未生效",
@@ -27,6 +27,8 @@ export class IPhoneAccountPages {
 
   async open(): Promise<void> {
     const { ctx } = this, id = "iphone-settings-account";
+    // Reopening an already active route does not push or restore a shell page.
+    if (ctx.shell.activePageId === id) void ctx.host.accountService?.refresh?.();
     if (ctx.shell.hasPage(id)) { this.refresh(); await ctx.shell.backTo(id); return; }
     const body = this.body(), identityArea = el(ctx.document, "div", "ip-account-identity"), accountLinks = el(ctx.document, "div", "ip-account-links"); body.append(identityArea, accountLinks);
     const serviceFeedback = settingsError(ctx, body), actionFeedback = settingsError(ctx, body), statusActions = el(ctx.document, "div", "ip-settings-actions ip-account-actions"); body.append(statusActions);
@@ -109,7 +111,9 @@ export class IPhoneAccountPages {
       this.plans(plans, vm); syncRedeem();
     };
     render(); this.refreshers.add(render); const unsubscribe = this.adapter.subscribe?.(render);
-    await pushSettingsPage(ctx, { id, title: "账号与会员", content: body, canLeave: () => !busy, dispose: () => { disposed = true; smartJudgment.dispose(); epoch++; redeemCode = ""; redeemInput.value = ""; unsubscribe?.(); this.refreshers.delete(render); } });
+    await pushSettingsPage(ctx, { id, title: "账号与会员", content: body, canLeave: () => !busy,
+      onShow: () => { void ctx.host.accountService?.refresh?.(); },
+      dispose: () => { disposed = true; smartJudgment.dispose(); epoch++; redeemCode = ""; redeemInput.value = ""; unsubscribe?.(); this.refreshers.delete(render); } });
   }
 
   private async login(): Promise<void> {
@@ -225,14 +229,26 @@ export class IPhoneAccountPages {
   }
   private plans(parent: HTMLElement, vm: AccountMembershipViewModel): void {
     const { ctx } = this, currentPlan = vm.membership.planId ?? (vm.membership.state === "lifetime" ? "early" : null); parent.replaceChildren();
-    for (const plan of getMembershipPlanPricing("CNY", vm.products)) {
+    parent.lang = this.language().startsWith("en") ? "en" : "zh-CN";
+    const plans = getMembershipPlanPricing("CNY", vm.products, vm.offers);
+    parent.classList.toggle("has-offers", plans.some(plan => !!plan.offer));
+    for (const plan of plans) {
+      const offer = plan.offer, copy = offer && saleOfferCopy(offer, this.language().startsWith("en"), vm.proMonthlyPoints);
       const symbol = "¥";
       const money = (minor: number) => (minor / 100).toLocaleString(this.language(), { minimumFractionDigits: 0, maximumFractionDigits: 2 });
-      const current = this.valid(vm) && currentPlan === plan.id, card = el(ctx.document, "article", `ip-account-plan${plan.id === "early" ? " is-early" : ""}`); card.dataset.planId = plan.id;
-      const title = el(ctx.document, "div", "ip-account-plan-name", settingsText(ctx, PLAN_NAMES[plan.id])); if (current) title.append(settingsMessage(ctx, el(ctx.document, "span", "ip-account-current-plan"), "使用中")); card.append(title);
+      const current = !offer && this.valid(vm) && currentPlan === plan.id;
+      const card = el(ctx.document, "article", `ip-account-plan${offer || plan.id === "early" ? " is-early" : ""}`); card.dataset.planId = plan.id;
+      if (offer) card.dataset.offerId = offer.id;
+      const title = el(ctx.document, "div", "ip-account-plan-name", copy?.name ?? settingsText(ctx, PLAN_NAMES[plan.id])); if (current) title.append(settingsMessage(ctx, el(ctx.document, "span", "ip-account-current-plan"), "使用中")); card.append(title);
+      if (copy?.tag) card.append(el(ctx.document, "span", "ip-account-savings", copy.tag));
       const price = el(ctx.document, "div", "ip-account-price"); price.append(el(ctx.document, "span", "ip-account-currency", symbol), el(ctx.document, "span", "", money(plan.amountMinor)));
       if (plan.id !== "early" && plan.savingsPercent !== null && plan.savingsPercent > 0) price.append(el(ctx.document, "span", "ip-account-savings", this.text(`省 ${plan.savingsPercent}%`, `Save ${plan.savingsPercent}%`))); card.append(price);
-      if (plan.id === "early") {
+      if (copy) {
+        card.append(el(ctx.document, "div", "ip-account-plan-detail offer-term", copy.term));
+        if (copy.points) card.append(el(ctx.document, "div", "ip-account-plan-detail offer-benefit", copy.points));
+        card.append(el(ctx.document, "div", "ip-account-plan-detail offer-benefit", copy.sync));
+        if (copy.details) card.append(el(ctx.document, "div", "ip-account-plan-detail offer-description", copy.details));
+      } else if (plan.id === "early") {
         card.append(settingsMessage(ctx, el(ctx.document, "div", "ip-account-plan-detail"), "赠 2000 AI 点数 · 90 天 1 GB 云同步"));
         const offerEndDate = formatEarlyOfferEndDate(vm.earlyOffer?.endsAt);
         if (offerEndDate) card.append(el(ctx.document, "div", "ip-account-plan-detail", this.text(offerEndDate.zh, offerEndDate.en)));
@@ -240,20 +256,21 @@ export class IPhoneAccountPages {
         card.append(el(ctx.document, "div", "ip-account-plan-detail", this.text(`${plan.days} 天`, `${plan.days} days`)));
         if (plan.dailyAmountMinor !== null) card.append(el(ctx.document, "div", "ip-account-plan-detail", this.text(`每天约 ${symbol}${(plan.dailyAmountMinor / 100).toFixed(2)}`, `About ${symbol}${(plan.dailyAmountMinor / 100).toFixed(2)} / day`)));
       }
-      const action = (snapshot: AccountMembershipViewModel) => membershipPlanAction(snapshot, plan.id, "CNY", this.valid(snapshot) && (snapshot.membership.planId ?? (snapshot.membership.state === "lifetime" ? "early" : null)) === plan.id, !!this.adapter.actions.selectPlan);
+      const action = (snapshot: AccountMembershipViewModel) => membershipPlanAction(snapshot, plan.id, "CNY", this.valid(snapshot) && (snapshot.membership.planId ?? (snapshot.membership.state === "lifetime" ? "early" : null)) === plan.id, !!this.adapter.actions.selectPlan, offer);
       const { purchasable, zh, en } = action(vm);
       const label = this.text(zh, en);
       const feedback = settingsError(ctx, card);
       const purchase = settingsButton(ctx, label, () => {
-        if (purchase.disabled || !action(this.adapter.read()).purchasable) return;
+        if (purchase.disabled) return;
+        if (!action(this.adapter.read()).purchasable) { purchase.disabled = true; return; }
         purchase.disabled = true; feedback.show();
-        void this.adapter.actions.selectPlan!({ planId: plan.id, currency: "CNY" }).catch(error => feedback.show(error)).finally(() => { purchase.disabled = !action(this.adapter.read()).purchasable; });
+        void this.adapter.actions.selectPlan!({ planId: plan.id, currency: "CNY", ...(offer && { offer }) }).catch(error => feedback.show(error)).finally(() => { purchase.disabled = !action(this.adapter.read()).purchasable; });
       }); purchase.disabled = !purchasable; if (current) purchase.setAttribute("aria-current", "true"); card.append(purchase); parent.append(card);
     }
   }
   private membershipLine(vm: AccountMembershipViewModel): string {
     const member = vm.membership, lifetime = member.state === "lifetime" || member.planId === "early";
-    const planName = lifetime ? settingsText(this.ctx, PLAN_NAMES.early) : member.planId && PLAN_NAMES[member.planId as MembershipPlanId] ? settingsText(this.ctx, PLAN_NAMES[member.planId as MembershipPlanId]) : member.planName || "";
+    const planName = lifetime ? lifetimePlanName(member, this.language().startsWith("en")) : member.planId && PLAN_NAMES[member.planId as MembershipPlanId] ? settingsText(this.ctx, PLAN_NAMES[member.planId as MembershipPlanId]) : member.planName || "";
     return [planName, settingsText(this.ctx, STATE_NAMES[member.state]), member.state === "scheduled" && member.startsAt ? this.text(`将于 ${formatMobileDate(member.startsAt)} 生效`, `Starts ${formatMobileDate(member.startsAt)}`) : "", member.expiresAt && !lifetime ? this.text(`${formatMobileDate(member.expiresAt)} 到期`, `Expires ${formatMobileDate(member.expiresAt)}`) : "", member.verifiedAt ? this.text(`${formatMobileDateTime(member.verifiedAt, Date.now(), this.language().startsWith("en") ? "en" : "zh-CN")} 已验证`, `Verified ${formatMobileDateTime(member.verifiedAt, Date.now(), this.language().startsWith("en") ? "en" : "zh-CN")}`) : "", member.state === "offline-valid" && member.offlineUntil ? this.text(`离线可用至 ${formatMobileDate(member.offlineUntil)}`, `Offline until ${formatMobileDate(member.offlineUntil)}`) : ""].filter(Boolean).join(" · ");
   }
   private valid(vm: AccountMembershipViewModel): boolean { return ["active", "lifetime", "offline-valid"].includes(vm.membership.state); }

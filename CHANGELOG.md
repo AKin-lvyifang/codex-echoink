@@ -1,5 +1,47 @@
 # Changelog
 
+## 2.10.9 - 2027-01-02
+<!-- release-type: improve -->
+### 2.10.9 · 活动套餐随官网更新
+
+![EchoInk 2.10.9 活动套餐随官网更新](https://raw.githubusercontent.com/AKin-lvyifang/codex-echoink/2.10.9/assets/releases/echoink-agent-2.10.9-release.png)
+
+### 中文
+
+类型：体验改进
+
+#### 更新内容
+
+- 官网更换活动后，「账号与会员」会显示新的活动套餐。已结束的活动会从列表中移除。
+- 订阅活动每 30 天赠送的 AI 点数与官网一致。没有赠点时，套餐卡片会隐藏这一行。
+
+#### 如何使用
+
+打开 EchoInk 设置中的「账号与会员」即可查看最新活动。如果页面已经打开，切回窗口时会自动更新。在手机和平板上，切回这个标签页也会更新。
+
+#### 下载与升级
+
+在 Obsidian 的第三方插件页检查更新。手动升级时，从本页下载 `main.js`、`manifest.json` 和 `styles.css`，替换插件目录里的同名文件，保留 `data.json`。EchoInk 需要 Obsidian 1.11.4 或更新版本。
+
+### English
+
+**2.10.9 · Membership offers stay in sync with the website**
+
+Type: Improved
+
+#### What's new
+
+- **Account & membership** now shows the latest offers from the EchoInk website. Offers disappear from the list when they end.
+- Subscription offers show the same number of bonus AI points per 30 days as the website. If an offer includes no bonus points, the card leaves out that line.
+
+#### How to use
+
+Open **Account & membership** in EchoInk settings to see current offers. If the page is already open, it refreshes when you switch back to the window. On phones and tablets, it also refreshes when you return to the tab.
+
+#### Download and upgrade
+
+Check for updates in Obsidian’s Community plugins settings. To upgrade manually, download `main.js`, `manifest.json` and `styles.css` from this release and replace the matching files in your plugin folder. Keep `data.json`. EchoInk requires Obsidian 1.11.4 or later.
+
 ## 2.10.8 - 2026-12-29
 <!-- release-type: fix -->
 ### 2.10.8 · 修复记忆优化中断和 PDF 译文缺页

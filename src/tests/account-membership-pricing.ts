@@ -1,7 +1,13 @@
+import type { MembershipSaleOffer } from "../membership/types";
 import * as assert from "node:assert/strict";
 import { formatEarlyOfferEndDate, getMaxPlanPricing, getMembershipPlanPricing, type MembershipProductPricing } from "../settings/account-membership-pricing";
-import { createUnavailableAccountAdapter, membershipPlanAction, membershipPrimaryAction } from "../settings/account-membership-model";
+import { createUnavailableAccountAdapter, membershipPlanAction, membershipPrimaryAction, saleOfferCopy } from "../settings/account-membership-model";
 
+export const betaBundle: MembershipSaleOffer = {
+  id: "public-beta-lifetime", slot: 1, product: "early", days: null, prices: { CNY: 6800, USD: null },
+  name: "公测买断礼包", nameEn: "Public Beta Lifetime Bundle", tag: "省 70.2%", tagEn: "Save 70.2%",
+  available: true, availability: "available", startsAt: 1798891200000
+};
 export const pricingProducts: readonly MembershipProductPricing[] = [
   { id: "early", prices: { CNY: 2990, USD: 999 }, days: null },
   { id: "month", prices: { CNY: 900, USD: 299 }, days: 30 },
@@ -26,6 +32,21 @@ export function runAccountMembershipPricingTests(): void {
   assert.deepEqual(plans.map(plan => [plan.id, plan.currency, plan.amountMinor]), [["early", "CNY", 2990], ["month", "CNY", 900], ["quarter", "CNY", 1900], ["year", "CNY", 4900]]);
   assert.deepEqual(plans.map(plan => [plan.comparisonAmountMinor, plan.savingsAmountMinor, plan.savingsPercent]), [[null, null, null], [null, null, null], [2700, 800, 30], [10950, 6050, 55]]);
   const base = createUnavailableAccountAdapter().read();
+  const translated = saleOfferCopy({ ...betaBundle, nameEn: null, tagEn: null }, true);
+  assert.deepEqual([translated.name, translated.tag], [betaBundle.name, betaBundle.tag]);
+  assert.equal(saleOfferCopy({ ...betaBundle, tag: null, tagEn: null }, true).tag, "");
+  const standard = ["month", "quarter", "year"];
+  assert.deepEqual(getMembershipPlanPricing("CNY", pricingProducts, []).map(row => row.id), standard);
+  const promo = { ...betaBundle, id: "promo", slot: 2, product: "month" as const, days: 31, prices: { CNY: 590, USD: null } };
+  const rows = getMembershipPlanPricing("CNY", pricingProducts, [promo, betaBundle]);
+  assert.deepEqual(rows.map(row => row.offer?.id ?? row.id), [betaBundle.id, "promo", ...standard]);
+  assert.deepEqual(rows.map(row => row.amountMinor), [6800, 590, 900, 1900, 4900]);
+  assert.equal(rows[3].savingsAmountMinor, 800, "regular savings use the regular monthly price");
+  for (const availability of ["sold_out", "owned", "unavailable"] as const) {
+    const vm = { ...base, salesOpen: true, products: pricingProducts, offers: [{ ...promo, availability, available: false }] };
+    assert.equal(membershipPlanAction(vm, "month", "CNY", false, true, promo).purchasable, false);
+    assert.ok(membershipPlanAction(vm, "month", "CNY", false, true).purchasable);
+  }
   for (const product of pricingProducts) {
     const vm = { ...base, salesOpen: true, maxSalesOpen: true, products: [product] };
     assert.equal(membershipPlanAction(vm, product.id, "CNY", false, true).purchasable, true);

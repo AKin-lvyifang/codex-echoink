@@ -41,6 +41,14 @@
 .echoink-iphone .ip-account-currency { margin-right: 2px; font-size: .5833em; }
 .echoink-iphone .ip-account-savings { align-self: center; margin-left: 6px; padding: 1px 6px; border-radius: 4px; background: var(--ip-accent); color: var(--ip-on-accent); font-size: .5em; font-weight: 600; }
 .echoink-iphone .ip-account-plan-detail { color: var(--ip-secondary); font-size: .75em; overflow-wrap: anywhere; }
+.echoink-iphone .ip-account-plans.has-offers { container-type: inline-size; }
+.echoink-iphone .ip-account-plan[data-offer-id] { --offer-ink: color-mix(in srgb, var(--ip-account-gold) 58%, var(--text-normal)); overflow-wrap: anywhere; }
+.echoink-iphone .ip-account-plan[data-offer-id] > .ip-account-savings { align-self: flex-start; margin: 2px 0; font-size: .75em; color: var(--offer-ink); background: color-mix(in srgb, var(--ip-account-gold) 12%, transparent); }
+.echoink-iphone .ip-account-plan .offer-term { white-space: nowrap; margin-bottom: 6px; }
+.echoink-iphone .ip-account-plan .offer-benefit { color: var(--offer-ink); white-space: nowrap; }
+.echoink-iphone .ip-account-plan .offer-description { color: var(--text-normal); margin-top: 6px; text-wrap: balance; }
+@container (max-width: 26em) { .echoink-iphone .ip-account-plans[lang="en"] > [data-offer-id] { grid-column: 1 / -1; } }
+@container (max-width: 20em) { .echoink-iphone .ip-account-plans > [data-offer-id] { grid-column: 1 / -1; } }
 .echoink-iphone .ip-account-plan .ip-button { align-self: stretch; width: 100%; margin-top: auto; }
 .echoink-iphone .ip-account-plan .ip-button-visible { flex: 1; justify-content: center; }
 .echoink-iphone .ip-account-scope { margin-top: 8px; font-size: .875em; }

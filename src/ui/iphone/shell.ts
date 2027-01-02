@@ -240,6 +240,7 @@ export class IPhoneShell {
     if (motion) entry.panel.classList.add(`eis-${motion}`);
     entry.scroll.scrollTop = entry.scrollTop;
     entry.scroll.scrollLeft = entry.scrollLeft;
+    entry.page.onShow?.();
     const focus = entry.focus;
     if (focus?.isConnected && entry.panel.contains(focus) && !focus.matches(":disabled") && !focus.closest("[hidden], [inert]")) {
       focus.focus({ preventScroll: true });

@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://echoink.cn">
-    <img width="1024" alt="EchoInk 2.10.7 Your agent can run Obsidian commands for you" src="assets/releases/echoink-agent-2.10.7-release.png">
+    <img width="1024" alt="EchoInk 2.10.9 Membership offers stay in sync with the website" src="assets/releases/echoink-agent-2.10.9-release.png">
   </a>
 </p>
 
@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://obsidian.md/plugins?id=codex-echoink"><img src="https://img.shields.io/badge/dynamic/json?logo=obsidian&color=7C3AED&label=downloads&query=%24%5B%22codex-echoink%22%5D.downloads&url=https%3A%2F%2Fraw.githubusercontent.com%2Fobsidianmd%2Fobsidian-releases%2Fmaster%2Fcommunity-plugin-stats.json&style=flat-square" alt="Downloads from Obsidian community plugins"></a>
-  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.8"><img src="https://img.shields.io/badge/version-2.10.8-0EA5E9?style=flat-square" alt="Version 2.10.8"></a>
+  <a href="https://github.com/AKin-lvyifang/codex-echoink/releases/tag/2.10.9"><img src="https://img.shields.io/badge/version-2.10.9-0EA5E9?style=flat-square" alt="Version 2.10.9"></a>
   <img src="https://img.shields.io/badge/platform-Desktop%20%2B%20Mobile%20Beta-16A34A?style=flat-square" alt="Desktop and Mobile Beta">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20base%20%2B%20Commercial%20PRO-475569?style=flat-square" alt="MIT base + Commercial PRO — see LICENSE"></a>
 </p>
@@ -175,7 +175,7 @@ The plugin file exceeds Obsidian Sync Standard's 5 MB per-file limit. Install or
 
 ## What's new
 
-**2.10.8** (2026-12-29) — Fixed repeated interruptions in memory optimization. PDF translations now keep image-only pages in order when you also select reading. See the [changelog](CHANGELOG.md) and [releases](https://github.com/AKin-lvyifang/codex-echoink/releases).
+**2.10.9** (2027-01-02) — Membership offers and bonus AI points in the plugin now match the EchoInk website. See the [changelog](CHANGELOG.md) and [releases](https://github.com/AKin-lvyifang/codex-echoink/releases).
 
 ## License
 

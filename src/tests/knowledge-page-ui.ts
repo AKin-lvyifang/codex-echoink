@@ -162,6 +162,13 @@ export async function runKnowledgePageUiTests(): Promise<void> {
   next = snapshot; await view.refresh();
   assert.equal(view.field("upgrade").hidden, true, "Old hosts retain unknown upgrade state without inventing zero work");
   assert.equal(root.querySelectorAll(".echoink-activity-heatmap").length, 1);
+  // The heatmap opens on the current year, while the activity fixture is from 2026.
+  root.querySelector<HTMLButtonElement>(".activity-range-trigger")!.click();
+  root.querySelector<HTMLInputElement>(".activity-range-start")!.value = "2026";
+  root.querySelector<HTMLInputElement>(".activity-range-end")!.value = "2026";
+  root.querySelector<HTMLButtonElement>(".activity-range-apply")!.click();
+  assert.deepEqual([scopesPushed, scopesPopped], [1, 1], "Applying the fixture year releases the editor keyboard scope");
+  scopesPushed = scopesPopped = 0;
   assert.ok(root.querySelector('[data-date="2026-10-18"]')!.getAttribute("aria-label")!.includes("新增2篇 · 整理1次"));
   const inbox = root.querySelectorAll(".knowledge-metric")[4] as HTMLButtonElement;
   inbox.click(); await tick(); assert.equal(settings, 1, "Unconfigured inbox opens settings");

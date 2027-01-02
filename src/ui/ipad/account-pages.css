@@ -46,6 +46,14 @@
 .echoink-ipad.pd-settings .pd-account-saving { align-self: center; margin-left: 6px; padding: 1px 6px; border-radius: 4px; color: var(--text-on-accent); background: var(--em-green, var(--interactive-accent)); font-size: .75rem; font-weight: 600; }
 .echoink-ipad.pd-settings .pd-account-plan-detail { color: var(--text-muted); font-size: .75em; line-height: 1.5; }
 .echoink-ipad.pd-settings .pd-account-current-plan { padding: 1px 6px; border-radius: 4px; color: var(--em-green, var(--interactive-accent)); background: color-mix(in srgb, var(--em-green, var(--interactive-accent)) 12%, transparent); font-size: .6875em; font-weight: 600; }
+.echoink-ipad.pd-settings .pd-account-plans.has-offers { container-type: inline-size; }
+.echoink-ipad.pd-settings .pd-account-plan[data-offer-id] { --offer-ink: color-mix(in srgb, var(--pd-account-gold) 58%, var(--text-normal)); overflow-wrap: anywhere; }
+.echoink-ipad.pd-settings .pd-account-plan[data-offer-id] > .pd-account-saving { align-self: flex-start; margin: 2px 0; font-size: .75em; color: var(--offer-ink); background: color-mix(in srgb, var(--pd-account-gold) 12%, transparent); }
+.echoink-ipad.pd-settings .pd-account-plan .offer-term { white-space: nowrap; margin-bottom: 6px; }
+.echoink-ipad.pd-settings .pd-account-plan .offer-benefit { color: var(--offer-ink); white-space: nowrap; }
+.echoink-ipad.pd-settings .pd-account-plan .offer-description { color: var(--text-normal); margin-top: 6px; text-wrap: balance; }
+@container (max-width: 26em) { .echoink-ipad.pd-settings .pd-account-plans[lang="en"] > [data-offer-id] { grid-column: 1 / -1; } }
+@container (max-width: 20em) { .echoink-ipad.pd-settings .pd-account-plans > [data-offer-id] { grid-column: 1 / -1; } }
 .echoink-ipad.pd-settings .pd-account-plan .pd-settings-action { align-self: stretch; margin-top: auto; }
 .echoink-ipad.pd-settings .pd-account-plan .pd-settings-action-visible { flex: 1; }
 .echoink-ipad.pd-settings .pd-account-redemption { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }

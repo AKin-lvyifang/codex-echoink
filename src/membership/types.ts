@@ -38,6 +38,20 @@ export interface MembershipSigningKey {
   publicKey: JsonWebKey;
 }
 export type MembershipProduct = MembershipProductPricing;
+export interface MembershipSaleOffer {
+  readonly id: string;
+  readonly slot: number;
+  readonly name: string;
+  readonly nameEn: string | null;
+  readonly product: "early" | "month" | "quarter" | "year";
+  readonly days: number | null;
+  readonly prices: { readonly CNY: number; readonly USD: number | null };
+  readonly tag: string | null;
+  readonly tagEn: string | null;
+  readonly available: boolean;
+  readonly availability: "available" | "owned" | "sold_out" | "unavailable";
+  readonly startsAt: number;
+}
 export interface MembershipEarlyOffer {
   readonly enabled: boolean;
   readonly limit: number | null;
@@ -54,7 +68,7 @@ export interface MembershipEntitlements {
   lifetime: boolean;
   isPro: boolean;
   subscription: { plan: "pro" | "max"; planId: string; startsAt: string; endsAt: string | null } | null;
-  next: { plan: "pro" | "max"; planId: string; startsAt: string; endsAt: string | null } | null;
+  next: { plan: "pro" | "max"; planId: string; planName?: string | null; planNameEn?: string | null; startsAt: string; endsAt: string | null } | null;
   sync: { status: "active" | "grace" | "none"; plan: "pro" | "max" | null; quotaBytes: number; readOnly: boolean; graceUntil: string | null; deviceLimit: number };
   devices: { limit: number; active: number; remaining: number };
   points: { balanceMilli: number; balance: string; nextExpiry: { at: number; milli: number; points: string } | null; monthly: number };
@@ -96,6 +110,7 @@ export interface MembershipRights {
   serverTime?: number;
   planId?: string | null;
   planName?: string | null;
+  planNameEn?: string | null;
   expiresAt?: number | string | null;
   startsAt?: number | string | null;
   devices?: { id: string; name: string; platform: string; verified: number | string }[];
@@ -133,7 +148,7 @@ export interface MembershipApiResponses {
   "/api/auth/password": { token: string };
   "/api/account": MembershipAccount;
   "/api/membership": MembershipRights & { serverTime: number };
-  "/api/products": { products: MembershipProduct[]; salesOpen?: boolean; maxSalesOpen?: boolean; proMonthlyPoints?: number; earlyOffer?: MembershipEarlyOffer | null; betaOffer?: MembershipRights["betaOffer"] };
+  "/api/products": { products: MembershipProduct[]; offers?: MembershipSaleOffer[]; salesOpen?: boolean; maxSalesOpen?: boolean; proMonthlyPoints?: number; earlyOffer?: MembershipEarlyOffer | null; betaOffer?: MembershipRights["betaOffer"] };
   "/api/devices/challenge": { challengeId: string; nonce: string };
   "/api/devices/activate": DeviceLeaseResponse;
   "/api/devices/lease": DeviceLeaseResponse;

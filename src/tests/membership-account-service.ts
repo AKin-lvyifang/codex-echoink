@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { AccountService, MembershipApiError, type MembershipTransport } from "../membership/account-service";
 import { deviceIdentity, encode, keyHash } from "../membership/crypto";
-import { PRO_CAPABILITIES, type LeaseClaims, type LocalAccountState, type MembershipStorage, type MembershipProduct, type MembershipEarlyOffer } from "../membership/types";
+import { PRO_CAPABILITIES, type LeaseClaims, type LocalAccountState, type MembershipStorage, type MembershipProduct, type MembershipSaleOffer, type MembershipEarlyOffer } from "../membership/types";
 import { getProPluginAccess } from "../membership/access";
 import { setMembershipLanguageProbe } from "../membership/messages";
-import { pricingProducts } from "./account-membership-pricing";
+import { betaBundle, pricingProducts } from "./account-membership-pricing";
 import type { AccountStatistics } from "../settings/account-membership-model";
 
 /** In-memory server and real ES256 leases; no network, mail, model or Vault. */
@@ -29,14 +29,15 @@ export async function runMembershipAccountServiceTests(): Promise<void> {
   const encoder = new TextEncoder();
   const account = (id = "A") => ({ id, email: `${id}@example.test`, name: id, joinedAt: "2026-10-08", avatar: null, passwordSet: true });
   const start = Date.parse("2026-10-08T00:00:00Z");
-  async function fixture(options: { active?: boolean; bound?: boolean; anonymous?: boolean } = {}) {
+  async function fixture(options: { lifetime?: boolean; active?: boolean; bound?: boolean; anonymous?: boolean } = {}) {
     let earlyAvailable = false; let offerStatus = "available";
     let salesOpen = false; let maxSalesOpen: boolean | undefined; const opened: string[] = [];
     let proMonthlyPoints: number | undefined;
-    let wall = start, state = options.active ? "active" : "free", offline = false, limit = false, invalidLease = false;
+    let wall = start, state = options.lifetime ? "lifetime" : options.active ? "active" : "free", offline = false, limit = false, invalidLease = false;
     let identityError: Error | null = null;
     let productsError: Error | null = null, rightsError: Error | null = null;
     let catalog: MembershipProduct[] | null = null;
+    let offers: MembershipSaleOffer[] | undefined;
     let earlyOffer: MembershipEarlyOffer | null | undefined;
     let saved: LocalAccountState = options.anonymous ? {} : { token: "A", account: account() };
     const activeDevices = new Set(options.bound ? ["A"] : []);
@@ -65,7 +66,7 @@ export async function runMembershipAccountServiceTests(): Promise<void> {
           { id: "month", prices: { CNY: 900, USD: 299 }, days: 30, available: true, availability: "available", currencies: ["CNY"] },
           { id: "quarter", prices: { CNY: 1900, USD: 699 }, days: 90, available: true, availability: "available", currencies: ["CNY"] },
           { id: "year", prices: { CNY: 4900, USD: 1999 }, days: 365, available: true, availability: "available", currencies: ["CNY"] },
-        ], salesOpen, maxSalesOpen, proMonthlyPoints, earlyOffer, betaOffer: { status: offerStatus, visible: offerStatus !== "stopped" } };
+        ], salesOpen, maxSalesOpen, proMonthlyPoints, ...(offers && { offers }), earlyOffer, betaOffer: { status: offerStatus, visible: offerStatus !== "stopped" } };
         const error = productsError;
         if (waitProducts) await waitProducts();
         if (error) throw error;
@@ -76,7 +77,8 @@ export async function runMembershipAccountServiceTests(): Promise<void> {
         if (rightsError) throw rightsError;
         const devices = activeDevices.has(token!) ? [{ id: `device-${token}`, name: "test", platform: "fixture", verified: wall }] : [];
         while (limit && devices.length < 3) devices.push({ id: `other-${devices.length}`, name: "other", platform: "fixture", verified: wall });
-        return { state, serverTime: wall, expiresAt: state === "active" ? expiresAt : null, deviceLimit: 3, devices, capabilities: [...PRO_CAPABILITIES] };
+        return { state, ...(options.lifetime && { planId: "early", planName: betaBundle.name, planNameEn: betaBundle.nameEn }),
+          serverTime: wall, expiresAt: state === "active" ? expiresAt : null, deviceLimit: 3, devices, capabilities: [...PRO_CAPABILITIES] };
       }
       if (path === "/api/redeem") { state = "active"; return {}; }
       if (path === "/api/devices/challenge") return { challengeId: "challenge", nonce: "nonce" };
@@ -96,7 +98,7 @@ export async function runMembershipAccountServiceTests(): Promise<void> {
     };
     const service = new AccountService(storage, transport, "https://fixture.invalid", url => opened.push(url), "https://fixture.invalid", () => "configured", () => wall);
     await service.initialize();
-    return { service, storage, calls, opened, maxSales(value: boolean | undefined) { maxSalesOpen = value; }, monthly(value: number | undefined) { proMonthlyPoints = value; }, sales(value: boolean) { salesOpen = value; }, early(value: boolean) { earlyAvailable = value; }, beta(value: string) { offerStatus = value; }, bindings: () => [...activeDevices], offline(value: boolean) { offline = value; }, limit(value: boolean) { limit = value; }, invalid(value: boolean) { invalidLease = value; }, wall(value: number) { wall = value; }, failIdentity(error: Error | null) { identityError = error; }, waitRights(value: (() => Promise<void>) | null) { waitRights = value; }, waitLease(value: (() => Promise<void>) | null) { waitLease = value; }, catalog(value: MembershipProduct[]) { catalog = value; }, offer(value: MembershipEarlyOffer | null | undefined) { earlyOffer = value; }, failProducts(error: Error | null) { productsError = error; }, failRights(error: Error | null) { rightsError = error; }, waitProducts(value: (() => Promise<void>) | null) { waitProducts = value; } };
+    return { service, storage, calls, opened, offers(value: MembershipSaleOffer[]) { offers = value; }, maxSales(value: boolean | undefined) { maxSalesOpen = value; }, monthly(value: number | undefined) { proMonthlyPoints = value; }, sales(value: boolean) { salesOpen = value; }, early(value: boolean) { earlyAvailable = value; }, beta(value: string) { offerStatus = value; }, bindings: () => [...activeDevices], offline(value: boolean) { offline = value; }, limit(value: boolean) { limit = value; }, invalid(value: boolean) { invalidLease = value; }, wall(value: number) { wall = value; }, failIdentity(error: Error | null) { identityError = error; }, waitRights(value: (() => Promise<void>) | null) { waitRights = value; }, waitLease(value: (() => Promise<void>) | null) { waitLease = value; }, catalog(value: MembershipProduct[]) { catalog = value; }, offer(value: MembershipEarlyOffer | null | undefined) { earlyOffer = value; }, failProducts(error: Error | null) { productsError = error; }, failRights(error: Error | null) { rightsError = error; }, waitProducts(value: (() => Promise<void>) | null) { waitProducts = value; } };
   }
   const maxShop = await fixture();
   assert.deepEqual(await maxShop.service.getNotices("2.9.5"), {
@@ -174,6 +176,35 @@ export async function runMembershipAccountServiceTests(): Promise<void> {
     assert.equal(shop.calls.length, beforeOrders, "orders can open before sales and login without contacting a payment API");
   } finally { shop.service.dispose(); }
 
+  const owner = await fixture({ lifetime: true, bound: true });
+  try {
+    const { membership } = owner.service.read();
+    assert.equal(membership.state, "lifetime");
+    assert.equal(membership.planName, betaBundle.name);
+    assert.equal(membership.planNameEn, betaBundle.nameEn);
+  } finally { owner.service.dispose(); }
+
+  const sale = await fixture({ anonymous: true });
+  try {
+    const other = { ...betaBundle, id: "second", slot: 2 };
+    sale.sales(true); sale.early(true); sale.offers([betaBundle, other]);
+    await sale.service.refresh(true);
+    const buy = (offer?: MembershipSaleOffer) => sale.service.actions.selectPlan!({ planId: "early", currency: "CNY", offer });
+    await buy(other); await buy(betaBundle);
+    assert.deepEqual(sale.opened, [other, betaBundle].map(item => `https://fixture.invalid/checkout?offer=${item.id}&currency=CNY&entry=plugin.plan.offer`));
+    const changed = { ...other, prices: { CNY: 8800, USD: null } };
+    sale.offers([betaBundle, changed]); await sale.service.refresh(true);
+    await assert.rejects(buy(other), { code: "PRODUCT_UNAVAILABLE" });
+    await buy(changed);
+    sale.offers([]); await sale.service.refresh(true);
+    await assert.rejects(buy(changed), { code: "PRODUCT_UNAVAILABLE" });
+    await assert.rejects(buy(), { code: "PRODUCT_UNAVAILABLE" });
+    sale.offers([other]); await sale.service.refresh(true);
+    sale.failProducts(new Error("offline")); await sale.service.refresh();
+    await assert.rejects(buy(other), { code: "PRODUCT_UNAVAILABLE" });
+    assert.equal(sale.opened.length, 3);
+  } finally { sale.service.dispose(); }
+
   const offer: MembershipEarlyOffer = { enabled: true, limit: 100, sold: 12, remaining: 88, major: null, endsAt: "2026-12-31" };
   const catalog = await fixture({ anonymous: true });
   try {
@@ -226,7 +257,7 @@ export async function runMembershipAccountServiceTests(): Promise<void> {
 
   const catalogFailure = await fixture({ active: true, bound: true });
   try {
-    catalogFailure.sales(true); catalogFailure.early(true); catalogFailure.offer(offer);
+    catalogFailure.sales(true); catalogFailure.early(true); catalogFailure.offer(offer); catalogFailure.offers([betaBundle]);
     await catalogFailure.service.refresh(true);
     const before = await catalogFailure.storage.read();
     const leaseRequests = catalogFailure.calls.filter(path => path === "/api/devices/lease").length;
@@ -242,6 +273,7 @@ export async function runMembershipAccountServiceTests(): Promise<void> {
     });
     const verifying = catalogFailure.service.actions.verify!();
     await cleared;
+    assert.equal(catalogFailure.service.read().offers, undefined);
     assert.equal(catalogFailure.service.read().earlyOffer, null, "a failed catalogue is cleared before a pending rights refresh finishes");
     await assert.rejects(catalogFailure.service.actions.selectPlan!({ planId: "early", currency: "CNY" }), error => error instanceof MembershipApiError && error.code === "PRODUCT_UNAVAILABLE");
     finishRights(); stopWaiting(); catalogFailure.waitRights(null); await verifying;

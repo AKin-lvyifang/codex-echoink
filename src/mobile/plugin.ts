@@ -607,6 +607,17 @@ async function flushTaskView(store: MobileStore): Promise<void> {
   await store.flush().catch(error => { if (!(error instanceof MobileTaskFileChanged)) throw error; });
 }
 
+// A native tab switch keeps the inner page mounted, so its onShow does not run.
+function refreshAccountOnTabReturn(view: ItemView, account: AccountService, showingAccount: () => boolean): void {
+  let away = false;
+  view.registerEvent(view.app.workspace.on("active-leaf-change", leaf => {
+    if (leaf !== view.leaf) { away = true; return; }
+    if (!away) return;
+    away = false;
+    if (showingAccount()) void account.refresh();
+  }));
+}
+
 export class EchoInkIPhoneView extends ItemView {
   private ui?: IPhoneWorkbench;
   private mounting?: Promise<void>;
@@ -645,6 +656,7 @@ export class EchoInkIPhoneView extends ItemView {
       openLegacy: page => this.showPage(page), openModule: module => this.openModule(module),
       renderMarkdown: (text, element, sourcePath) => { void MarkdownRenderer.render(this.app, normalizeMarkdownMath(text), element, sourcePath ?? "", this.markdown); }
     });
+    refreshAccountOnTabReturn(this, this.plugin.accountService, () => this.ui?.shell.activePageId === "iphone-settings-account");
     return this.mounting = this.ui.mount();
   }
   async whenReady(): Promise<void> { await this.mounting; }
@@ -756,6 +768,7 @@ export class EchoInkIPadSettingsView extends ItemView {
       },
       renderMarkdown: (text, element, sourcePath) => { void MarkdownRenderer.render(this.app, normalizeMarkdownMath(text), element, sourcePath ?? "", this.markdown); }
     });
+    refreshAccountOnTabReturn(this, this.plugin.accountService, () => this.ui?.shell.activePageId === "ipad-settings-account");
     const ui = this.ui;
     return this.mounting = ui.mount().then(() => { if (this.ui === ui) this.refreshSettings(); });
   }

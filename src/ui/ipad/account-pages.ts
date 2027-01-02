@@ -2,7 +2,7 @@ import { CAUSE } from "../../core/error-copy";
 import { mountSmartJudgmentAccount } from "../smart-judgment-surfaces";
 import { formatMobileDate, formatMobileDateTime } from "../../mobile/date-display";
 import { Notice } from "obsidian";
-import { membershipPlanAction, registrationGiftLabel, createUnavailableAccountAdapter, type AccountMembershipAdapter, type AccountMembershipViewModel, type MembershipState } from "../../settings/account-membership-model";
+import { lifetimePlanName, saleOfferCopy, membershipPlanAction, registrationGiftLabel, createUnavailableAccountAdapter, type AccountMembershipAdapter, type AccountMembershipViewModel, type MembershipState } from "../../settings/account-membership-model";
 import { formatEarlyOfferEndDate, getMembershipPlanPricing, type MembershipPlanId } from "../../settings/account-membership-pricing";
 import { createPluginEditionBadge } from "../../settings/plugin-edition-badge";
 import type { MobileShellPage } from "../mobile/shell-types";
@@ -13,7 +13,7 @@ import { el, settingsContent, settingsRow, settingsGroup, settingsToggle, settin
 const validPro = (vm: AccountMembershipViewModel): boolean => ["active", "lifetime", "offline-valid"].includes(vm.membership.state);
 const accountKey = (api: AccountMembershipAdapter): string | null => api.read().identity?.email.trim().toLowerCase() ?? null;
 const english = (ctx: IPadSettingsContext): boolean => ctx.host.settings().settingsLanguage === "en";
-const planNames: Record<MembershipPlanId, string> = { early: "早鸟终生买断", month: "PRO 月卡", quarter: "PRO 季卡", year: "PRO 年卡", "max-month": "Max 月卡", "max-quarter": "Max 季卡", "max-year": "Max 年卡" };
+const planNames: Record<MembershipPlanId, string> = { early: "终生买断", month: "PRO 月卡", quarter: "PRO 季卡", year: "PRO 年卡", "max-month": "Max 月卡", "max-quarter": "Max 季卡", "max-year": "Max 年卡" };
 const stateNames: Record<MembershipState, string> = { unavailable: "服务暂不可用", anonymous: "未登录", free: "免费版", active: "有效", lifetime: "终生买断权益", "offline-valid": "离线可用", "verification-required": "需要联网验证", expired: "已到期", revoked: "已撤销", "device-limit": "设备名额已满", "device-required": "本机待激活", scheduled: "尚未生效" };
 const emailValid = (email: string): boolean => /^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(email.trim());
 function cleanFailure(failure: unknown, secrets: string[]): string {
@@ -68,6 +68,7 @@ function accountView(ctx: IPadSettingsContext, api: AccountMembershipAdapter, id
 
 export function createAccountPage(ctx: IPadSettingsContext): MobileShellPage {
   const api: AccountMembershipAdapter = ctx.host.accountService ?? createUnavailableAccountAdapter(), v = accountView(ctx, api, "ipad-settings-account", "账号与会员");
+  v.page.onShow = () => { void ctx.host.accountService?.refresh?.(); };
   const head = el(ctx.document, "div", "pd-account-head-area"), notices = el(ctx.document, "div", "pd-account-notices"), usage = el(ctx.document, "div", "pd-account-stats"), benefits = el(ctx.document, "div", "pd-account-benefits"), plans = el(ctx.document, "div", "pd-account-plans");
   const usageHeading = heading(ctx, v.fields, "我的使用"); usageHeading.append(el(ctx.document, "span", "pd-account-location", t(ctx, "当前 Vault · 本地")));
   v.fields.prepend(head, notices); v.fields.append(usage);
@@ -121,7 +122,7 @@ export function createAccountPage(ctx: IPadSettingsContext): MobileShellPage {
         if (validPro(vm)) edition(ctx, name); else name.append(el(ctx.document, "span", "pd-account-free", t(ctx, stateNames[vm.membership.state])));
         const membership = vm.membership, planId = membership.planId ?? (membership.state === "lifetime" ? "early" : null);
         const lifetime = membership.state === "lifetime" || planId === "early";
-        const plan = lifetime ? t(ctx, planNames.early) : planId && planId in planNames ? t(ctx, planNames[planId as MembershipPlanId]) : membership.planName || "";
+        const plan = lifetime ? lifetimePlanName(membership, english(ctx)) : planId && planId in planNames ? t(ctx, planNames[planId as MembershipPlanId]) : membership.planName || "";
         const details = validPro(vm) || plan ? [plan, membership.state === "scheduled" && membership.startsAt ? (english(ctx) ? `Starts ${formatMobileDate(membership.startsAt)}` : `将于 ${formatMobileDate(membership.startsAt)} 生效`) : "", !lifetime && membership.expiresAt ? `${formatMobileDate(membership.expiresAt)} ${t(ctx, "到期")}` : "", membership.verifiedAt ? `${formatMobileDateTime(membership.verifiedAt, Date.now(), english(ctx) ? "en" : "zh-CN")} ${t(ctx, "已验证")}` : "", !["active", "lifetime", "free"].includes(membership.state) ? t(ctx, stateNames[membership.state]) : ""].filter(Boolean).join(" · ") : vm.identity.email;
         copy.append(name, el(ctx.document, "div", "pd-account-sub", details));
       } else {
@@ -163,7 +164,7 @@ export function createAccountPage(ctx: IPadSettingsContext): MobileShellPage {
       code.setAttribute("aria-label", t(ctx, "兑换码")); code.placeholder = t(ctx, "输入兑换码");
     }
     renderStatistics(ctx, usage, vm);
-    const nextPlans = JSON.stringify([vm.salesOpen, vm.products, vm.earlyOffer, vm.membership.planId, vm.membership.state, nextLanguage]);
+    const nextPlans = JSON.stringify([vm.salesOpen, vm.products, vm.offers, vm.proMonthlyPoints, vm.earlyOffer, vm.membership.planId, vm.membership.state, nextLanguage]);
     if (planKey !== nextPlans) { planKey = nextPlans; renderPlans(ctx, plans, vm, api); }
     update();
   }
@@ -198,17 +199,29 @@ function renderBenefits(ctx: IPadSettingsContext, parent: HTMLElement): void {
 }
 function renderPlans(ctx: IPadSettingsContext, parent: HTMLElement, vm: AccountMembershipViewModel, api: AccountMembershipAdapter): void {
   parent.replaceChildren();
-  for (const plan of getMembershipPlanPricing("CNY", vm.products)) {
+  parent.lang = english(ctx) ? "en" : "zh-CN";
+  const plans = getMembershipPlanPricing("CNY", vm.products, vm.offers);
+  parent.classList.toggle("has-offers", plans.some(plan => !!plan.offer));
+  for (const plan of plans) {
+    const offer = plan.offer, copy = offer && saleOfferCopy(offer, english(ctx), vm.proMonthlyPoints);
     const symbol = "¥";
     const money = (minor: number, daily = false) => (minor / 100).toLocaleString(english(ctx) ? "en-US" : "zh-CN", { minimumFractionDigits: daily ? 2 : 0, maximumFractionDigits: 2 });
-    const active = validPro(vm) && (vm.membership.planId ?? (vm.membership.state === "lifetime" ? "early" : null)) === plan.id;
-    const card = el(ctx.document, "article", `pd-account-plan${plan.id === "early" ? " is-early" : ""}`); card.dataset.planId = plan.id;
-    const name = el(ctx.document, "div", "pd-account-plan-name", t(ctx, planNames[plan.id]));
+    const active = !offer && validPro(vm) && (vm.membership.planId ?? (vm.membership.state === "lifetime" ? "early" : null)) === plan.id;
+    const card = el(ctx.document, "article", `pd-account-plan${offer || plan.id === "early" ? " is-early" : ""}`); card.dataset.planId = plan.id;
+    if (offer) card.dataset.offerId = offer.id;
+    const name = el(ctx.document, "div", "pd-account-plan-name", copy?.name ?? t(ctx, planNames[plan.id]));
     if (active) name.append(el(ctx.document, "span", "pd-account-current-plan", t(ctx, "使用中")));
     const price = el(ctx.document, "div", "pd-account-price"); price.append(el(ctx.document, "span", "pd-account-currency", symbol), el(ctx.document, "span", "", money(plan.amountMinor)));
     if (plan.id !== "early" && plan.savingsPercent !== null && plan.savingsPercent > 0) price.append(el(ctx.document, "span", "pd-account-saving", english(ctx) ? `Save ${plan.savingsPercent}%` : `省 ${plan.savingsPercent}%`));
-    card.append(name, price);
-    if (plan.id === "early") {
+    card.append(name);
+    if (copy?.tag) card.append(el(ctx.document, "span", "pd-account-saving", copy.tag));
+    card.append(price);
+    if (copy) {
+      card.append(el(ctx.document, "div", "pd-account-plan-detail offer-term", copy.term));
+      if (copy.points) card.append(el(ctx.document, "div", "pd-account-plan-detail offer-benefit", copy.points));
+      card.append(el(ctx.document, "div", "pd-account-plan-detail offer-benefit", copy.sync));
+      if (copy.details) card.append(el(ctx.document, "div", "pd-account-plan-detail offer-description", copy.details));
+    } else if (plan.id === "early") {
       card.append(el(ctx.document, "div", "pd-account-plan-detail", t(ctx, "赠 2000 AI 点数 · 90 天 1 GB 云同步")));
       const offerEndDate = formatEarlyOfferEndDate(vm.earlyOffer?.endsAt);
       if (offerEndDate) card.append(el(ctx.document, "div", "pd-account-plan-detail", english(ctx) ? offerEndDate.en : offerEndDate.zh));
@@ -216,15 +229,16 @@ function renderPlans(ctx: IPadSettingsContext, parent: HTMLElement, vm: AccountM
       card.append(el(ctx.document, "div", "pd-account-plan-detail", english(ctx) ? `${plan.days} days` : `${plan.days} 天`));
       if (plan.dailyAmountMinor !== null) card.append(el(ctx.document, "div", "pd-account-plan-detail", english(ctx) ? `About ${symbol}${money(plan.dailyAmountMinor, true)} / day` : `每天约 ${symbol}${money(plan.dailyAmountMinor, true)}`));
     }
-    const action = (current: AccountMembershipViewModel) => membershipPlanAction(current, plan.id, "CNY", validPro(current) && (current.membership.planId ?? (current.membership.state === "lifetime" ? "early" : null)) === plan.id, !!api.actions.selectPlan);
+    const action = (current: AccountMembershipViewModel) => membershipPlanAction(current, plan.id, "CNY", validPro(current) && (current.membership.planId ?? (current.membership.state === "lifetime" ? "early" : null)) === plan.id, !!api.actions.selectPlan, offer);
     const { purchasable, zh, en } = action(vm);
     const label = english(ctx) ? en : zh;
     const feedback = settingsError(ctx), button = el(ctx.document, "button", "pd-settings-action"); button.type = "button"; button.disabled = !purchasable;
     button.append(el(ctx.document, "span", "pd-settings-action-visible", label));
     button.onclick = () => {
-      if (button.disabled || !action(api.read()).purchasable) return;
+      if (button.disabled) return;
+      if (!action(api.read()).purchasable) { button.disabled = true; return; }
       button.disabled = true; feedback.hidden = true;
-      void api.actions.selectPlan!({ planId: plan.id, currency: "CNY" }).catch(error => showSettingsError(feedback, error, ctx)).finally(() => { button.disabled = !action(api.read()).purchasable; });
+      void api.actions.selectPlan!({ planId: plan.id, currency: "CNY", ...(offer && { offer }) }).catch(error => showSettingsError(feedback, error, ctx)).finally(() => { button.disabled = !action(api.read()).purchasable; });
     };
     card.append(button, feedback); parent.append(card);
   }

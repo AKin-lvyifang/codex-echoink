@@ -9,7 +9,7 @@ import { getProPluginAccess } from "../membership/access";
 import { ProPluginControls } from "../ui/pro-plugin-controls";
 import type { CapabilityAccess } from "../membership/types";
 import { createUnavailableAccountAdapter, type AccountActions, type AccountMembershipViewModel, type MembershipState } from "../settings/account-membership-model";
-import { lifetimeMaxQuote, pricingProducts } from "./account-membership-pricing";
+import { betaBundle, lifetimeMaxQuote, pricingProducts } from "./account-membership-pricing";
 import { createPluginEditionBadge } from "../settings/plugin-edition-badge";
 
 export async function runAccountMembershipSubscriptionTests(win: Window & typeof globalThis): Promise<void> {
@@ -80,7 +80,7 @@ export async function runAccountMembershipSubscriptionTests(win: Window & typeof
     mount({ ...model("lifetime"), salesOpen: true, products: quoted, membership: { ...model("lifetime").membership, verifiedAt: "09:30" }, entitlements }, entryActions);
     assert.equal(primaryOf(), null, "lifetime owners get no primary button");
     assert.ok(find("Max 首次 5 折"));
-    assert.match(parent.querySelector(".membership-copy p")?.textContent ?? "", /^早鸟终生买断 · 09:30 已验证$/);
+    assert.match(parent.querySelector(".membership-copy p")?.textContent ?? "", /^终生买断 · 09:30 已验证$/);
     assert.equal(series("pro").getAttribute("aria-pressed"), "true"); assert.ok(card("month") && !card("max-year"));
     series("max").click(); assert.equal(series("max").getAttribute("aria-pressed"), "true"); assert.ok(card("max-year") && !card("month"));
     assert.match(card("max-year")!.querySelector(".price")!.textContent!, /¥199\.5.*¥399/); assert.equal(card("max-year")!.querySelector(".plan-offer")!.textContent, "5 折");
@@ -125,6 +125,23 @@ export async function runAccountMembershipSubscriptionTests(win: Window & typeof
     assert.equal(planButton("month").textContent, "立即订阅"); assert.equal(planButton("quarter").textContent, "续费");
     assert.equal(planButton("early").disabled, false);
     planButton("month").click(); await settle(); assert.deepEqual(selections, ["month"]);
+    for (const language of ["zh-CN", "en"]) {
+      const english = language === "en";
+      const member = model("lifetime");
+      for (const [planName, planNameEn, expected] of [
+        ["早鸟终生买断", null, "Early lifetime"],
+        [betaBundle.name, betaBundle.nameEn, betaBundle.nameEn],
+        ["新年礼包", null, "新年礼包"]
+      ]) {
+        page?.dispose();
+        page = mountAccountMembership(parent, { app: new App(), language, actions: entryActions, openProviders() {},
+          viewModel: { ...member, membership: { ...member.membership, planName, planNameEn }, offers: [betaBundle] } });
+        assert.equal(parent.querySelector(".membership-copy p")?.textContent, english ? expected : planName);
+        const bundle = parent.querySelector("[data-offer-id]")!;
+        assert.equal(bundle.querySelector(".plan-title")!.textContent, english ? betaBundle.nameEn : betaBundle.name);
+        assert.equal(bundle.querySelector(".plan-offer")!.textContent, english ? betaBundle.tagEn : betaBundle.tag);
+      }
+    }
     const early = { id: "early" as const, prices: { CNY: 2370, USD: 999 }, days: null, available: true, availability: "available" as const, currencies: ["CNY" as const] };
     mount({ ...model("free"), salesOpen: true, products: [early] }, entryActions);
     assert.equal(planButton("early").textContent, "立即购买"); assert.equal(planButton("early").disabled, false);

@@ -238,7 +238,7 @@ const messages: Record<string, string> = {
   "预算编辑范围": "Budget scope",
   "默认分类": "Default category",
   // M10 account controls. Account names, emails and user content stay unchanged.
-  "早鸟终生买断": "Early lifetime",
+  "终生买断": "Lifetime",
   "PRO 月卡": "PRO Monthly",
   "PRO 季卡": "PRO Quarterly",
   "PRO 年卡": "PRO Annual",

@@ -12,7 +12,7 @@ const websitePages = {
 } as const;
 type WebsitePageEntry = keyof typeof websitePages;
 type WebsiteContentEntry = "plugin.news" | "plugin.skills.comparison";
-type WebsiteEntry = WebsitePageEntry | WebsiteContentEntry | "plugin.account.orders" | `plugin.plan.${MembershipPlanId}`;
+type WebsiteEntry = WebsitePageEntry | WebsiteContentEntry | "plugin.account.orders" | `plugin.plan.${MembershipPlanId | "offer"}`;
 const planIds: readonly string[] = ["early", "month", "quarter", "year", "max-month", "max-quarter", "max-year"];
 
 function websiteBaseURL(value: string): URL {
@@ -27,10 +27,17 @@ function withWebsiteEntry(url: URL, entry: WebsiteEntry): string {
   return url.href;
 }
 export function membershipWebsiteLink(
-  entry: WebsitePageEntry | "plugin.account.orders" | `plugin.plan.${MembershipPlanId}`,
-  options: { baseURL?: string; planId?: MembershipPlanId; currency?: "CNY" | "USD" } = {},
+  entry: Exclude<WebsiteEntry, WebsiteContentEntry>,
+  options: { baseURL?: string; planId?: MembershipPlanId; offerId?: string; currency?: "CNY" | "USD" } = {},
 ) {
   const base = websiteBaseURL(options.baseURL || membershipWebsiteUrl);
+  if (entry === "plugin.plan.offer") {
+    if (!options.offerId?.trim() || options.currency !== "CNY") throw new Error("Invalid membership offer");
+    const url = new URL("/checkout", base.origin);
+    url.searchParams.set("offer", options.offerId);
+    url.searchParams.set("currency", "CNY");
+    return withWebsiteEntry(url, entry);
+  }
   if (Object.hasOwn(websitePages, entry))
     return withWebsiteEntry(new URL(websitePages[entry as WebsitePageEntry], base.origin), entry);
   const plan = options.planId;

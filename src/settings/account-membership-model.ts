@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: LicenseRef-EchoInk-Pro
 // Scope and preserved rights: ../../LICENSE
 /** Account display and action contracts; service owns authentication and entitlements. */
-import type { MembershipEarlyOffer, MembershipEntitlements } from "../membership/types";
-import { isMaxPlanId, isValidMembershipProduct } from "./account-membership-pricing";
+import type { MembershipEarlyOffer, MembershipEntitlements, MembershipSaleOffer } from "../membership/types";
+import { isMaxPlanId, isValidMembershipProduct, isValidSaleOffer } from "./account-membership-pricing";
 import type { MembershipCurrency, MembershipPlanId, MembershipProductPricing } from "./account-membership-pricing";
 export type MembershipState = "unavailable" | "anonymous" | "free" | "active" | "lifetime" | "offline-valid" | "verification-required" | "expired" | "revoked" | "device-limit" | "device-required" | "scheduled";
 export type AccountAvatar = "initial" | { readonly url: string };
@@ -51,6 +51,7 @@ export interface AccountMembershipViewModel {
     readonly state: MembershipState;
     readonly planId: string | null;
     readonly planName: string | null;
+    readonly planNameEn?: string | null;
     readonly expiresAt: string | null;
     readonly startsAt?: string | null;
     readonly verifiedAt: string | null;
@@ -66,6 +67,7 @@ export interface AccountMembershipViewModel {
   readonly maxSalesOpen?: boolean;
   readonly earlyOffer?: MembershipEarlyOffer | null;
   readonly products?: readonly MembershipProductPricing[];
+  readonly offers?: readonly MembershipSaleOffer[];
   /** Public catalogue allowance; independent of this account's own monthly grant. */
   readonly proMonthlyPoints?: number;
   readonly activityGifts?: readonly AccountActivityGift[];
@@ -84,7 +86,7 @@ export interface AccountActions {
   readonly signOut?: () => Promise<void>;
   readonly redeem?: (code: string) => Promise<void>;
   /** Open the selected website plan; never creates an order or grants rights in the plugin. */
-  readonly selectPlan?: (input: { planId: MembershipPlanId; currency: MembershipCurrency }) => Promise<void>;
+  readonly selectPlan?: (input: { planId: MembershipPlanId; currency: MembershipCurrency; offer?: MembershipSaleOffer }) => Promise<void>;
   /** Open website orders in the system browser; website authentication owns the return path. */
   readonly openOrders?: () => Promise<void>;
   readonly verify?: () => Promise<void>;
@@ -110,8 +112,41 @@ export function createUnavailableAccountAdapter(provider: AccountMembershipViewM
   };
 }
 
-/** All three account surfaces share the server's offer and ownership decision. */
-export function membershipPlanAction(vm: AccountMembershipViewModel, planId: MembershipPlanId, _currency: MembershipCurrency, current: boolean, canSelect: boolean): { purchasable: boolean; zh: string; en: string } {
+/** A purchase keeps its own name even after the catalogue replaces its slot. */
+export function lifetimePlanName(member: AccountMembershipViewModel["membership"], english: boolean): string {
+  if (!english) return member.planName || "终生买断";
+  if (member.planNameEn) return member.planNameEn;
+  if (member.planName === "早鸟终生买断" || member.planName === "早鸟买断") return "Early lifetime";
+  return member.planName && member.planName !== "终生买断" ? member.planName : "Lifetime";
+}
+
+export function saleOfferCopy(offer: MembershipSaleOffer, english: boolean, proMonthlyPoints = 0) {
+  const lifetime = offer.product === "early";
+  const subscriptionPoints = proMonthlyPoints > 0
+    ? (english ? `${proMonthlyPoints} AI points / 30 days` : `每 30 天 ${proMonthlyPoints} AI 点数`)
+    : null;
+  return {
+    name: english ? offer.nameEn || offer.name : offer.name,
+    tag: (english ? offer.tagEn || offer.tag : offer.tag) ?? "",
+    term: lifetime ? (english ? "Pay once, use forever" : "一次购买，终生可用") : (english ? `${offer.days} days` : `${offer.days} 天`),
+    points: lifetime ? (english ? "2000 AI points" : "赠 2000 AI 点数") : subscriptionPoints,
+    sync: lifetime ? (english ? "90 days of 1 GB cloud sync" : "90 天 1 GB 云同步") : (english ? "1 GB cloud sync" : "1 GB 云同步"),
+    details: lifetime ? (english ? "Lifetime advanced features, including all future updates" : "永久进阶功能，含未来所有更新") : ""
+  };
+}
+
+/** Recheck the specific offer shown, never another offer for the same product. */
+export function membershipPlanAction(vm: AccountMembershipViewModel, planId: MembershipPlanId, _currency: MembershipCurrency, current: boolean, canSelect: boolean, offer?: MembershipSaleOffer): { purchasable: boolean; zh: string; en: string } {
+  if (offer || (planId === "early" && vm.offers !== undefined)) {
+    const latest = vm.offers?.find(item => item.id === offer?.id);
+    if (latest?.availability === "owned") return { purchasable: false, zh: "已拥有", en: "Owned" };
+    if (latest?.availability === "sold_out") return { purchasable: false, zh: "售罄", en: "Sold out" };
+    if (!offer || !latest || !isValidSaleOffer(latest) || latest.product !== planId || latest.days !== offer.days
+      || latest.prices.CNY !== offer.prices.CNY || !vm.salesOpen || latest.available !== true || latest.availability !== "available") {
+      return { purchasable: false, zh: "暂不可购买", en: "Unavailable" };
+    }
+    return { purchasable: canSelect, zh: "立即购买", en: "Buy now" };
+  }
   const product = vm.products?.find(item => item.id === planId);
   if (planId === "early" && product?.availability === "owned") return { purchasable: false, zh: "已拥有", en: "Owned" };
   if (planId === "early" && (product?.availability === "paused" || product?.availability === "sold_out")) return { purchasable: false, zh: "售罄", en: "Sold out" };

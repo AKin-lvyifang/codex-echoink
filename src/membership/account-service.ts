@@ -17,6 +17,7 @@ import type {
   CapabilityAccess,
   MembershipApiResponses,
   MembershipProduct,
+  MembershipSaleOffer,
   MembershipEarlyOffer,
   MembershipRights,
   CheckInSummary,
@@ -86,6 +87,7 @@ export class AccountService implements CapabilityAccess {
   private readonly skillSessionId = crypto.randomUUID();
   private refreshGeneration = -1;
   private products: MembershipProduct[] = [];
+  private offers?: MembershipSaleOffer[];
   private proMonthlyPoints = 0;
   private salesOpen = false;
   private maxSalesOpen = false;
@@ -169,11 +171,15 @@ export class AccountService implements CapabilityAccess {
       openOrders: async () => {
         this.openWebsite(membershipWebsiteLink("plugin.account.orders", { baseURL: this.websiteUrl }));
       },
-      selectPlan: async ({ planId }) => {
+      selectPlan: async ({ planId, offer }) => {
         this.assertCurrent(this.operation());
         // Every family uses the same catalogue validation as its purchase button.
         if (planId.startsWith("max-") && !this.state.account) throw new MembershipApiError("AUTH_REQUIRED");
-        if (!["early", "month", "quarter", "year", "max-month", "max-quarter", "max-year"].includes(planId) || !membershipPlanAction(this.read(), planId, "CNY", false, true).purchasable) throw new MembershipApiError("PRODUCT_UNAVAILABLE");
+        if (!["early", "month", "quarter", "year", "max-month", "max-quarter", "max-year"].includes(planId) || !membershipPlanAction(this.read(), planId, "CNY", false, true, offer).purchasable) throw new MembershipApiError("PRODUCT_UNAVAILABLE");
+        if (offer) {
+          this.openWebsite(membershipWebsiteLink("plugin.plan.offer", { baseURL: this.websiteUrl, offerId: offer.id, currency: "CNY" }));
+          return;
+        }
         this.openWebsite(membershipWebsiteLink(`plugin.plan.${planId}`, { baseURL: this.websiteUrl, planId, currency: "CNY" }));
       },
     };
@@ -717,6 +723,7 @@ export class AccountService implements CapabilityAccess {
   }
   private clearProducts(): void {
     this.products = [];
+    this.offers = undefined;
     this.proMonthlyPoints = 0;
     this.salesOpen = false;
     this.maxSalesOpen = false;
@@ -724,6 +731,7 @@ export class AccountService implements CapabilityAccess {
   }
   private updateProducts(products: MembershipApiResponses["/api/products"]): void {
     this.products = products.products;
+    this.offers = products.offers;
     this.proMonthlyPoints = Number.isSafeInteger(products.proMonthlyPoints) && products.proMonthlyPoints! > 0 ? products.proMonthlyPoints! : 0;
     this.salesOpen = products.salesOpen === true;
     this.maxSalesOpen = products.maxSalesOpen === true;
@@ -909,6 +917,7 @@ export class AccountService implements CapabilityAccess {
         state,
         planId: rights?.planId || null,
         planName: rights?.planName || null,
+        planNameEn: rights?.planNameEn || null,
         expiresAt: rights?.expiresAt
           ? new Date(rights.expiresAt).toLocaleString()
           : null,
@@ -931,6 +940,7 @@ export class AccountService implements CapabilityAccess {
         deviceLimit: rights?.deviceLimit || null,
       },
       products: this.products,
+      offers: this.offers,
       proMonthlyPoints: this.proMonthlyPoints,
       salesOpen: this.salesOpen,
       maxSalesOpen: this.maxSalesOpen,

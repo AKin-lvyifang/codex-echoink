@@ -521,6 +521,55 @@
   background: var(--gold-bg);
 }
 
+/* Align titles, prices and actions across a row while keeping each offer’s details together. */
+.echoink-desktop-account-settings .echoink-account .plan-grid.has-offer-catalog .plan {
+  grid-row: span 5;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.echoink-desktop-account-settings .echoink-account .plan-grid.has-offer-catalog .plan-title {
+  font-size: var(--f12);
+}
+
+.echoink-desktop-account-settings .echoink-account .plan-grid.has-offer-catalog :is(.plan-daily, .plan-comparison) {
+  font-size: var(--f11);
+  line-height: 1.6;
+}
+
+.echoink-desktop-account-settings .echoink-account .plan-grid.has-offer-catalog :is(.price-term, .plan-offer) {
+  font-size: var(--f10);
+  min-height: 0;
+}
+
+.echoink-desktop-account-settings .echoink-account .plan-grid.has-offer-catalog .price {
+  line-height: 1.3;
+}
+
+.echoink-desktop-account-settings .echoink-account .plan-grid.has-offer-catalog {
+  margin-top: 10px;
+}
+
+.echoink-desktop-account-settings .echoink-account .plan-description {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+  min-width: 0;
+}
+
+.echoink-desktop-account-settings .echoink-account .plan-description .plan-comparison {
+  padding-bottom: 0;
+}
+
+.echoink-desktop-account-settings .echoink-account .plan[data-offer-id] .price-term {
+  white-space: nowrap;
+}
+
+.echoink-desktop-account-settings .echoink-account .plan[data-offer-id] .plan-comparison {
+  color: var(--text);
+  text-wrap: balance;
+}
+
 .echoink-desktop-account-settings .echoink-account .plan .plan-title {
   font-size: var(--f13);
   font-weight: 500;

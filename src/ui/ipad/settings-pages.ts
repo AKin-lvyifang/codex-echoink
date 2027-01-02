@@ -81,6 +81,10 @@ export class IPadSettings {
       this.refresh(); return;
     }
     if (!this.mounted) { await this.mount(category); return; }
+    // Revealing the existing settings tab can leave its account pane mounted and visible.
+    if ((!category || category === "account") && this.shell.activePageId === "ipad-settings-account") {
+      void this.host.accountService?.refresh?.();
+    }
     if (category) {
       const id = aliases[category] ?? category;
       if (await this.shell.selectCategory(id)) await this.shell.activePageShell?.backTo(`ipad-settings-${id}`);

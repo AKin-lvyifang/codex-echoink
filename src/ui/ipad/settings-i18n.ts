@@ -4,7 +4,7 @@ const english: Record<string, string> = {
   "登录密码": "Login password",
   "修改密码": "Change password",
   "设置密码": "Set password",
-  "早鸟终生买断": "Early lifetime",
+  "终生买断": "Lifetime",
   "PRO 月卡": "PRO Monthly",
   "PRO 季卡": "PRO Quarterly",
   "PRO 年卡": "PRO Annual",

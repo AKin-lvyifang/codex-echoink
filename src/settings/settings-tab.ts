@@ -775,6 +775,7 @@ export class CodexSettingTab extends PluginSettingTab {
       pageTitle.nameEl.id = SETTINGS_TITLE_ID;
 
       const activeTab = this.activeSettingsTab();
+      const enteringAccount = activeTab === "account" && this.lastRenderedSettingsTab !== "account";
       if (!Platform.isDesktopApp) this.plugin.settings.settingsTab = activeTab as SettingsTab;
       this.renderTopTabs(tabsEl, activeTab);
       bodyEl.setAttr("id", SETTINGS_PANEL_ID);
@@ -830,6 +831,14 @@ export class CodexSettingTab extends PluginSettingTab {
           if (this.desktopAccount) this.desktopAccount.mount(bodyEl);
           else this.desktopAccount = mountDesktopAccountMembership(bodyEl, options);
         } else this.accountPage = mountAccountMembership(bodyEl, options);
+        const refreshAccount = () => { void this.plugin.accountService?.refresh?.(); };
+        if (enteringAccount) refreshAccount();
+        // The main window already refreshes on focus. Obsidian can host settings in a separate window.
+        const owner = bodyEl.ownerDocument.defaultView;
+        if (owner && owner !== window) {
+          owner.addEventListener("focus", refreshAccount);
+          this.membershipRowsDisposers.push(() => owner.removeEventListener("focus", refreshAccount));
+        }
       } else if (activeTab === "todos") {
         this.renderTodosSettings(bodyEl);
       } else {

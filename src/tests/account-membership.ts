@@ -9,7 +9,7 @@ import { mountAccountMembership, appendAccountComingSoon } from "../settings/acc
 import { createUnavailableAccountAdapter, type AccountMembershipViewModel } from "../settings/account-membership-model";
 import { normalizeSettingsData, DEFAULT_SETTINGS } from "../settings/settings";
 import { prepareDocument, fixture, mountDefinitions } from "./settings-search-dom";
-import { pricingProducts, runAccountMembershipPricingTests } from "./account-membership-pricing";
+import { betaBundle, pricingProducts, runAccountMembershipPricingTests } from "./account-membership-pricing";
 import { runAccountMembershipSubscriptionTests } from "./account-membership-subscription";
 import { displayedTooltipsForTests } from "./obsidian-shim";
 import { renderDesktopCloudSync } from "../settings/cloud-sync-settings";
@@ -392,6 +392,45 @@ export async function runAccountMembershipTests(win: Window & typeof globalThis)
   findButton(f.tab.containerEl, "登录 / 注册").click(); f.tab.hide(); assert.equal(openTestModals.length, 0, "settings hide disposes the account component"); native.cleanup();
   native = mountDefinitions(f.tab); await scheduler.flush(); assert.ok(f.tab.containerEl.querySelector(".echoink-account"));
   native.cleanup(); f.registrations.forEach(cleanup => cleanup()); f.tab.containerEl.remove();
+  const desktop = fixture(win, "zh-CN");
+  const listeners = new Set<() => void>();
+  let offers = [betaBundle], requests = 0, finish!: () => void;
+  const catalogAdapter = {
+    ...createUnavailableAccountAdapter(), checkCapability: () => false,
+    read: () => ({ ...vm, offers, salesOpen: true, serviceAvailable: true, products: pricingProducts }),
+    subscribe(fn: () => void) { listeners.add(fn); return () => listeners.delete(fn); },
+    async refresh() {
+      requests++;
+      await new Promise<void>(resolve => { finish = resolve; });
+      offers = [{ ...betaBundle, id: `replacement-${requests}` }];
+      listeners.forEach(listener => listener());
+    }
+  };
+  Object.assign(desktop.plugin, { accountService: catalogAdapter });
+  Platform.isDesktopApp = true;
+  try {
+    const settings = mountDefinitions(desktop.tab);
+    await scheduler.flush();
+    const switchTo = async (tab: string) => {
+      desktop.tab.containerEl.querySelector<HTMLButtonElement>(`button[data-settings-tab="${tab}"]`)!.click();
+      await scheduler.flush();
+    };
+    const offerId = () => desktop.tab.containerEl.querySelector<HTMLElement>("[data-offer-id]")?.dataset.offerId;
+    await switchTo("account");
+    assert.equal(requests, 1);
+    assert.equal(offerId(), betaBundle.id);
+    finish(); await scheduler.flush();
+    assert.equal(offerId(), "replacement-1");
+    await switchTo("general"); await switchTo("account");
+    assert.equal(requests, 2);
+    assert.equal(offerId(), "replacement-1");
+    finish(); await scheduler.flush();
+    assert.equal(offerId(), "replacement-2");
+    settings.cleanup();
+  } finally {
+    desktop.tab.hide(); desktop.registrations.forEach(cleanup => cleanup()); desktop.tab.containerEl.remove();
+    Platform.isDesktopApp = previousDesktop;
+  }
   await runAccountMembershipSubscriptionTests(win);
   console.log("PASS account membership: unavailable adapter, partial data, all-range filtering, transient forms, keyboard, parity, native navigation/persistence and teardown");
 }

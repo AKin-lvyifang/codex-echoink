@@ -5,9 +5,10 @@ import { ownedEl } from "../ui/owned-dom";
 // Scope and preserved rights: ../../LICENSE
 import { Modal, Notice, setIcon, type App } from "obsidian";
 import { createOriginButton, createOriginInput, disposeOriginControls } from "./origin-controls";
-import { membershipPlanAction, membershipPrimaryAction, registrationGiftLabel } from "./account-membership-model";
+import { lifetimePlanName, saleOfferCopy, membershipPlanAction, membershipPrimaryAction, registrationGiftLabel } from "./account-membership-model";
 import type { AccountActions, AccountAvatar, AccountMembershipViewModel, AccountRank, MembershipState } from "./account-membership-model";
 import { formatEarlyOfferEndDate, getMaxPlanPricing, getMembershipPlanPricing, isMaxPlanId, type MembershipPlanId } from "./account-membership-pricing";
+import type { MembershipSaleOffer } from "../membership/types";
 import { MobileViewport } from "../ui/mobile/viewport";
 import { createSettingsNavigationRow, showSettingsInlineConfirmation } from "./settings-v2";
 import { createPluginEditionBadge } from "./plugin-edition-badge";
@@ -36,7 +37,7 @@ function button(parent: HTMLElement, text: string, cls: string, action?: () => v
 }
 type ProfileDraft = { name: string; avatar?: File | null; imageUrl: string | null; ownedUrl: string | null };
 const plans = [
-  { id: "early", zh: "早鸟终生买断", en: "Early lifetime" },
+  { id: "early", zh: "终生买断", en: "Lifetime" },
   { id: "month", zh: "PRO 月卡", en: "PRO Monthly" },
   { id: "quarter", zh: "PRO 季卡", en: "PRO Quarterly" },
   { id: "year", zh: "PRO 年卡", en: "PRO Annual" }
@@ -44,7 +45,7 @@ const plans = [
 const MAX_WORDS: Record<"max-month" | "max-quarter" | "max-year", [string, string]> = { "max-month": ["月卡", "Monthly"], "max-quarter": ["季卡", "Quarterly"], "max-year": ["年卡", "Annual"] };
 const subscriptionLabels: Record<string, [string, string]> = {
   beta: ["内测 PRO", "Beta PRO"],
-  early: ["早鸟终生买断", "Early lifetime"], month: ["PRO 月卡", "PRO Monthly"],
+  early: ["终生买断", "Lifetime"], month: ["PRO 月卡", "PRO Monthly"],
   quarter: ["PRO 季卡", "PRO Quarterly"], year: ["PRO 年卡", "PRO Annual"]
 };
 const stateLabels: Record<MembershipState, [string, string]> = {
@@ -438,7 +439,7 @@ export function mountAccountMembership(parent: HTMLElement, options: PageOptions
   const disposeCloudSync = desktop && vm.identity ? options.mountCloudSync?.(page, (title, render) => show(title, (body, modal) => { modal.afterClose = render(body); })) : undefined;
   const membership = el(page, "section", desktop ? "desktop-account-plans" : "membership-section");
   if (desktop) membership.dataset.accountSection = "plans";
-  const plansHeading = heading(membership, desktop ? t("购买方案", "Plans") : t("订阅管理", "Subscription"));
+  const plansHeading = heading(membership, desktop ? t("订阅套餐", "Plans") : t("订阅管理", "Subscription"));
   if (desktop) plansHeading.classList.add("desktop-account-plans-heading");
   const panel = desktop ? membership : el(membership, "div", "panel membership-panel");
   const compactAuthorization = !!desktop && !!vm.identity && (valid || vm.membership.state === "free") && !vm.verificationError;
@@ -451,7 +452,7 @@ export function mountAccountMembership(parent: HTMLElement, options: PageOptions
   const memberCopy = el(summary, "div", "membership-copy");
   // 头部只留事实：身份 · 到期日或验证时间（方哥 11-08 定，Demo d7353ff8）；长说明句不进头部。
   const currentPlan = plans.find(item => item.id === currentPlanId);
-  const planWord = currentPlanId === "early" ? t("早鸟终生买断", "Early lifetime") : currentPlanId === "beta" ? t("内测", "Beta")
+  const planWord = currentPlanId === "early" ? lifetimePlanName(vm.membership, !zh) : currentPlanId === "beta" ? t("内测", "Beta")
     : isMaxPlanId(currentPlanId ?? "") ? `Max ${t(...MAX_WORDS[currentPlanId as keyof typeof MAX_WORDS])}` : currentPlan ? t(currentPlan.zh, currentPlan.en) : currentPlanLabel;
   // 桌面日期只到天；时分秒留给排查场景。
   const dayOnly = (value: string) => desktop ? value.replace(/[\sT,]+\d{1,2}:\d{2}(?::\d{2})?.*$/, "") : value;
@@ -670,8 +671,8 @@ export function mountAccountMembership(parent: HTMLElement, options: PageOptions
   if (desktop) { const orders = createSettingsNavigationRow(memberFooter, { title: t("我的订单", "My orders"), onActivate: openOrders }); orders.disabled = !actions.openOrders; }
   else { const orders = button(memberFooter, t("我的订单", "My orders"), "quiet", openOrders); orders.disabled = !actions.openOrders; }
   if (!desktop) el(memberFooter, "span", "", t("AI 需自备 API Key，模型调用费另计", "Bring your own API key; model costs are separate"));
-  const intro = el(details, "div", "plans-intro");
   if (!desktop) {
+    const intro = el(details, "div", "plans-intro");
     if (!valid) el(intro, "p", "", t("升级 PRO，使用财务、英文日记、PDF 精读和 @Agent 正文管家。", "Upgrade to PRO for Finance, English Diary, PDF reading and @Agent in notes."));
     el(intro, "p", "", t("详细功能见下方 PRO 版本功能权益介绍。", "Explore PRO features in the benefits section below."));
   }
@@ -689,13 +690,14 @@ export function mountAccountMembership(parent: HTMLElement, options: PageOptions
     minimumFractionDigits: savings && amountMinor % 100 !== 0 ? 2 : 0,
     maximumFractionDigits: 2
   });
-  const planButton = (card: HTMLElement, planId: MembershipPlanId, current: boolean) => {
-    const planAction = () => membershipPlanAction(options.read?.() ?? vm, planId, currency, current, !!actions.selectPlan);
+  const planButton = (card: HTMLElement, planId: MembershipPlanId, current: boolean, offer?: MembershipSaleOffer) => {
+    const planAction = () => membershipPlanAction(options.read?.() ?? vm, planId, currency, current, !!actions.selectPlan, offer);
     const { purchasable, zh: zhLabel, en: enLabel } = planAction();
     const purchase = button(card, t(zhLabel, enLabel), current ? "secondary is-current" : "secondary", purchasable ? () => {
-      if (purchase.disabled || !planAction().purchasable) return;
+      if (purchase.disabled) return;
+      if (!planAction().purchasable) { purchase.disabled = true; return; }
       purchase.disabled = true;
-      void actions.selectPlan!({ planId, currency: "CNY" }).catch(error => new Notice(failText(error, ["未能打开购买页面。", "Could not open the purchase page."], NEXT.checkNetwork))).finally(() => { purchase.disabled = !planAction().purchasable; });
+      void actions.selectPlan!({ planId, currency, ...(offer && { offer }) }).catch(error => new Notice(failText(error, ["未能打开购买页面。", "Could not open the purchase page."], NEXT.checkNetwork))).finally(() => { purchase.disabled = !planAction().purchasable; });
     } : undefined);
     purchase.disabled = !purchasable;
     if (current) purchase.setAttribute("aria-current", "true");
@@ -738,23 +740,37 @@ export function mountAccountMembership(parent: HTMLElement, options: PageOptions
       planButton(card, pricing.id, current);
     }
   };
-  const pricingRows = getMembershipPlanPricing("CNY", vm.products);
+  const pricingRows = getMembershipPlanPricing("CNY", vm.products, vm.offers);
   const renderProPlans = () => { for (const pricing of pricingRows) {
     const plan = plans.find(item => item.id === pricing.id)!;
-    const card = el(planGrid, "article", `plan${plan.id === "early" ? " is-early" : ""}`);
+    const offer = pricing.offer;
+    const copy = offer && saleOfferCopy(offer, !zh, vm.proMonthlyPoints);
+    const card = el(planGrid, "article", `plan${offer || plan.id === "early" ? " is-early" : ""}`);
     card.dataset.planId = plan.id;
-    el(card, "strong", "plan-title", zh ? plan.zh : plan.en);
+    if (offer) card.dataset.offerId = offer.id;
+    el(card, "strong", "plan-title", copy?.name ?? (zh ? plan.zh : plan.en));
     const badge = desktop ? pricing.savingsPercent && pricing.savingsPercent > 0 && pricing.savingsAmountMinor != null ? t(`省 ${pricing.savingsPercent}%`, `Save ${pricing.savingsPercent}%`) : "" : pricing.savingsAmountMinor != null && pricing.savingsPercent != null && pricing.savingsPercent > 0
       ? t(`约 ${(pricing.amountMinor / pricing.comparisonAmountMinor! * 10).toFixed(1).replace(/\.0$/, "")} 折`, `Save ${pricing.savingsPercent}%`)
-      : plan.id === "early" ? t("早鸟专享", "Early bird") : t("灵活体验", "Flexible access");
-    planOffer(card, badge);
+      : plan.id === "early" ? "" : t("灵活体验", "Flexible access");
+    planOffer(card, copy?.tag ?? badge);
     const price = el(card, "div", "price");
     const amount = el(price, "span", "price-amount");
     el(amount, "span", "", currencySymbol);
     el(amount, "span", "", money(pricing.amountMinor));
+    const description = desktop && vm.offers !== undefined ? el(card, "div", "plan-description") : card;
+    if (copy) {
+      el(price, "small", "price-term", copy.term);
+      const gift = el(description, "p", "plan-daily plan-gift");
+      const lines = el(gift, "span", "plan-gift-copy");
+      if (copy.points) el(lines, "span", "plan-gift-line", copy.points);
+      el(lines, "span", "plan-gift-line", copy.sync);
+      if (copy.details) el(description, "p", "plan-comparison", copy.details);
+      planButton(card, pricing.id, false, offer);
+      continue;
+    }
     if (!desktop || plan.id !== "early") el(price, "small", "price-term", plan.id === "early" ? t("一次购买", "one payment") : t(`${pricing.days} 天`, `${pricing.days} days`));
     else el(price, "small", "price-term").setAttribute("aria-hidden", "true");
-    if (desktop) el(card, "p", "plan-daily", pricing.dailyAmountMinor == null ? "" : dailyPrice(pricing.dailyAmountMinor));
+    if (desktop) el(description, "p", "plan-daily", pricing.dailyAmountMinor == null ? "" : dailyPrice(pricing.dailyAmountMinor));
     if (plan.id === "early") {
       const gift = el(card, "p", desktop ? "plan-benefits plan-gift" : "plan-daily plan-gift");
       icon(gift, "crown");
@@ -764,26 +780,30 @@ export function mountAccountMembership(parent: HTMLElement, options: PageOptions
     } else if (!desktop) el(card, "p", "plan-daily", pricing.dailyAmountMinor != null
       ? t(`约 ¥${(pricing.dailyAmountMinor / 100).toFixed(2)} / 天`, `≈ ¥${(pricing.dailyAmountMinor / 100).toFixed(2)} / day`)
       : t("一次买断，终生可用", "One payment, lifetime access"));
-    if (desktop && plan.id !== "early") el(card, "p", "plan-benefits").setAttribute("aria-hidden", "true");
+    if (desktop && vm.offers === undefined && plan.id !== "early") el(card, "p", "plan-benefits").setAttribute("aria-hidden", "true");
     const offerEndDate = plan.id === "early" ? formatEarlyOfferEndDate(vm.earlyOffer?.endsAt) : null;
     if (offerEndDate) el(card, "p", "plan-comparison plan-end-date", t(offerEndDate.zh, offerEndDate.en));
-    if (pricing.savingsAmountMinor != null && pricing.savingsAmountMinor > 0) {
+    if (vm.offers !== undefined && pricing.savingsAmountMinor != null && pricing.savingsAmountMinor > 0) {
+      const saving = (pricing.savingsAmountMinor / 100).toLocaleString(zh ? "zh-CN" : "en-US", { maximumFractionDigits: 1 });
+      el(description, "p", "plan-comparison", t(`比按月卡单价买 ${pricing.days} 天省 ¥${saving}`, `Save ¥${saving} vs. ${pricing.days} days at the monthly rate`));
+    } else if (pricing.savingsAmountMinor != null && pricing.savingsAmountMinor > 0) {
       const comparison = el(card, "p", "plan-comparison");
       el(comparison, "span", "", t(`比按 PRO 月卡单价买 ${pricing.days} 天`, `vs. ${pricing.days} days at the PRO Monthly daily rate`));
       const saving = el(comparison, "strong", "plan-saving");
       el(saving, "span", "plan-saving-amount", `${t("省 ", "Save ")}${currencySymbol}${money(pricing.savingsAmountMinor, true)}`);
       el(saving, "span", "plan-saving-percent", `-${pricing.savingsPercent}%`);
     } else if (plan.id === "month") {
-      el(card, "p", "plan-comparison", t("30 天，轻松开始", "Start with 30 days"));
+      el(description, "p", "plan-comparison", t("30 天，轻松开始", "Start with 30 days"));
     }
-    if (desktop && !card.querySelector(".plan-comparison")) el(card, "p", "plan-comparison").setAttribute("aria-hidden", "true");
+    if (desktop && vm.offers === undefined && !card.querySelector(".plan-comparison")) el(card, "p", "plan-comparison").setAttribute("aria-hidden", "true");
     const current = valid && currentPlanId === plan.id;
     planButton(card, pricing.id, current);
   } };
   const renderPlans = () => {
     disposeOriginControls(planGrid); planGrid.replaceChildren();
-    planGrid.classList.toggle("is-three", series === "max");
-    planGrid.classList.toggle("has-lifetime-gift", series === "pro" && pricingRows.some(plan => plan.id === "early"));
+    planGrid.classList.toggle("is-three", series === "max" || (vm.offers !== undefined && pricingRows.length === 3));
+    planGrid.classList.toggle("has-offer-catalog", series === "pro" && vm.offers !== undefined);
+    planGrid.classList.toggle("has-lifetime-gift", series === "pro" && pricingRows.some(plan => plan.offer || plan.id === "early"));
     for (const node of seriesButtons) { const on = node.dataset.series === series; node.setAttribute("aria-pressed", String(on)); node.classList.toggle("is-on", on); }
     if (series === "max") renderMaxPlans(); else renderProPlans();
   };

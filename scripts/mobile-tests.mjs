@@ -1223,6 +1223,48 @@ async function nativeMountFixture(tablet, providedState) {
 }
 function mountGate() { let release; const promise = new Promise(resolve => { release = resolve; }); return { promise, release }; }
 
+for (const tablet of [false, true]) await test(`native ${tablet ? "iPad" : "iPhone"} tab return refreshes only the visible account, once per in-flight request`, async () => {
+  const f = await nativeMountFixture(tablet);
+  const month = { id: "month", prices: { CNY: 1900 }, days: 30, available: true, availability: "available" };
+  const offer = { ...month, id: "original", product: "month", slot: 1, name: "原活动" };
+  let offers = [offer], requests = 0, gate;
+  const account = new AccountService({ read: async () => ({}), write: async () => {} }, async path => {
+    assert.equal(path, "/api/products");
+    requests++;
+    if (gate) await gate.promise;
+    return { products: [month], offers, salesOpen: true };
+  }, "https://fixture.test", () => {}, "https://fixture.test", () => "missing");
+  f.plugin.accountService = account;
+  try {
+    await account.initialize();
+    await f.plugin.showPage("account"); await settle();
+    const leaf = f.fixture.active;
+    const other = tablet ? await f.plugin.ipadNavigation.openHome()
+      : await f.plugin.iphoneNavigation.openNote(f.app.vault.getAbstractFileByPath("笔记/来源.md"));
+    const select = async target => { await f.app.workspace.revealLeaf(target); await settle(); };
+    const currentOffer = () => leaf.contentEl.querySelector("[data-offer-id]")?.dataset.offerId;
+    assert.equal(currentOffer(), "original");
+    const before = requests;
+    offers = [{ ...offer, id: "replacement", name: "新活动" }];
+    gate = mountGate();
+    await select(leaf); await select(other); await select(leaf);
+    assert.equal(requests, before + 1);
+    assert.equal(currentOffer(), "original", "keep existing cards while the request is pending");
+    gate.release(); await settle();
+    assert.equal(currentOffer(), "replacement");
+    await select(leaf);
+    assert.equal(requests, before + 1, "a repeated active-leaf event is not a return");
+    await select(other); offers = []; await select(leaf);
+    assert.equal(requests, before + 2);
+    assert.equal(currentOffer(), undefined);
+    assert.ok(leaf.contentEl.querySelector('[data-plan-id="month"]'));
+    if (tablet) await f.plugin.openIPadSettings("general");
+    else await leaf.view.ui.shell.back();
+    await select(other); await select(leaf);
+    assert.equal(requests, before + 2, "other pages must not fetch the catalogue");
+  } finally { gate?.release(); account.dispose(); await f.close(); }
+});
+
 await test("mobile xiaoecho zero balance produces one actionable Notice and retains the task error on both devices", async () => {
   for (const [tablet, language] of [[false, "zh-CN"], [true, "en"]]) {
     const code = "POINTS_INSUFFICIENT";

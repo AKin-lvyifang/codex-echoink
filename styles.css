@@ -24329,6 +24329,55 @@ body:not(.is-mobile) .echoink-paper-guide-modal .echoink-paper-guide-choices {
   background: var(--gold-bg);
 }
 
+/* Align titles, prices and actions across a row while keeping each offer’s details together. */
+.echoink-desktop-account-settings .echoink-account .plan-grid.has-offer-catalog .plan {
+  grid-row: span 5;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.echoink-desktop-account-settings .echoink-account .plan-grid.has-offer-catalog .plan-title {
+  font-size: var(--f12);
+}
+
+.echoink-desktop-account-settings .echoink-account .plan-grid.has-offer-catalog :is(.plan-daily, .plan-comparison) {
+  font-size: var(--f11);
+  line-height: 1.6;
+}
+
+.echoink-desktop-account-settings .echoink-account .plan-grid.has-offer-catalog :is(.price-term, .plan-offer) {
+  font-size: var(--f10);
+  min-height: 0;
+}
+
+.echoink-desktop-account-settings .echoink-account .plan-grid.has-offer-catalog .price {
+  line-height: 1.3;
+}
+
+.echoink-desktop-account-settings .echoink-account .plan-grid.has-offer-catalog {
+  margin-top: 10px;
+}
+
+.echoink-desktop-account-settings .echoink-account .plan-description {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+  min-width: 0;
+}
+
+.echoink-desktop-account-settings .echoink-account .plan-description .plan-comparison {
+  padding-bottom: 0;
+}
+
+.echoink-desktop-account-settings .echoink-account .plan[data-offer-id] .price-term {
+  white-space: nowrap;
+}
+
+.echoink-desktop-account-settings .echoink-account .plan[data-offer-id] .plan-comparison {
+  color: var(--text);
+  text-wrap: balance;
+}
+
 .echoink-desktop-account-settings .echoink-account .plan .plan-title {
   font-size: var(--f13);
   font-weight: 500;
@@ -33472,6 +33521,14 @@ body[data-echoink-theme] .echoink-iphone {
 .echoink-iphone .ip-account-currency { margin-right: 2px; font-size: .5833em; }
 .echoink-iphone .ip-account-savings { align-self: center; margin-left: 6px; padding: 1px 6px; border-radius: 4px; background: var(--ip-accent); color: var(--ip-on-accent); font-size: .5em; font-weight: 600; }
 .echoink-iphone .ip-account-plan-detail { color: var(--ip-secondary); font-size: .75em; overflow-wrap: anywhere; }
+.echoink-iphone .ip-account-plans.has-offers { container-type: inline-size; }
+.echoink-iphone .ip-account-plan[data-offer-id] { --offer-ink: color-mix(in srgb, var(--ip-account-gold) 58%, var(--text-normal)); overflow-wrap: anywhere; }
+.echoink-iphone .ip-account-plan[data-offer-id] > .ip-account-savings { align-self: flex-start; margin: 2px 0; font-size: .75em; color: var(--offer-ink); background: color-mix(in srgb, var(--ip-account-gold) 12%, transparent); }
+.echoink-iphone .ip-account-plan .offer-term { white-space: nowrap; margin-bottom: 6px; }
+.echoink-iphone .ip-account-plan .offer-benefit { color: var(--offer-ink); white-space: nowrap; }
+.echoink-iphone .ip-account-plan .offer-description { color: var(--text-normal); margin-top: 6px; text-wrap: balance; }
+@container (max-width: 26em) { .echoink-iphone .ip-account-plans[lang="en"] > [data-offer-id] { grid-column: 1 / -1; } }
+@container (max-width: 20em) { .echoink-iphone .ip-account-plans > [data-offer-id] { grid-column: 1 / -1; } }
 .echoink-iphone .ip-account-plan .ip-button { align-self: stretch; width: 100%; margin-top: auto; }
 .echoink-iphone .ip-account-plan .ip-button-visible { flex: 1; justify-content: center; }
 .echoink-iphone .ip-account-scope { margin-top: 8px; font-size: .875em; }
@@ -35142,6 +35199,14 @@ body[data-echoink-theme] .echoink-ipad {
 .echoink-ipad.pd-settings .pd-account-saving { align-self: center; margin-left: 6px; padding: 1px 6px; border-radius: 4px; color: var(--text-on-accent); background: var(--em-green, var(--interactive-accent)); font-size: .75rem; font-weight: 600; }
 .echoink-ipad.pd-settings .pd-account-plan-detail { color: var(--text-muted); font-size: .75em; line-height: 1.5; }
 .echoink-ipad.pd-settings .pd-account-current-plan { padding: 1px 6px; border-radius: 4px; color: var(--em-green, var(--interactive-accent)); background: color-mix(in srgb, var(--em-green, var(--interactive-accent)) 12%, transparent); font-size: .6875em; font-weight: 600; }
+.echoink-ipad.pd-settings .pd-account-plans.has-offers { container-type: inline-size; }
+.echoink-ipad.pd-settings .pd-account-plan[data-offer-id] { --offer-ink: color-mix(in srgb, var(--pd-account-gold) 58%, var(--text-normal)); overflow-wrap: anywhere; }
+.echoink-ipad.pd-settings .pd-account-plan[data-offer-id] > .pd-account-saving { align-self: flex-start; margin: 2px 0; font-size: .75em; color: var(--offer-ink); background: color-mix(in srgb, var(--pd-account-gold) 12%, transparent); }
+.echoink-ipad.pd-settings .pd-account-plan .offer-term { white-space: nowrap; margin-bottom: 6px; }
+.echoink-ipad.pd-settings .pd-account-plan .offer-benefit { color: var(--offer-ink); white-space: nowrap; }
+.echoink-ipad.pd-settings .pd-account-plan .offer-description { color: var(--text-normal); margin-top: 6px; text-wrap: balance; }
+@container (max-width: 26em) { .echoink-ipad.pd-settings .pd-account-plans[lang="en"] > [data-offer-id] { grid-column: 1 / -1; } }
+@container (max-width: 20em) { .echoink-ipad.pd-settings .pd-account-plans > [data-offer-id] { grid-column: 1 / -1; } }
 .echoink-ipad.pd-settings .pd-account-plan .pd-settings-action { align-self: stretch; margin-top: auto; }
 .echoink-ipad.pd-settings .pd-account-plan .pd-settings-action-visible { flex: 1; }
 .echoink-ipad.pd-settings .pd-account-redemption { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }

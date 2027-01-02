@@ -259,6 +259,7 @@ export class IPadShell {
     if (!state) return;
     state.content.scrollTop = state.scrollTop;
     state.content.scrollLeft = state.scrollLeft;
+    state.page.onShow?.();
     const focus = state.focus?.isConnected ? state.focus : state.title;
     if (!focus.closest("[hidden], [inert]")) focus.focus({ preventScroll: true });
   }

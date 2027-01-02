@@ -12,6 +12,8 @@ export interface MobileShellPage {
   header?: "standard" | "content";
   /** A saving form can refuse navigation without losing its DOM or draft. */
   canLeave?: () => boolean | Promise<boolean>;
+  /** Called when a page becomes visible, including a return to a cached page. */
+  onShow?: () => void;
   dispose?: () => void;
 }
 
